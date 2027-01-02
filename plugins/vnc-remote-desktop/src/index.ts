@@ -42,7 +42,7 @@ import writeFileAtomic from "write-file-atomic";
 import { z } from "zod";
 import type { SharpFn } from "./compositor.ts";
 import { DirtyRectStream, type DirtyRectStreamOptions } from "./dirty-rect-stream.ts";
-import { resolveBinaryKeyInput } from "./keysym-map.ts";
+import { type ModifierName, resolveBinaryKeyInput } from "./keysym-map.ts";
 import { isLoopbackHost, RfbClient } from "./rfb-client.ts";
 import { executeVncTool, VNC_TOOLKIT_ID, VNC_TOOLKIT_MANIFEST } from "./tools.ts";
 
@@ -150,7 +150,7 @@ class InstanceSession {
   leaseExpiresAtMs = 0;
   width = 0;
   height = 0;
-  readonly generation: GenerationId = INITIAL_GENERATION;
+  generation: GenerationId = INITIAL_GENERATION;
   private firstFramePromise: Promise<void> | null = null;
   private resolveFirstFrame: (() => void) | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -189,6 +189,14 @@ class InstanceSession {
         this.client?.requestRefresh(true);
       },
     });
+  }
+
+  private bumpGeneration(): void {
+    this.generation = parseGenerationId(this.generation + 1);
+    const ev = { type: "generation", generation: this.generation, width: this.width, height: this.height };
+    for (const sink of this.sinks) {
+      try { sink.sendJson(ev); } catch (err) { this.ctx.logger.warn(`[vnc:${this.record.id}] sink.sendJson failed: ${String(err)}`); }
+    }
   }
 
   get isLeased(): boolean {
@@ -344,6 +352,7 @@ class InstanceSession {
           this.width = w;
           this.height = h;
           this.stream.emitSession(w, h, isClientResize);
+          this.bumpGeneration();
         },
         onClose: (err) => {
           if (this.client === client) this.client = null;
@@ -405,6 +414,7 @@ class InstanceSession {
     this.connectPromise = null;
     await Promise.allSettled([prev?.dispose(), inflight?.catch(() => {})]);
     const next = await this.ensureConnected(signal);
+    this.bumpGeneration();
     next.requestRefresh(true);
     return { width: next.width, height: next.height };
   }
@@ -489,9 +499,13 @@ async function applyInputEvent(
       : new OspPluginError({ status: 504, errorCode: "PLUGIN_TIMEOUT", message: "Input aborted" });
   }
   switch (event.type) {
-    case "pointer":
-      await client.sendPointer(event.action, event.x, event.y, event.button ?? "left", signal);
+    case "pointer": {
+      const modifiers = Array.isArray((event as { readonly modifiers?: readonly ModifierName[] }).modifiers)
+        ? (event as { readonly modifiers?: readonly ModifierName[] }).modifiers
+        : undefined;
+      await client.sendPointer(event.action, event.x, event.y, event.button ?? "left", signal, modifiers);
       return;
+    }
     case "scroll":
       await client.sendScroll(event.x, event.y, event.deltaX, event.deltaY, signal);
       return;
@@ -635,20 +649,12 @@ export function createVncPlugin(pluginOptions: VncPluginOptions = {}): CreateInP
           fieldErrors: checked.fieldErrors,
         });
       }
-      const name = String(checked.value.name).trim();
-      const host = String(checked.value.host).trim();
-      const port = Number(checked.value.port);
+      const { name, host, port } = { name: String(checked.value.name).trim(), host: String(checked.value.host).trim(), port: Number(checked.value.port) };
       const viewOnly = Boolean(checked.value.viewOnly ?? false);
       const preferredWidth = Number(checked.value.preferredWidth ?? 1920);
       const preferredHeight = Number(checked.value.preferredHeight ?? 1080);
-      const securityHint =
-        typeof checked.value.securityHint === "string" && checked.value.securityHint.trim()
-          ? checked.value.securityHint.trim()
-          : undefined;
-      const passwordEnv =
-        typeof checked.value.passwordEnv === "string" && checked.value.passwordEnv.trim()
-          ? checked.value.passwordEnv.trim()
-          : undefined;
+      const securityHint = typeof checked.value.securityHint === "string" && checked.value.securityHint.trim() ? checked.value.securityHint.trim() : undefined;
+      const passwordEnv = typeof checked.value.passwordEnv === "string" && checked.value.passwordEnv.trim() ? checked.value.passwordEnv.trim() : undefined;
       if (passwordEnv && !isSafeSecretEnvName(passwordEnv)) {
         throw new OspPluginError({
           status: 400,
@@ -657,10 +663,7 @@ export function createVncPlugin(pluginOptions: VncPluginOptions = {}): CreateInP
           fieldErrors: { passwordEnv: "Disallowed environment variable name" },
         });
       }
-      const passwordPlain =
-        typeof checked.value.password === "string" && checked.value.password.length > 0
-          ? checked.value.password
-          : undefined;
+      const passwordPlain = typeof checked.value.password === "string" && checked.value.password.length > 0 ? checked.value.password : undefined;
 
       const id = makeInstanceId(name);
       const hasPasswordSecret = Boolean(!passwordEnv && passwordPlain);

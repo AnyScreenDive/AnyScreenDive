@@ -49,6 +49,7 @@ export const SUPPORTED_CLI_FLAGS = [
   "--config-file",
   "--prompt",
   "--prompt-file",
+  "--url",
   "--session-id",
   "--answer",
   "--answer-file",

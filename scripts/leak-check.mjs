@@ -89,6 +89,9 @@ const INTERNAL_CI_TERMS = [
 const INTERNAL_CI_RE = new RegExp(`(${INTERNAL_CI_TERMS.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})`, "i");
 const INTERNAL_WORD_RE = new RegExp(`\\b(${j("buy", "in")})\\b`, "i");
 const INTERNAL_ENV_RE = new RegExp(`\\b(${j("B", "OE")}|${j("P", "PE")})\\b`);
+const INTERNAL_MODEL_RE = new RegExp(`\\b(${j("gpt-6", "\\.\\d+-(?:sol|astra)")})\\b`, "i");
+const INTERNAL_TOOL_RE = new RegExp(`\\b(${j("switch_", "swimlane")})\\b`, "i");
+const INTERNAL_CSS_ENV_RE = new RegExp(`(\\.is-(?:${j("b", "oe")}|${j("p", "pe")}))\\b`, "i");
 
 const TRAILER_PREFIX_RE = new RegExp(`\\b${j("by", "ted")}-[a-z0-9][a-z0-9-]*`, "gi");
 const AI_CONTRIB_RE = /\bAI-Contribution\b/i;
@@ -262,6 +265,18 @@ function scanFiles(findings) {
         const envHit = INTERNAL_ENV_RE.exec(line);
         if (envHit) {
           findings.push(`${loc}: internal environment term '${envHit[1]}'`);
+        }
+        const modelHit = INTERNAL_MODEL_RE.exec(line);
+        if (modelHit) {
+          findings.push(`${loc}: internal/non-public model ID '${modelHit[1]}'`);
+        }
+        const toolHit = INTERNAL_TOOL_RE.exec(line);
+        if (toolHit) {
+          findings.push(`${loc}: internal tool name '${toolHit[1]}'`);
+        }
+        const cssEnvHit = INTERNAL_CSS_ENV_RE.exec(line);
+        if (cssEnvHit) {
+          findings.push(`${loc}: internal environment CSS class '${cssEnvHit[1]}'`);
         }
         const hostPathHit = HOST_CLUSTER_PATH_RE.exec(line);
         if (hostPathHit) {

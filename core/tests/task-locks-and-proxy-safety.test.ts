@@ -165,8 +165,8 @@ test("SpawnSupervisor continues restart backoff after a transient failed restart
   const counterFile = path.join(dir, "count.txt");
   const scriptFile = path.join(dir, "provider.mjs");
   const manifestFile = path.join(dir, "anyscreendive-plugin.json");
-  await writeFile(counterFile, "0", "utf8");
-  await writeFile(manifestFile, "{}", "utf8");
+  await writeFile(counterFile, "0", { encoding: "utf8", mode: 0o600 });
+  await writeFile(manifestFile, "{}", { encoding: "utf8", mode: 0o600 });
   await writeFile(
     scriptFile,
     `import http from "node:http";
@@ -625,5 +625,79 @@ test("derivePiTurnOutcome preserves terminal fail/inconclusive/retry/override_pa
   } finally {
     srv.closeAllConnections();
     await new Promise<void>((resolve) => srv.close(() => resolve()));
+  }
+});
+
+test("TOOL_CALL_START resets assistantText, reserveDeviceTurn blocks concurrent send races, allowWriteRetry blocks before mkdir, and soft deadline spares Pi", async () => {
+  const { applyTaskAssistantTextEvent } = await import("../src/server/task-orchestration.ts");
+  const { readdir } = await import("node:fs/promises");
+  const { createChatSessionRouting } = await import("../src/server/chat-session-routing.ts");
+
+  // 1. Stale Turn 1 preamble reset on TOOL_CALL_START (never resurrected on turn_end).
+  const textState = { assistantText: null as string | null, sawToolCall: false };
+  applyTaskAssistantTextEvent(textState, { type: "TEXT_MESSAGE_CONTENT", delta: "Checking page..." });
+  assert.equal(textState.assistantText, "Checking page...");
+  applyTaskAssistantTextEvent(textState, { type: "agui", event: { type: "TOOL_CALL_START" } });
+  assert.deepEqual(textState, { assistantText: "", sawToolCall: true });
+  applyTaskAssistantTextEvent(textState, { type: "turn_end", text: "Checking page...", trailingText: "" });
+  assert.equal(textState.assistantText, "");
+  applyTaskAssistantTextEvent(textState, { type: "turn_end", text: "Checking page...", trailingText: "Final answer" });
+  assert.equal(textState.assistantText, "Final answer");
+
+  // 2. Synchronous reserveDeviceTurn rejects concurrent cross-session turn before first await.
+  const dir = await mkdtemp(path.join(os.tmpdir(), "asd-v10-locks-"));
+  try {
+    const routing = createChatSessionRouting({
+      paths: { dataRoot: dir, piSessionsDir: dir, runsDir: dir, chatMediaDir: dir } as never,
+      sessionRegistry: { list: () => [] } as never,
+    } as never);
+    const releaseA = routing.reserveDeviceTurn(parsePluginId("chrome-cdp"), parseDeviceId("d1"), "sess-a");
+    assert.throws(() => routing.reserveDeviceTurn(parsePluginId("chrome-cdp"), parseDeviceId("d1"), "sess-b"), (err: unknown) => (err as { errorCode?: string })?.errorCode === "DEVICE_BUSY");
+    const releaseA2 = routing.reserveDeviceTurn(parsePluginId("chrome-cdp"), parseDeviceId("d1"), "sess-a");
+    releaseA2(); // Same-session idempotent reservation must not release outer turn lock.
+    assert.throws(() => routing.reserveDeviceTurn(parsePluginId("chrome-cdp"), parseDeviceId("d1"), "sess-b"));
+    releaseA();
+    const releaseB = routing.reserveDeviceTurn(parsePluginId("chrome-cdp"), parseDeviceId("d1"), "sess-b");
+    releaseB();
+
+    // 3. allowWriteRetry refusal happens BEFORE creating run-* directory.
+    const parentDir = path.join(dir, "run-write-parent");
+    await mkdir(parentDir);
+    await writeFile(path.join(parentDir, "summary.json"), JSON.stringify({ run_id: "run-write-parent", outcome: "fail", has_write_action: true }));
+    const refused = await runSkydiveCase({
+      runsDir: dir, runId: "run-orphan-check", retryOfRunId: "run-write-parent", allowWriteRetry: false,
+      prompt: "Retry", platform: "web", ospBaseUrl: "http://127.0.0.1:1",
+      pluginId: parsePluginId("chrome-cdp"), deviceId: parseDeviceId("d1"),
+      llm: { baseUrl: "http://127.0.0.1:1/v1", model: "fixture" },
+    });
+    assert.equal(refused.ok, false);
+    assert.match(refused.error ?? "", /allowWriteRetry/);
+    assert.equal((await readdir(dir)).includes("run-orphan-check"), false);
+
+    // 4. Independent soft deadline terminates ONLY Python subprocess, flushes summary, and never aborts Pi.
+    const child = path.join(dir, "soft-child.mjs");
+    await writeFile(child, [
+      'import { writeFileSync } from "node:fs";',
+      'import path from "node:path";',
+      'const dir = path.join(process.argv[process.argv.indexOf("--runs-dir") + 1], process.argv[process.argv.indexOf("--run-id") + 1]);',
+      'const flush = () => { writeFileSync(path.join(dir, "events.jsonl"), JSON.stringify({ event_type: "stage_outcome", stage_index: 1, status: "pass", audit: { verdict: "pass", ok: true } }) + "\\n"); writeFileSync(path.join(dir, "summary.json"), JSON.stringify({ run_id: "run-soft", outcome: "pass", ok: true, passed_stages: 1, total_stages: 1, stages: [{ stage_index: 1, goal: "Check", status: "pass", audit: { verdict: "pass", ok: true } }] })); process.exit(0); };',
+      'process.on("SIGTERM", flush);',
+      'setInterval(() => {}, 1000);',
+    ].join("\n"));
+    const piAc = new AbortController();
+    const softRes = await runSkydiveCase({
+      runsDir: dir, runId: "run-soft", maxWallSec: 1, softDeadlineGraceMs: 100, piOrchestrated: true,
+      prompt: "Slow run", platform: "web", ospBaseUrl: "http://127.0.0.1:1",
+      pluginId: parsePluginId("chrome-cdp"), deviceId: parseDeviceId("d1"),
+      llm: { baseUrl: "http://127.0.0.1:1/v1", model: "fixture" },
+      signal: piAc.signal,
+      resolveLaunch: (req) => ({ python: process.execPath, argv: [child, "--runs-dir", req.runsDir, "--run-id", req.runId] }),
+    });
+    assert.equal(piAc.signal.aborted, false);
+    assert.equal(softRes.softTimedOut, true);
+    assert.equal(softRes.status, "passed");
+    assert.equal(softRes.stagesPassed, 1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });

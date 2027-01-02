@@ -662,9 +662,95 @@ def test_sidecar_auditor_defaults_and_bounded_prior_audit_wait() -> None:
     finally:
         srv.shutdown()
         srv.server_close()
-    assert elapsed < 1.8 and res.ok is True and res.verdict == "pass"
+    assert elapsed < 1.1 and res.ok is False and res.verdict == "inconclusive"
+    assert res.meta.get("error_code") == "BUDGET_EXHAUSTED"
     assert res.meta.get("prior_audit_wait_timed_out") is True
     assert float(res.meta.get("prior_audit_wait_ms") or 0.0) >= 600.0
+
+
+def test_unified_audit_prompt_prefix_role_tokens_budget_and_before_after() -> None:
+    from skydive_agent.types import ScreenFrame
+
+    from skydive_ext.engine.audit_prompts import (
+        AUDIT_MULTI_ASSERT_SYSTEM_PROMPT,
+        AUDIT_MULTI_ASSERT_SYSTEM_PROMPT_EN,
+        AUDIT_TIER1_SYSTEM_PROMPT,
+        AUDIT_TIER1_SYSTEM_PROMPT_EN,
+        AUDIT_TIER2_SYSTEM_PROMPT,
+        AUDIT_TIER2_SYSTEM_PROMPT_EN,
+        get_audit_output_instructions,
+    )
+    from skydive_ext.engine.session_helpers import audit_drain_reserve_s, splitter_budget_cap_s
+    from skydive_ext.engine.sidecar_auditor import SidecarAuditor
+    from skydive_ext.engine.token_tracker import TokenUsageAccumulator, token_role
+    from skydive_ext.report.verdict import resolve_failure_kind
+
+    assert AUDIT_TIER1_SYSTEM_PROMPT == AUDIT_TIER2_SYSTEM_PROMPT == AUDIT_MULTI_ASSERT_SYSTEM_PROMPT
+    assert AUDIT_TIER1_SYSTEM_PROMPT_EN == AUDIT_TIER2_SYSTEM_PROMPT_EN == AUDIT_MULTI_ASSERT_SYSTEM_PROMPT_EN
+    assert "\u9884\u53d1" not in AUDIT_TIER1_SYSTEM_PROMPT and "模拟" in AUDIT_TIER1_SYSTEM_PROMPT
+    assert "key_points_checked" in get_audit_output_instructions(is_multi=True, is_tier2=False, english=True)
+
+    tracker = TokenUsageAccumulator()
+    with token_role("splitter"):
+        tracker.record({"prompt_tokens": 100, "completion_tokens": 20, "prompt_cache_hit_tokens": 40})
+    with token_role("auditor"):
+        tracker.record({"prompt_tokens": 80, "completion_tokens": 10, "cached_tokens": 50})
+    tracker.record({"prompt_tokens": 60, "completion_tokens": 5, "cached_tokens": 30}, role="executor")
+    tracker.record({"prompt_tokens": 40, "completion_tokens": 5, "cached_tokens": 10}, role="replan")
+    td = tracker.to_dict()
+    assert td["cached"] == 130 and td["by_role"]["splitter"]["cached"] == 40
+    assert td["by_role"]["auditor"]["cached"] == 50 and td["by_role"]["executor"]["cached"] == 30
+    assert td["by_role"]["replan"]["cached"] == 10
+
+    assert 10.0 <= splitter_budget_cap_s(120.0, 120.0) < 120.0
+    assert audit_drain_reserve_s(120.0, enable_audit=True) >= 10.0
+    assert audit_drain_reserve_s(120.0, enable_audit=False) == 0.0
+    assert resolve_failure_kind(outcome="fail", fatal_error="BUDGET_EXHAUSTED") == "wall_budget_exceeded"
+    assert resolve_failure_kind(outcome="fail", fatal_error="LLM_TIMEOUT") == "timeout"
+
+    # Pre-dedup before_after_identical: [BEFORE, MID==BEFORE, AFTER!=BEFORE] must NOT be marked identical.
+    seen_prompts: list[str] = []
+
+    class _AuditHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+        def do_POST(self) -> None:
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or "0")).decode())
+            user_blocks = body["messages"][1]["content"]
+            seen_prompts.append(str(user_blocks[0]["text"]))
+            raw = json.dumps({"choices": [{"message": {"content": '{"ok": true, "verdict": "pass", "why": "ok"}'}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    import io
+
+    from PIL import Image
+
+    def _jpg(c: tuple[int, int, int]) -> bytes:
+        b = io.BytesIO()
+        Image.new("RGB", (12, 12), c).save(b, format="JPEG")
+        return b.getvalue()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _AuditHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        async def _check() -> None:
+            aud = SidecarAuditor(base_url=f"http://127.0.0.1:{srv.server_address[1]}/v1", api_key="k", model="m", transient_retries=0)
+            f_a = ScreenFrame(_jpg((10, 20, 30)), 12, 12, seq=1, ts=1.0, mime_type="image/jpeg")
+            f_b = ScreenFrame(_jpg((220, 40, 50)), 12, 12, seq=2, ts=2.0, mime_type="image/jpeg")
+            await aud._run_audit(stage_index=1, action="act", assert_spec="ok", frame=f_b, context_frames=[f_a, f_a], frame_paths=[], extra_facts={})
+            await aud._run_audit(stage_index=2, action="act", assert_spec="ok", frame=f_a, context_frames=[f_a], frame_paths=[], extra_facts={})
+            await aud.aclose()
+
+        asyncio.run(_check())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert "byte-identical" not in seen_prompts[0] and "byte-identical" in seen_prompts[1]
 
 
 def test_sidecar_auditor_tier2_budget_gate_and_tier1_preservation() -> None:

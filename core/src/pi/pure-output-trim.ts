@@ -404,7 +404,11 @@ export function formatBridgedToolResultContent(
 ): BridgedToolReplyContent {
   const parts: string[] = [];
   const headline = nonEmpty(response.summary) ?? (response.ok ? "ok" : nonEmpty(response.error) ?? "error");
-  parts.push(headline);
+  if (!response.ok && (response.errorCode || response.outcomeUnknown !== undefined)) {
+    parts.push(`[errorCode=${response.errorCode ?? "ERROR"} outcomeUnknown=${Boolean(response.outcomeUnknown)}] ${headline}`);
+  } else {
+    parts.push(headline);
+  }
   if (response.error && nonEmpty(response.summary) && response.error !== response.summary) {
     parts.push(`error: ${response.error}`);
   }

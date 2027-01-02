@@ -180,6 +180,7 @@ export type DeviceInputEvent =
       y: number;
       button?: "left" | "middle" | "right";
       pointerId?: number;
+      modifiers?: Array<"ctrl" | "alt" | "shift" | "meta">;
     }
   | {
       type: "scroll";
@@ -222,10 +223,10 @@ export type DeviceInputEvent =
 
 ### 4.2 超时公式、取消信号、防旧页误点与平台语义
 
-- **动态超时与禁止盲目重试**：Core 对单次 `POST /devices/:id/input` 的超时预算为 `min(15000, 2500 + 1000 + 20 * textLength + sum(wait.durationMs))` ms。进程内插件的输入方法必须接收 `{ signal?: AbortSignal }` 并在真正派发底层事件前检查 `signal.aborted`（防止超时后迟到点击落入新页面）。一旦超时，Core 返回 HTTP `504` `{ "ok": false, "errorCode": "PLUGIN_TIMEOUT", "outcomeUnknown": true }` 且绝不自动重试。
+- **动态超时与禁止盲目重试**：Core 对单次 `POST /devices/:id/input` 的超时预算按 `computeInputTimeoutMs(textLength, waitMs, scrollCount)` 计算：`textBudget = min(15000, 2500 + 1000 + 20 * textLength)`，`scrollBudget = scrollCount > 0 ? min(15000, 8000 + (scrollCount - 1) * 500) : 0`，总预算 `min(240000, max(textBudget, scrollBudget) + min(60000, waitMs))` ms（常量见 `OSP_TIMEOUTS_MS`：`INPUT_BASE=2500`、`INPUT_OVERHEAD=1000`、`INPUT_PER_CHAR=20`、`INPUT_MAX=15000`、`INPUT_SCROLL_MIN=8000`、`INPUT_SCROLL_STEP=500`、`INPUT_WAIT_MAX=60000`、`INPUT_MAX_BATCH_EVENTS=64`、`TOOL_MAX=240000`）。进程内插件的输入方法必须接收 `{ signal?: AbortSignal }` 并在真正派发底层事件前检查 `signal.aborted`（防止超时后迟到点击落入新页面）。一旦超时，Core 返回 HTTP `504` `{ "ok": false, "errorCode": "PLUGIN_TIMEOUT", "outcomeUnknown": true }` 且绝不自动重试。
 - **就绪等待**：底层控制流需要握手的设备，插件在 `POST /devices/:id/input` 内必须等待通道就绪（上限 `2500 ms`），禁止静默丢弃首拍操作。
 - **防旧页误点**：设备初始 `generation` 从 `1` 开始；若请求携带 `expectedGeneration >= 1` 且与当前设备 `generation` 不一致，插件立即拒绝执行并返回 HTTP `409` `{ "ok": false, "errorCode": "STALE_TARGET_GENERATION", "generation": currentGen }`。
-- **返回附带系统弹窗观测**：成功响应 `{ "ok": true, "generation"?: number, "observedAlert"?: string }` 可选回传操作前后探测到的系统权限弹窗摘要。
+- **返回附带系统弹窗与滚动观测**：成功响应 `{ "ok": true, "generation"?: number, "observedAlert"?: string, "scrollFeedback"?: string, "scrollMoved"?: boolean }` 可选回传操作前后探测到的系统权限弹窗摘要以及滚动物理位移观测（`scrollMoved` 指示是否发生真实像素位移，`scrollFeedback` 回传可读滚动边界/容器诊断）。
 - **平台兼容映射**：无物理返回键的移动平台（如 iOS），插件收到 `{"type":"system_key","key":"back"}` 时必须在内部代执行左边缘右滑手势（`(0.01, 0.50)` 到 `(0.68, 0.50)`）。`scroll.deltaX`/`deltaY` 单位为 **CSS 像素**，正 `deltaY` 表示页面向下滚动；`key` 遵循 W3C `KeyboardEvent.key` 命名，`action` 省略时等价于 `"press"`。
 
 ### 4.3 上行二进制输入帧布局与 `"binary-input"` 能力协商

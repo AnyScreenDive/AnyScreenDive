@@ -455,12 +455,18 @@ class SessionStageMixin:
         if isinstance(rt.get("steps"), list) and self.recovery is not None:
             self.recovery.record_action_observations(rt["steps"])
         steps_added, st = int(rt.get("total_steps") or 0), str(rt.get("status") or "error").strip().lower()
-        if rt.get("outcome_unknown") or str(rt.get("error") or "").strip().lower() == "outcome_unknown":
+        err_code = str(rt.get("error_code") or "").strip().upper()
+        err_txt = str(rt["error"]) if rt.get("error") else None
+        if rt.get("outcome_unknown") or str(err_txt or "").strip().lower() == "outcome_unknown":
             return steps_added, "error", "outcome_unknown", ""
         if st == "replan":
             reason = str(rt.get("replan_reason") or "replan requested").strip()
             return steps_added, "fail", reason, reason
-        return steps_added, STATUS_MAP.get(st, "fail"), (str(rt["error"]) if rt.get("error") else None), ""
+        if err_code in ("BUDGET_EXHAUSTED", "LLM_TIMEOUT") or any(
+            tok in str(err_txt or "").lower() for tok in ("wall_budget_exceeded", "budget_exhausted", "llm_timeout")
+        ):
+            return steps_added, "timeout", err_txt or err_code.lower(), ""
+        return steps_added, STATUS_MAP.get(st, "fail"), err_txt, ""
 
     async def _execute_stage(
         self: Any, step: SplitStep, *, deadline_monotonic: float | None, is_recovery: bool,

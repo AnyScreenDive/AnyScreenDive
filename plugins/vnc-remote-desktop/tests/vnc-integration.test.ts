@@ -310,9 +310,10 @@ describe("vnc-remote-desktop loopback integration", () => {
     }
 
     const frames: Uint8Array[] = [];
+    const jsonEvents: Array<Record<string, unknown>> = [];
     const session = await plugin.openStream(device.id, {
       sendBinary: (frame) => { frames.push(frame); },
-      sendJson: () => {},
+      sendJson: (ev) => { jsonEvents.push(ev); },
       close: () => {},
     });
 
@@ -388,8 +389,10 @@ describe("vnc-remote-desktop loopback integration", () => {
     assert.equal(resizeTile.kind, "dirty-rect");
     assert.equal(resizeTile.isRefresh, true);
 
-    // Input events + generation guard + AbortSignal check + wait + hover preserves drag mask
+    // Input events + generation guard + AbortSignal check + wait + hover preserves drag mask + pointer.modifiers
     const ptrStart = mock.receivedPointers.length;
+    const keyStart = mock.receivedKeys.length;
+    assert.ok(jsonEvents.some((e) => e.type === "generation" && e.generation === 2), `expected resize generation broadcast, got ${JSON.stringify(jsonEvents)}`);
     await plugin.sendInput(
       device.id,
       [
@@ -397,11 +400,13 @@ describe("vnc-remote-desktop loopback integration", () => {
         { type: "pointer", action: "hover", x: 0.6, y: 0.5 },
         { type: "wait", durationMs: 10 },
         { type: "pointer", action: "up", x: 0.6, y: 0.5, button: "left" },
+        { type: "pointer", action: "down", x: 0.4, y: 0.4, button: "left", modifiers: ["ctrl", "shift"] } as never,
+        { type: "pointer", action: "up", x: 0.4, y: 0.4, button: "left" },
         { type: "scroll", x: 0.5, y: 0.5, deltaX: 0, deltaY: 120 },
         { type: "key", key: "Enter", action: "press" },
         { type: "clipboard", text: "hello-vnc", paste: false },
       ],
-      parseGenerationId(1),
+      parseGenerationId(2),
     );
     assert(plugin.manifest.features.includes(OSP_FEATURES.BINARY_INPUT));
     assert.equal(shot.generation, parseGenerationId(1));
@@ -411,9 +416,12 @@ describe("vnc-remote-desktop loopback integration", () => {
     aborted.abort(new Error("timed out"));
     await assert.rejects(() => plugin.sendInput(device.id, [{ type: "key", key: "b" }], undefined, { signal: aborted.signal }));
 
-    // Tools: send_shortcut & clipboard_paste
+    // Tools: send_shortcut & reconnect bumps generation
     const shortcutRes = await plugin.callTool(device.id, "vnc-remote-desktop", "send_shortcut", { args: { shortcut: "Ctrl+Shift+T" } });
     assert.equal(shortcutRes.ok, true);
+    const reconRes = await plugin.callTool(device.id, "vnc-remote-desktop", "reconnect", { args: {} });
+    assert.equal(reconRes.ok, true);
+    await waitFor(() => jsonEvents.some((e) => e.type === "generation" && e.generation === 3), "reconnect generation broadcast");
 
     // Wait briefly for loopback socket flush
     await new Promise((r) => setTimeout(r, 80));
@@ -422,6 +430,13 @@ describe("vnc-remote-desktop loopback integration", () => {
     assert.equal(dragPtrs[0]?.mask, 1); // down
     assert.equal(dragPtrs[1]?.mask, 1); // hover preserved active drag mask!
     assert.equal(dragPtrs[2]?.mask, 0); // up
+    const modKeys = mock.receivedKeys.slice(keyStart, keyStart + 4);
+    assert.deepEqual(modKeys, [
+      { down: true, keysym: 0xffe3 },
+      { down: true, keysym: 0xffe1 },
+      { down: false, keysym: 0xffe1 },
+      { down: false, keysym: 0xffe3 },
+    ]);
     assert(mock.receivedKeys.some((k) => k.down && k.keysym === 0x48)); // 'H' from 0x01 TYPE_TEXT
     assert(mock.receivedKeys.some((k) => k.down && k.keysym === 0x69)); // 'i' from 0x01 TYPE_TEXT
     assert(mock.receivedPointers.some((p) => p.mask === 1));
@@ -676,7 +691,7 @@ describe("vnc-remote-desktop loopback integration", () => {
       assert.equal(stream.hasActiveWorker, true);
       assert.deepEqual(workerErrors, []);
 
-      // Overflow TileLog (>600 tiles) without triggering eager sharp.composite, then recover via REFRESH.
+      // Accumulated dirty-rect tiles (>600) flush in batches without tripping TILE_LOG_OVERFLOW.
       for (let i = 0; i < 610; i++) {
         await stream.pushUpdate({
           isRefresh: false,
@@ -684,12 +699,32 @@ describe("vnc-remote-desktop loopback integration", () => {
         });
       }
       const shot = await stream.captureScreenshot(80);
-      assert.equal(refreshRequests, 2);
-      assert.equal(shot.width, 32);
-      assert.equal(shot.height, 32);
+      assert.equal(refreshRequests, 1);
+      assert.deepEqual([shot.width, shot.height], [32, 32]);
       const { data, info } = await sharp(Buffer.from(shot.data)).raw().toBuffer({ resolveWithObject: true });
-      const center = (16 * info.width + 16) * info.channels;
-      assert(data[center + 1]! > 140 && data[center]! < 60, "expected recovered green fill frame");
+      const corner = (2 * info.width + 2) * info.channels;
+      const rightMid = (16 * info.width + 24) * info.channels;
+      assert(data[corner]! > 160 && data[corner + 1]! < 80, "expected flushed red corner tile");
+      assert(data[rightMid + 2]! > 160 && data[rightMid]! < 80, "expected preserved blue split frame");
+      // Large isRefresh batch (>600 tiles) also flushes cleanly without overflowing.
+      await stream.pushUpdate({
+        isRefresh: true,
+        rects: Array.from({ length: 610 }, (_, i) => ({
+          kind: "fill" as const,
+          x: i === 609 ? 0 : 28,
+          y: i === 609 ? 0 : 28,
+          w: i === 609 ? 32 : 4,
+          h: i === 609 ? 32 : 4,
+          r: 10,
+          g: 180,
+          b: 90,
+        })),
+      });
+      const bigRefresh = await stream.captureScreenshot(80);
+      const bigRaw = await sharp(Buffer.from(bigRefresh.data)).raw().toBuffer({ resolveWithObject: true });
+      const bigCenter = (16 * bigRaw.info.width + 16) * bigRaw.info.channels;
+      assert(bigRaw.data[bigCenter + 1]! > 140 && bigRaw.data[bigCenter]! < 60, "expected green large refresh frame");
+      assert.equal(refreshRequests, 1);
       assert.deepEqual(workerErrors, []);
 
       viaPath.emitSession(16, 16, false);

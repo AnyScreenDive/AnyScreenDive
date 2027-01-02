@@ -3,6 +3,7 @@
 @import "./workbench-base.css";
 @import "tailwindcss/utilities.css" layer(workbench) source("../components");
 @source "../App.tsx";
+@source "../chat/components";
 @custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
 
 @theme inline {

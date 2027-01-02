@@ -1,8 +1,10 @@
+import PQueue from "p-queue";
 import type sharp from "sharp";
 import type { OverlayOptions } from "sharp";
 
 const MAX_PENDING_TILES = 600;
 const MAX_PENDING_BYTES = 16 * 1024 * 1024;
+const COMPOSITE_BATCH_SIZE = 128;
 const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 
 export type SharpFn = typeof sharp;
@@ -82,8 +84,12 @@ export function createScreenshotCompositor(sharpFn: SharpFn): ScreenshotComposit
   let pendingBytes = 0;
   let activeRefreshTiles: WorkerTile[] | null = null;
   let activeRefreshBytes = 0;
+  let refreshCanvasStarted = false;
   let logOverflowed = false;
   let hasFrameAfterResize = false;
+  let epoch = 0;
+  let flushError: Error | null = null;
+  const flushQueue = new PQueue({ concurrency: 1 });
 
   const copyCanvasRect = (srcX: number, srcY: number, dstX: number, dstY: number, w: number, h: number): void => {
     if (!canvas || canvasW <= 0 || canvasH <= 0) return;
@@ -103,13 +109,14 @@ export function createScreenshotCompositor(sharpFn: SharpFn): ScreenshotComposit
     }
   };
 
-  const applyCompositeBatch = async (batch: OverlayOptions[]): Promise<void> => {
-    if (batch.length === 0 || !canvas) return;
-    canvas = await sharpFn(canvas, { raw: { width: canvasW, height: canvasH, channels: 4 } })
+  const applyCompositeBatch = async (batch: OverlayOptions[], runEpoch: number): Promise<void> => {
+    if (batch.length === 0 || !canvas || runEpoch !== epoch) return;
+    const next = await sharpFn(canvas, { raw: { width: canvasW, height: canvasH, channels: 4 } })
       .composite(batch)
       .ensureAlpha()
       .raw()
       .toBuffer();
+    if (runEpoch === epoch) canvas = next;
   };
 
   const toOverlayOption = async (
@@ -160,33 +167,44 @@ export function createScreenshotCompositor(sharpFn: SharpFn): ScreenshotComposit
     };
   };
 
-  const flushPendingTiles = async (): Promise<void> => {
-    if (canvasW <= 0 || canvasH <= 0) return;
-    if (!canvas) {
-      canvas = fillRgbaBuffer(canvasW, canvasH, 0, 0, 0, 255);
-    }
-    if (pendingTiles.length === 0) return;
-
-    const toApply = pendingTiles;
-    pendingTiles = [];
-    pendingBytes = 0;
-
+  const applyTileList = async (toApply: WorkerTile[], runEpoch: number): Promise<void> => {
+    if (runEpoch !== epoch || canvasW <= 0 || canvasH <= 0 || toApply.length === 0) return;
+    if (!canvas) canvas = fillRgbaBuffer(canvasW, canvasH, 0, 0, 0, 255);
     let batch: OverlayOptions[] = [];
     for (const tile of toApply) {
+      if (runEpoch !== epoch) return;
       if (tile.kind === "copy-rect") {
         if (batch.length > 0) {
-          await applyCompositeBatch(batch);
+          await applyCompositeBatch(batch, runEpoch);
           batch = [];
+          if (runEpoch !== epoch) return;
         }
         copyCanvasRect(tile.srcX, tile.srcY, tile.x, tile.y, tile.w, tile.h);
         continue;
       }
       const overlay = await toOverlayOption(tile);
+      if (runEpoch !== epoch) return;
       if (overlay) batch.push(overlay);
+      if (batch.length >= COMPOSITE_BATCH_SIZE) {
+        await applyCompositeBatch(batch, runEpoch);
+        batch = [];
+      }
     }
-    if (batch.length > 0) {
-      await applyCompositeBatch(batch);
-    }
+    if (batch.length > 0) await applyCompositeBatch(batch, runEpoch);
+  };
+
+  const scheduleChunkFlush = (tiles: WorkerTile[], resetCanvasFirst = false): void => {
+    if (tiles.length === 0) return;
+    const runEpoch = epoch;
+    void flushQueue
+      .add(async () => {
+        if (runEpoch !== epoch) return;
+        if (resetCanvasFirst) canvas = null;
+        await applyTileList(tiles, runEpoch);
+      })
+      .catch((err) => {
+        if (runEpoch === epoch) flushError = err instanceof Error ? err : new Error(String(err));
+      });
   };
 
   const resetLog = (): void => {
@@ -194,10 +212,18 @@ export function createScreenshotCompositor(sharpFn: SharpFn): ScreenshotComposit
     pendingBytes = 0;
     activeRefreshTiles = null;
     activeRefreshBytes = 0;
+    refreshCanvasStarted = false;
+  };
+
+  const cancelFlushes = (): void => {
+    epoch += 1;
+    flushQueue.clear();
+    flushError = null;
   };
 
   return {
     resize(width: number, height: number): void {
+      cancelFlushes();
       canvasW = width;
       canvasH = height;
       canvas = null;
@@ -215,45 +241,72 @@ export function createScreenshotCompositor(sharpFn: SharpFn): ScreenshotComposit
         if (activeRefreshTiles === null) {
           activeRefreshTiles = [];
           activeRefreshBytes = 0;
+          refreshCanvasStarted = false;
         }
         if (
-          activeRefreshTiles.length + 1 > MAX_PENDING_TILES ||
-          activeRefreshBytes + size > MAX_PENDING_BYTES
+          activeRefreshTiles.length >= MAX_PENDING_TILES ||
+          (activeRefreshTiles.length > 0 && activeRefreshBytes + size > MAX_PENDING_BYTES)
         ) {
-          resetLog();
-          logOverflowed = true;
-          return;
+          const chunk = activeRefreshTiles;
+          activeRefreshTiles = [];
+          activeRefreshBytes = 0;
+          if (!refreshCanvasStarted) {
+            refreshCanvasStarted = true;
+            cancelFlushes();
+            pendingTiles = [];
+            pendingBytes = 0;
+            logOverflowed = false;
+            hasFrameAfterResize = true;
+            scheduleChunkFlush(chunk, true);
+          } else {
+            scheduleChunkFlush(chunk, false);
+          }
         }
         activeRefreshTiles.push(tile);
         activeRefreshBytes += size;
         if (isBatchEnd) {
-          pendingTiles = activeRefreshTiles;
-          pendingBytes = activeRefreshBytes;
-          activeRefreshTiles = null;
-          activeRefreshBytes = 0;
-          canvas = null;
-          logOverflowed = false;
-          hasFrameAfterResize = true;
+          if (refreshCanvasStarted) {
+            const tail = activeRefreshTiles;
+            activeRefreshTiles = null;
+            activeRefreshBytes = 0;
+            refreshCanvasStarted = false;
+            logOverflowed = false;
+            hasFrameAfterResize = true;
+            scheduleChunkFlush(tail, false);
+          } else {
+            cancelFlushes();
+            pendingTiles = activeRefreshTiles;
+            pendingBytes = activeRefreshBytes;
+            activeRefreshTiles = null;
+            activeRefreshBytes = 0;
+            canvas = null;
+            logOverflowed = false;
+            hasFrameAfterResize = true;
+          }
         }
         return;
       }
       if (activeRefreshTiles !== null) {
+        if (refreshCanvasStarted && activeRefreshTiles.length > 0) {
+          scheduleChunkFlush(activeRefreshTiles, false);
+        }
         activeRefreshTiles = null;
         activeRefreshBytes = 0;
+        refreshCanvasStarted = false;
       }
 
       if (logOverflowed) return;
       pendingTiles.push(tile);
       pendingBytes += size;
-
-      // Avoid running sharp.composite during live streaming when no /screenshot request is pending;
-      // cap TileLog memory and request a fresh full REFRESH lazily if /screenshot is ever called.
-      if (pendingTiles.length > MAX_PENDING_TILES || pendingBytes > MAX_PENDING_BYTES) {
-        resetLog();
-        logOverflowed = true;
-        return;
-      }
       hasFrameAfterResize = true;
+
+      // Flush accumulated dirty-rect tiles in bounded batches instead of tripping permanent overflow.
+      if (pendingTiles.length >= MAX_PENDING_TILES || pendingBytes >= MAX_PENDING_BYTES) {
+        const chunk = pendingTiles;
+        pendingTiles = [];
+        pendingBytes = 0;
+        scheduleChunkFlush(chunk, false);
+      }
     },
 
     async encodePng(width: number, height: number, payload: EncodePngPayload): Promise<Buffer> {
@@ -275,7 +328,18 @@ export function createScreenshotCompositor(sharpFn: SharpFn): ScreenshotComposit
       if (logOverflowed || !hasFrameAfterResize) {
         throw new Error("TILE_LOG_OVERFLOW");
       }
-      await flushPendingTiles();
+      if (pendingTiles.length > 0) {
+        const tail = pendingTiles;
+        pendingTiles = [];
+        pendingBytes = 0;
+        scheduleChunkFlush(tail, false);
+      }
+      await flushQueue.onIdle();
+      if (flushError) {
+        const err = flushError;
+        flushError = null;
+        throw err;
+      }
       if (!canvas) {
         throw new Error("Framebuffer canvas unavailable");
       }
@@ -289,6 +353,7 @@ export function createScreenshotCompositor(sharpFn: SharpFn): ScreenshotComposit
     },
 
     dispose(): void {
+      cancelFlushes();
       canvas = null;
       canvasW = 0;
       canvasH = 0;

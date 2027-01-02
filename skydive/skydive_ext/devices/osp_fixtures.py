@@ -444,9 +444,12 @@ def strip_redundant_prenav(plan: Any, pre_navigated_url: str) -> None:
         resolved_u = meta_urls.get(raw_u, raw_u) or pre_navigated_url
         return _same_route(resolved_u, pre_navigated_url)
 
-    if getattr(plan, "setup_tools", None):
-        plan.setup_tools = [item for item in plan.setup_tools if not _is_redundant(item)]
     steps = getattr(plan, "steps", None)
+    if getattr(plan, "setup_tools", None):
+        kept_setup = [item for item in plan.setup_tools if not _is_redundant(item)]
+        # Never empty the entire plan by dropping the only setup tool when no steps remain.
+        if kept_setup or steps:
+            plan.setup_tools = kept_setup
     if steps and _is_redundant(getattr(steps[0], "tool_call", None)):
         steps[0].tool_call = None
 

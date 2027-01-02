@@ -14,7 +14,7 @@ import { canUseLlm } from "../src/store/llmProvider.ts";
 
 test("sortSkydiveModels deduplicates and ranks DeepSeek > Kimi > Qwen > others", () => {
   const ranked = sortSkydiveModels([
-    "gpt-6.2-sol",
+    "gpt-4.1-mini",
     "qwen3-vl-plus",
     "kimi-k3",
     "deepseek-flash",
@@ -27,7 +27,7 @@ test("sortSkydiveModels deduplicates and ranks DeepSeek > Kimi > Qwen > others",
     { id: "kimi-k3", recommended: true },
     { id: "qwen3-vl-plus", recommended: true },
     { id: "qwen4-vl", recommended: true },
-    { id: "gpt-6.2-sol" },
+    { id: "gpt-4.1-mini" },
     { id: "claude-sonnet-5-6" },
   ]);
   assert.ok(PI_PROVIDER_OPTIONS.some((p) => p.value === "openai-responses"));
@@ -39,7 +39,7 @@ test("isAdaptedSkydiveModel and inferSkydiveDialect classify models accurately",
   assert.equal(isAdaptedSkydiveModel("deepseek-flash"), true);
   assert.equal(isAdaptedSkydiveModel("kimi-k3"), true);
   assert.equal(isAdaptedSkydiveModel("Qwen3-VL-Plus"), true);
-  assert.equal(isAdaptedSkydiveModel("gpt-6.2-sol"), false);
+  assert.equal(isAdaptedSkydiveModel("gpt-4.1-mini"), false);
   assert.equal(isAdaptedSkydiveModel("claude-sonnet-5-6"), false);
 
   assert.equal(inferSkydiveDialect("qwen4-vl"), "qwen4");

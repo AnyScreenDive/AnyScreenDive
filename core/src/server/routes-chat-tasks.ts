@@ -259,7 +259,7 @@ function parseSessionIdParam(c: Context): string {
 export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): void {
   installRouteErrorHandler(app);
   const routing = createChatSessionRouting(deps);
-  const { assertDeviceTurnAvailable, ensureDeviceController, enqueueChatTurn } = routing;
+  const { assertDeviceTurnAvailable, reserveDeviceTurn, ensureDeviceController, enqueueChatTurn } = routing;
 
   app.get("/api/v1/sessions", async (c) => {
     const rawLimit = c.req.query("limit");
@@ -455,7 +455,9 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
       resolveDeviceAlias: deps.extHooks?.resolveDeviceAlias,
     });
     const sessionId = req.sessionId ?? `sess-${randomUUID()}`;
+    const releaseReservation = reserveDeviceTurn(target.pluginId, target.deviceId, sessionId);
     const releasePin = deps.sessionRegistry.pin(sessionId);
+    let handedOff = false;
     try {
       const { turnPromise } = await deps.sessionRegistry.withSessionLock(sessionId, async () => {
         if (req.sessionId) {
@@ -491,7 +493,8 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
         };
       });
 
-      void turnPromise.catch((err) => {
+      handedOff = true;
+      void turnPromise.finally(releaseReservation).catch((err) => {
           const msg = err instanceof Error ? err.message : String(err);
           deps.onChatEvent?.(
             { type: "session_error", pluginId: target.pluginId, deviceId: target.deviceId, sessionId, error: msg },
@@ -507,6 +510,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
         });
       return c.json({ ok: true, sessionId, pluginId: target.pluginId, deviceId: target.deviceId, interactionMode: req.interactionMode }, 202);
     } finally {
+      if (!handedOff) releaseReservation();
       releasePin();
     }
   });

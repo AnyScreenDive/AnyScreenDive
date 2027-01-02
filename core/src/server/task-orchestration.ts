@@ -145,6 +145,33 @@ function createTaskTimeout(rec: ManagedTaskRecord, timeoutSec: number | null) {
   };
 }
 
+/** Updates task `assistantText`, resetting stale preamble on `TOOL_CALL_START` to match `pure-active-turn`. */
+export function applyTaskAssistantTextEvent(
+  state: { assistantText: string | null; sawToolCall: boolean },
+  ev: Record<string, unknown>,
+): string | null {
+  const agui = asRec(ev.event);
+  if (ev.type === "TOOL_CALL_START" || agui?.type === "TOOL_CALL_START") {
+    state.sawToolCall = true;
+    state.assistantText = "";
+  } else if (ev.type === "TEXT_MESSAGE_CONTENT" && typeof ev.delta === "string") {
+    state.assistantText = (state.assistantText ?? "") + ev.delta;
+  } else if (agui?.type === "TEXT_MESSAGE_CONTENT" && typeof agui.delta === "string") {
+    state.assistantText = (state.assistantText ?? "") + agui.delta;
+  } else if (ev.type === "turn_end") {
+    const fallbackText = state.sawToolCall
+      ? typeof ev.trailingText === "string"
+        ? ev.trailingText
+        : ""
+      : typeof ev.text === "string"
+        ? ev.text
+        : "";
+    if (!state.assistantText && fallbackText) state.assistantText = fallbackText;
+    if (typeof ev.error === "string" && ev.error) return ev.error;
+  }
+  return null;
+}
+
 export async function handleCreateTaskRequest(
   c: Context,
   req: TaskRunRequest,
@@ -213,6 +240,7 @@ export async function handleCreateTaskRequest(
   const taskTimeout = createTaskTimeout(rec, timeoutSec);
 
   if (usePi) {
+    const releaseReservation = routing.reserveDeviceTurn(pluginId, deviceId, sessionId);
     const releasePin = deps.sessionRegistry.pin(sessionId);
     let pinHandedOffToTask = false;
     const lockPromise = deps.sessionRegistry.withSessionLock(sessionId, async () => {
@@ -245,6 +273,7 @@ export async function handleCreateTaskRequest(
           : rawPrompt || `User answered: ${rawAnswer}`;
       let needsInput = false;
       let turnError: string | null = null;
+      const textState = { assistantText: rec.assistantText, sawToolCall: false };
       const turnRunCards = new Map<string, ObservedTurnRunCard>();
       const onEvent = (ev: Record<string, unknown>) => {
         const agui = asRec(ev.event);
@@ -267,14 +296,9 @@ export async function handleCreateTaskRequest(
             rec.isTerminal = false;
           }
         }
-        if (ev.type === "TEXT_MESSAGE_CONTENT" && typeof ev.delta === "string") {
-          rec.assistantText = (rec.assistantText ?? "") + ev.delta;
-        } else if (agui?.type === "TEXT_MESSAGE_CONTENT" && typeof agui.delta === "string") {
-          rec.assistantText = (rec.assistantText ?? "") + agui.delta;
-        } else if (ev.type === "turn_end") {
-          if (!rec.assistantText && typeof ev.text === "string" && ev.text) rec.assistantText = ev.text;
-          if (typeof ev.error === "string" && ev.error) turnError = ev.error;
-        }
+        const evErr = applyTaskAssistantTextEvent(textState, ev);
+        rec.assistantText = textState.assistantText;
+        if (evErr) turnError = evErr;
         recordTurnRunCardEvent(turnRunCards, ev);
         const runRef = extractRunRefFromTaskEvent(ev) ?? runRefFromCard(asRec(agui?.value)?.runCard);
         if (runRef) applyRunRefToTaskRecord(rec, runRef);
@@ -304,6 +328,7 @@ export async function handleCreateTaskRequest(
         prompt: resolvedTurnPrompt,
         interactionMode: "non_interactive",
         ...(deadlineMs !== null ? { deadlineMs } : {}),
+        ...(timeoutSec !== null ? { taskTimeoutSec: timeoutSec } : {}),
         ...(skydiveFixtures ? { skydiveFixtures } : {}),
       });
       rec.done = (async () => {
@@ -355,6 +380,7 @@ export async function handleCreateTaskRequest(
           rec.finishedAtMs = Date.now();
           deps.tasks.completed.set(taskId, rec);
           pruneTaskStore(deps.tasks);
+          releaseReservation();
           publishUpdate();
           releasePin();
         }
@@ -364,7 +390,10 @@ export async function handleCreateTaskRequest(
     try {
       await lockPromise;
     } finally {
-      if (!pinHandedOffToTask) releasePin();
+      if (!pinHandedOffToTask) {
+        releaseReservation();
+        releasePin();
+      }
     }
     return c.json({ ok: true, taskId: rec.taskId, sessionId: rec.sessionId, task: toTaskSnapshot(rec) }, 202);
   }
@@ -404,24 +433,29 @@ async function runDirectSkydiveTask(
 ): Promise<Response> {
   const { req, deps, routing, rec, pluginId, deviceId, plugin, targetPlatform, prompt, settings, taskTimeout, publishUpdate } = input;
   const { sessionId, taskId, abortController } = rec;
-  const deviceKey = `${pluginId}:${deviceId}`;
-  await deps.sessionRegistry.withSessionLock(sessionId, async () => {
-    if (req.sessionId && !req.newSession) {
-      await assertSessionTargetCompatible({
-        sessionId,
-        newSession: req.newSession,
-        targetPluginId: pluginId,
-        targetDeviceId: deviceId,
-        targetPlatform,
-        piSessionsDir: deps.paths.piSessionsDir,
-        sessionRegistry: deps.sessionRegistry,
-        runningTasks: deps.tasks.running.values(),
-      });
-    }
-    routing.assertDeviceTurnAvailable(pluginId, deviceId, sessionId);
-    deps.tasks.running.set(taskId, rec);
-    routing.activeDeviceTurns.set(deviceKey, sessionId);
-  });
+  const releaseReservation = routing.reserveDeviceTurn(pluginId, deviceId, sessionId);
+  try {
+    await deps.sessionRegistry.withSessionLock(sessionId, async () => {
+      if (req.sessionId && !req.newSession) {
+        await assertSessionTargetCompatible({
+          sessionId,
+          newSession: req.newSession,
+          targetPluginId: pluginId,
+          targetDeviceId: deviceId,
+          targetPlatform,
+          piSessionsDir: deps.paths.piSessionsDir,
+          sessionRegistry: deps.sessionRegistry,
+          runningTasks: deps.tasks.running.values(),
+        });
+      }
+      routing.assertDeviceTurnAvailable(pluginId, deviceId, sessionId);
+      deps.tasks.running.set(taskId, rec);
+    });
+  } catch (err) {
+    deps.tasks.running.delete(taskId);
+    releaseReservation();
+    throw err;
+  }
 
   let skyCfg: ReturnType<typeof resolveSkydiveModelConfig>;
   let resolvedSky: ReturnType<typeof resolveLlmEndpoint>;
@@ -436,7 +470,7 @@ async function runDirectSkydiveTask(
     platform = targetPlatform !== "unknown" ? targetPlatform : await resolveDevicePlatform(plugin, deviceId);
   } catch (err) {
     deps.tasks.running.delete(taskId);
-    if (routing.activeDeviceTurns.get(deviceKey) === sessionId) routing.activeDeviceTurns.delete(deviceKey);
+    releaseReservation();
     throw err;
   }
   publishUpdate();
@@ -515,7 +549,7 @@ async function runDirectSkydiveTask(
       rec.isTerminal = true;
     } finally {
       taskTimeout.clear();
-      if (routing.activeDeviceTurns.get(deviceKey) === sessionId) routing.activeDeviceTurns.delete(deviceKey);
+      releaseReservation();
       deps.tasks.running.delete(taskId);
       rec.finishedAtMs = Date.now();
       deps.tasks.completed.set(taskId, rec);

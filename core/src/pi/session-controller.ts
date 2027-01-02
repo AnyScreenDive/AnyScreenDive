@@ -2,65 +2,55 @@
 
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import path from "node:path";
 import type { LlmEndpointConfig, RunCard } from "@anyscreendive/protocol";
 import PQueue from "p-queue";
-import { resolveLlmEndpoint } from "../llm/registry.ts";
-import { applyPiStreamRequestBounds, createSessionFetch } from "../llm/stream-fetch.ts";
 import type { SkydiveWebFixtureContext } from "../server/extension-types.ts";
-import { fileExists } from "../shared/utils.ts";
+import { normalizeRunCardAssetUrls } from "../skydive/run-card-urls.ts";
 import { isAskUserReplyText } from "./global-session-index.ts";
-import { createBridgedOspPluginTools, createHostTools, wrapWithPiDefineTool, type HostToolDefinition, type HostToolsContext, type SessionDeviceTarget } from "./host-tools.ts";
+import type { SessionDeviceTarget } from "./host-tools.ts";
 import type { PiRuntime } from "./pi-chunk.ts";
-import { buildSystemPrompt } from "./prompt.ts";
+import {
+  applyActiveTurnRunCard,
+  buildActiveTurnSnapshot,
+  createActiveTurnState,
+  reduceActiveTurnEvent,
+  type ActiveTurnSnapshot,
+  type ActiveTurnState,
+} from "./pure-active-turn.ts";
 import { createAskUserDismissEvent, createAskUserEvent, createSurfaceEvent, wrapAgUiEnvelope, type AgUiSurface } from "./pure-agui.ts";
 import { buildAskUserResultPayload, createAskUserRuntimeState, type AskUserRequest, type AskUserRuntimeState, type InteractionMode, type ResolveAskUserInput } from "./pure-ask-user.ts";
-import { createContextImagesController, createTurnImageReadGuard, defaultContextWindowForModel, pruneHistoricalContextImages, pruneInTurnScreenshots, type ContextImagesController, type ContextMessageLike } from "./pure-context-images.ts";
-import { createToolResultTrimHandler } from "./pure-output-trim.ts";
-import { TurnEventAccumulator } from "./session-events.ts";
-import { buildIsolatedBashSpawnEnv, createPersistedMessage, deleteSessionArtifacts, isPathInsideDir, listSessionSummaries, normalizePersistedRunCards, normalizeThinkingLevel, readJsonlFileTolerant, readUiProjection, writeUiProjectionAtomic, type PersistedChatMessage, type SessionSummaryItem } from "./session-persistence.ts";
-import { normalizeRunCardAssetUrls } from "../skydive/run-card-urls.ts";
-import { applyActiveTurnRunCard, buildActiveTurnSnapshot, createActiveTurnState, reduceActiveTurnEvent, type ActiveTurnSnapshot, type ActiveTurnState } from "./pure-active-turn.ts";
+import { createContextImagesController, createTurnImageReadGuard, pruneHistoricalContextImages, type ContextImagesController } from "./pure-context-images.ts";
 import type { SessionControllerOptions, SessionDeviceBinding } from "./session-controller-options.ts";
-import { resolveSessionSkills, type PluginSkillsBundle } from "./session-skills.ts";
+import { TurnEventAccumulator } from "./session-events.ts";
+import {
+  createPersistedMessage,
+  deleteSessionArtifacts,
+  isPathInsideDir,
+  listSessionSummaries,
+  normalizePersistedRunCards,
+  normalizeThinkingLevel,
+  readJsonlFileTolerant,
+  readUiProjection,
+  writeUiProjectionAtomic,
+  type PersistedChatMessage,
+  type SessionSummaryItem,
+} from "./session-persistence.ts";
+import {
+  computeLlmSignature,
+  createInitializedPiSession,
+  hydrateSessionJsonlPath,
+  loadLazyPiRuntime,
+  normalizePersistedUserImages,
+  resolvePiProviderApiKey,
+  type PiAgentSessionLike,
+} from "./session-runtime-builder.ts";
+import type { PluginSkillsBundle } from "./session-skills.ts";
 
+export { resolvePiProviderApiKey };
 export type { PluginSkillsBundle, SessionControllerOptions };
-
-const DEFAULT_ALLOWED_DEVICE_ENV_KEYS = Object.freeze(["ANYSCREENDIVE_PLUGIN_ID", "ANYSCREENDIVE_DEVICE_ID", "ANYSCREENDIVE_PLATFORM", "NO_PROXY", "no_proxy"]);
-
-interface PiAgentSessionLike {
-  readonly sessionId?: string;
-  readonly model?: unknown;
-  readonly messages?: ContextMessageLike[];
-  prompt(text: string, opts?: { images?: Array<{ type: "image"; data: string; mimeType: string }> }): Promise<void>;
-  readonly isStreaming: boolean;
-  steer(text: string): Promise<"queued" | "handled">;
-  compact?(customInstructions?: string): Promise<unknown>;
-  abort?(): Promise<void> | void;
-  subscribe?(listener: (event: Record<string, unknown>) => void): () => void;
-  dispose?(): Promise<void> | void;
-}
-
-let defaultPiChunkPromise: Promise<PiRuntime> | null = null;
-function loadLazyPiRuntime(): Promise<PiRuntime> {
-  if (!defaultPiChunkPromise) {
-    const chunkPath = import.meta.url.endsWith(".mjs") ? "./pi-chunk.mjs" : "./pi-chunk.ts";
-    defaultPiChunkPromise = (import(chunkPath) as Promise<{ loadPiRuntime: () => Promise<PiRuntime> }>)
-      .then((mod) => mod.loadPiRuntime())
-      .catch((err) => {
-        defaultPiChunkPromise = null;
-        throw err;
-      });
-  }
-  return defaultPiChunkPromise;
-}
-
-export function resolvePiProviderApiKey(provider: string, apiKey: string | null | undefined): string {
-  const trimmed = apiKey?.trim() ?? "";
-  if (trimmed) return trimmed;
-  return provider === "ollama" ? "ollama" : "";
-}
+export { SessionRegistry, type SessionRegistryOptions } from "./session-registry.ts";
 
 export class SessionController extends EventEmitter implements AsyncDisposable {
   readonly sessionId: string;
@@ -99,6 +89,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
   private activeTurnState: ActiveTurnState = createActiveTurnState();
   private activeTurnId: string | null = null;
   private activeDeadlineMs: number | null = null;
+  private activeTaskTimeoutSec: number | null = null;
   private lastRunId: string | undefined;
   private readonly pendingRunCards = new Map<string, RunCard>();
   private readonly pendingAskUserResolvers = new Map<string, (reply: { ok: boolean; result?: unknown; error?: string }) => void>();
@@ -143,38 +134,15 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
   get pluginId() { return this.binding.pluginId; }
   get deviceId() { return this.binding.deviceId; }
   get platform() { return this.binding.platform; }
-
-  get currentLlmConfig(): LlmEndpointConfig {
-    return this.activeLlmConfig;
-  }
-
-  get isTurnActive(): boolean {
-    return this.activeTurnCount > 0 || this.serialQueue.size > 0 || this.serialQueue.pending > 0;
-  }
-
-  get writeActionLatched(): boolean {
-    return this.hasWriteAction;
-  }
-
-  get attemptedWriteTools(): string[] {
-    return [...this.attemptedWriteToolSet];
-  }
-
-  get isOffline(): boolean {
-    return this.offline;
-  }
-
-  get pendingQuestion(): AskUserRequest | null {
-    return this.askUserState.getPendingQuestion();
-  }
-
-  get activeTurnStartedAtMs(): number | null {
-    return this.activeTurnCount > 0 ? this.activeTurnState.startedAtMs : null;
-  }
-
-  get activeTurnPhase(): ActiveTurnState["phase"] | null {
-    return this.activeTurnCount > 0 ? this.activeTurnState.phase : null;
-  }
+  get currentLlmConfig(): LlmEndpointConfig { return this.activeLlmConfig; }
+  get isTurnActive(): boolean { return this.activeTurnCount > 0 || this.serialQueue.size > 0 || this.serialQueue.pending > 0; }
+  get writeActionLatched(): boolean { return this.hasWriteAction; }
+  get attemptedWriteTools(): string[] { return [...this.attemptedWriteToolSet]; }
+  get isOffline(): boolean { return this.offline; }
+  get pendingQuestion(): AskUserRequest | null { return this.askUserState.getPendingQuestion(); }
+  get activeTurnStartedAtMs(): number | null { return this.activeTurnCount > 0 ? this.activeTurnState.startedAtMs : null; }
+  get activeTurnPhase(): ActiveTurnState["phase"] | null { return this.activeTurnCount > 0 ? this.activeTurnState.phase : null; }
+  get currentAgUiSurfaces(): readonly AgUiSurface[] { return this.activeTurnState.aguiSurfaces; }
 
   /** In-flight assistant snapshot for late-joining clients; null once the turn has finished persisting. */
   getActiveTurnSnapshot(): ActiveTurnSnapshot | null {
@@ -212,6 +180,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     readonly thinkingLevel?: string;
     readonly locale?: string;
     readonly deadlineMs?: number | null;
+    readonly taskTimeoutSec?: number | null;
     readonly skydiveFixtures?: SkydiveWebFixtureContext;
   }): Promise<void> {
     if (this.disposed) return Promise.reject(new Error("SessionController is disposed"));
@@ -241,13 +210,14 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     if (!resolver && pending?.requestId !== input.requestId) return false;
     const resultPayload = buildAskUserResultPayload(input);
     const status = resultPayload.status === "cancelled" ? "cancelled" : "submitted";
-    this.askUserState.dispatch({
-      type: "respond",
-      response: resultPayload,
-    });
+    this.askUserState.dispatch({ type: "respond", response: resultPayload });
     if (resolver) {
       this.pendingAskUserResolvers.delete(input.requestId);
-      resolver({ ok: status !== "cancelled", result: resultPayload, ...(status === "cancelled" ? { error: "Cancelled by user" } : {}) });
+      resolver({
+        ok: status !== "cancelled",
+        result: resultPayload,
+        ...(status === "cancelled" ? { error: "Cancelled by user" } : {}),
+      });
     }
     this.emit("event", wrapAgUiEnvelope(createAskUserDismissEvent({ requestId: input.requestId, status })));
     void this.persistProjection();
@@ -294,9 +264,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     if (this.disposed) throw new Error("SessionController is disposed");
     if (this.isTurnActive) throw new Error("Cannot compact an active session");
     const session = await this.ensureSession();
-    if (typeof session.compact !== "function") {
-      throw new Error("Context compaction is unavailable on this Pi session");
-    }
+    if (typeof session.compact !== "function") throw new Error("Context compaction is unavailable on this Pi session");
     const result = await session.compact(customInstructions);
     this.contextImages.emitContextState();
     await this.persistProjection();
@@ -304,10 +272,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
   }
 
   async readSessionJsonl(sessionId = this.sessionId) {
-    const file =
-      sessionId === this.sessionId && this.jsonlPath
-        ? this.jsonlPath
-        : path.join(this.sessionDir, `${sessionId}.jsonl`);
+    const file = sessionId === this.sessionId && this.jsonlPath ? this.jsonlPath : path.join(this.sessionDir, `${sessionId}.jsonl`);
     return readJsonlFileTolerant(file);
   }
 
@@ -332,33 +297,8 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
         const existing = await readUiProjection(this.sessionDir, this.sessionId);
         this.projectionHydrated = true;
         if (!existing) {
-  const refFile = path.join(this.sessionDir, `${this.sessionId}.jsonl.ref`);
-          const refTarget = (await readFile(refFile, "utf8").catch(() => "")).trim();
-          if (refTarget && isPathInsideDir(refTarget, this.sessionDir) && (await fileExists(refTarget))) {
-            this.jsonlPath = refTarget;
-            return;
-          }
-          const names = await readdir(this.sessionDir).catch(() => [] as string[]);
-          let newest: { file: string; mtimeMs: number } | null = null;
-          for (const name of names) {
-            if (!name.endsWith(".jsonl")) continue;
-            const file = path.join(this.sessionDir, name);
-            if (!isPathInsideDir(file, this.sessionDir)) continue;
-            let matches = name === `${this.sessionId}.jsonl` || name.endsWith(`_${this.sessionId}.jsonl`);
-            if (!matches) {
-              const firstLine = ((await readFile(file, "utf8").catch(() => "")).split("\n", 1)[0] ?? "").trim();
-              if (firstLine) {
-                try {
-                  const hdr = JSON.parse(firstLine) as { sessionId?: unknown };
-                  matches = hdr.sessionId === this.sessionId;
-                } catch {}
-              }
-            }
-            if (!matches) continue;
-            const info = await stat(file).catch(() => null);
-            if (info?.isFile() && (!newest || info.mtimeMs >= newest.mtimeMs)) newest = { file, mtimeMs: info.mtimeMs };
-          }
-          if (newest) this.jsonlPath = newest.file;
+          const found = await hydrateSessionJsonlPath(this.sessionDir, this.sessionId);
+          if (found) this.jsonlPath = found;
           return;
         }
         this.projectionMessages = [...existing.messages];
@@ -378,10 +318,6 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     const payload = wrapAgUiEnvelope(createSurfaceEvent({ surface, mode }), this.accumulator.activeTurnId);
     this.applyTurnEvent(payload);
     this.emit("event", payload);
-  }
-
-  get currentAgUiSurfaces(): readonly AgUiSurface[] {
-    return this.activeTurnState.aguiSurfaces;
   }
 
   private async persistAssistantTurn(
@@ -454,355 +390,70 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
 
   private async ensureSession(): Promise<PiAgentSessionLike> {
     const llmCfg = this.activeLlmConfig;
-    const llmSig = JSON.stringify([
-      llmCfg.provider,
-      llmCfg.baseUrl,
-      llmCfg.model,
-      llmCfg.apiKeyEnv ?? "",
-      llmCfg.apiKey ?? "",
-      Boolean(llmCfg.statefulKvCache),
-      llmCfg.contextWindow ?? 0,
-      llmCfg.maxTokens ?? 0,
-      llmCfg.headers ?? null,
-      llmCfg.availableModels ?? null,
-      this.activeLocale ?? "",
-      this.activeThinkingLevel,
-    ]);
+    const llmSig = computeLlmSignature(llmCfg, this.activeLocale, this.activeThinkingLevel);
     if (this.session && llmSig === this.activeLlmSig) return this.session;
-    if (this.sessionDisposables) {
-      await this.releaseActiveSessionRuntime();
-    }
+    if (this.sessionDisposables) await this.releaseActiveSessionRuntime();
     this.activeLlmSig = llmSig;
     const runtime = (this.runtime ??= await loadLazyPiRuntime());
     await mkdir(this.sessionDir, { recursive: true });
-
     const stack = new AsyncDisposableStack();
     this.sessionDisposables = stack;
     try {
-
-    const fetchHandle = createSessionFetch();
-    stack.defer(() => fetchHandle.dispose());
-    let effectiveFetch: typeof fetch = fetchHandle.fetch;
-    this.activeSessionFetchFlush = null;
-    if (this.opts.piExtension?.wrapSessionFetch) {
-      const wrappedFetch = await this.opts.piExtension.wrapSessionFetch(fetchHandle.fetch, {
-        sessionId: this.sessionId,
-        sessionDir: this.sessionDir,
-        pluginId: this.pluginId,
-        deviceId: this.deviceId,
-        platform: this.platform,
-      });
-      effectiveFetch = wrappedFetch.fetch;
-      this.activeSessionFetchFlush = wrappedFetch.flush ?? null;
-      if (wrappedFetch.dispose) {
-        stack.defer(async () => {
-          this.activeSessionFetchFlush = null;
-          try {
-            await wrappedFetch.dispose?.();
-          } catch {}
-        });
-      }
-    }
-
-    const resolvedLlm = resolveLlmEndpoint(llmCfg, this.opts.hostEnv ?? {});
-    const initialBinding = this.binding;
-    const devices = await initialBinding.port.listDevices().catch(() => []);
-    const matchedDevice = devices.find((d) => d.id === this.deviceId);
-    const deviceCaps = initialBinding.deviceCapabilities ?? matchedDevice?.capabilities;
-    const { skillNames, loadedSkills, inlineSkillDir } = await resolveSessionSkills({
-      runtime,
-      sessionDir: this.sessionDir,
-      dataRoot: this.opts.cwd,
-      sessionId: this.sessionId,
-      pluginId: this.pluginId,
-      platform: this.platform,
-      bundle: await this.opts.getPluginSkills?.(this.pluginId) ?? null,
-      allowedDeviceSkills: matchedDevice?.skills,
-      filterSessionSkill: this.opts.piExtension?.filterSessionSkill?.bind(this.opts.piExtension),
-    });
-    if (inlineSkillDir) this.inlineSkillDir = inlineSkillDir;
-    const toolkits = await initialBinding.port.listTools(this.deviceId).catch(() => []);
-    const controller = this;
-    const hostToolsCtx: HostToolsContext = {
-      sessionId: this.sessionId,
-      get pluginId() { return controller.pluginId; },
-      get deviceId() { return controller.deviceId; },
-      get platform() { return controller.platform; },
-      get port() { return controller.binding.port; },
-      toolkits,
-      ...(this.opts.rebindDevice ? { rebindDevice: (target: SessionDeviceTarget) => this.rebindDevice(target) } : {}),
-      toolDispatcher: this.opts.toolDispatcher,
-      askUserState: this.askUserState,
-      runSkydive: (input, signal, onProgress, onCardUpdate) =>
-        this.opts.runSkydive(input, signal, onProgress, this.binding, onCardUpdate),
-      getDefaultSkydiveConfig: () => ({ ...this.opts.getDefaultSkydiveConfig(), ...(this.activeTurnFixtures ?? {}) }),
-      getGeneration: () => this.binding.getGeneration?.(),
-      getOriginalUserPrompt: () => this.lastUserPrompt,
-      getTaskDeadlineMs: () => this.activeDeadlineMs,
-      diagnoseDevice: this.opts.diagnoseDevice && ((input, signal) => this.opts.diagnoseDevice!(this.binding, input, signal)),
-      recordRunReview: this.opts.recordRunReview && ((input, signal) => {
-        const message = this.projectionMessages.findLast((msg) => msg.runCard || msg.toolCalls?.some((tool) => tool.runCard));
-        const priorCard = message?.toolCalls?.findLast((tool) => tool.runCard)?.runCard ?? message?.runCard;
-        return this.opts.recordRunReview!({ ...input, runId: input.runId ?? this.lastRunId ?? priorCard?.runId }, signal);
-      }),
-      promptAskUser:
-        this.opts.promptAskUser ??
-        ((request, sig) =>
+      const built = await createInitializedPiSession({
+        opts: this.opts, runtime, stack, llmCfg,
+        activeThinkingLevel: this.activeThinkingLevel, activeLocale: this.activeLocale,
+        initialBinding: this.binding, jsonlPath: this.jsonlPath, askUserState: this.askUserState,
+        getCurrentBinding: () => this.binding,
+        getActiveTurnFixtures: () => this.activeTurnFixtures as Record<string, unknown> | null,
+        getLastUserPrompt: () => this.lastUserPrompt,
+        getActiveDeadlineMs: () => this.activeDeadlineMs,
+        getActiveTaskTimeoutSec: () => this.activeTaskTimeoutSec,
+        getLastPriorRunId: () => {
+          const message = this.projectionMessages.findLast((msg) => msg.runCard || msg.toolCalls?.some((tool) => tool.runCard));
+          const priorCard = message?.toolCalls?.findLast((tool) => tool.runCard)?.runCard ?? message?.runCard;
+          return this.lastRunId ?? priorCard?.runId;
+        },
+        hasActiveRunCard: () => this.accumulator.hasRunCard,
+        rebindDevice: (target) => this.rebindDevice(target),
+        promptAskUser: this.opts.promptAskUser ?? ((request, sig) =>
           new Promise((resolve) => {
             this.pendingAskUserResolvers.set(request.requestId, resolve);
-            this.emit(
-              "event",
-              wrapAgUiEnvelope(createAskUserEvent({ request: request as unknown as Record<string, unknown>, sessionId: this.sessionId })),
-            );
+            this.emit("event", wrapAgUiEnvelope(createAskUserEvent({ request: request as unknown as Record<string, unknown>, sessionId: this.sessionId })));
             void this.persistProjection();
-            sig?.addEventListener(
-              "abort",
-              () => {
-                if (this.pendingAskUserResolvers.delete(request.requestId)) resolve({ ok: false, error: "Aborted" });
-              },
-              { once: true },
-            );
+            sig?.addEventListener("abort", () => { if (this.pendingAskUserResolvers.delete(request.requestId)) resolve({ ok: false, error: "Aborted" }); }, { once: true });
           })),
-      emitNeedsInput: (payload) => this.emit("event", payload),
-      emitSurface: (surface: AgUiSurface, mode) => this.emitAgUiSurface(surface, mode),
-      onRunCard: (toolCallId, runCard) => {
-        const normalizedCard = normalizeRunCardAssetUrls(runCard);
-        this.lastRunId = normalizedCard.runId;
-        this.pendingRunCards.set(toolCallId, normalizedCard);
-        this.activeTurnState = applyActiveTurnRunCard(this.activeTurnState, toolCallId, normalizedCard);
-      },
-      hasActiveRunCard: () => this.accumulator.hasRunCard,
-      onWriteActionLatched: (toolName?: string) => {
-        this.hasWriteAction = true;
-        const name = toolName?.trim();
-        if (name) this.attemptedWriteToolSet.add(name);
-        this.opts.onWriteActionLatched?.();
-      },
-    };
-    const hostTools = createHostTools(hostToolsCtx, runtime, this.opts.piExtension);
-    const pluginTools = createBridgedOspPluginTools(toolkits, hostToolsCtx)
-      .filter((tool) => this.opts.piExtension?.filterPluginTools?.(hostToolsCtx, tool.name) !== false)
-      .map((tool) => wrapWithPiDefineTool(runtime, {
-      ...tool,
-      execute: (...args) => {
-        if (this.binding !== initialBinding) throw new Error("Device-scoped tools refresh on the next turn");
-        return tool.execute(...args);
-      },
-    }));
-    const extraTools = this.opts.piExtension?.registerHostTools
-      ? (await this.opts.piExtension.registerHostTools(hostToolsCtx)).map((t) => wrapWithPiDefineTool(runtime, t))
-      : [];
-    const allCustomTools: HostToolDefinition[] = [...hostTools, ...pluginTools, ...extraTools];
-    const allowedEnvKeys = this.opts.allowedDeviceEnvKeys ?? DEFAULT_ALLOWED_DEVICE_ENV_KEYS;
-    const extBashEnv = this.opts.piExtension?.resolveBashEnv
-      ? await this.opts.piExtension.resolveBashEnv({
-          sessionId: this.sessionId,
-          pluginId: this.pluginId,
-          deviceId: this.deviceId,
-          platform: this.platform,
-        })
-      : null;
-    const isolatedEnv = () => buildIsolatedBashSpawnEnv(
-      this.opts.hostEnv ?? {},
-      {
-        ANYSCREENDIVE_PLUGIN_ID: this.pluginId,
-        ANYSCREENDIVE_DEVICE_ID: this.deviceId,
-        ANYSCREENDIVE_PLATFORM: this.platform,
-        ...(this.binding.deviceEnv ?? {}),
-      },
-      allowedEnvKeys,
-      extBashEnv,
-    );
-
-    const bashCwd = this.opts.bashCwd ?? path.join(this.opts.cwd, "scratch");
-    await mkdir(bashCwd, { recursive: true, mode: 0o700 });
-    const bashTool = runtime.createBashToolDefinition(bashCwd, {
-      spawnHook: (spawnCtx) => ({ ...spawnCtx, env: isolatedEnv() }),
-    });
-
-    const trimHandler = createToolResultTrimHandler({ customPolicy: this.opts.piExtension?.outputTrimPolicy });
-    const toolNames = allCustomTools.map((t) => t.name);
-    const deviceName = initialBinding.deviceName ?? matchedDevice?.name;
-    const appendix = this.opts.piExtension?.buildSystemPromptAppendix
-      ? await this.opts.piExtension.buildSystemPromptAppendix({
-          sessionId: this.sessionId,
-          pluginId: this.pluginId,
-          deviceId: this.deviceId,
-          platform: this.platform,
-          deviceName,
-          locale: this.activeLocale,
-          toolNames,
-          skillNames,
-        })
-      : undefined;
-    const systemPrompt = buildSystemPrompt({
-      pluginId: this.pluginId,
-      deviceId: this.deviceId,
-      platform: this.platform,
-      deviceName,
-      nativeWidth: deviceCaps?.nativeWidth,
-      nativeHeight: deviceCaps?.nativeHeight,
-      logicalWidth: deviceCaps?.logicalWidth,
-      logicalHeight: deviceCaps?.logicalHeight,
-      scaleFactor: deviceCaps?.scaleFactor,
-      inputCapabilities: deviceCaps?.inputs,
-      toolNames,
-      skillNames,
-      locale: this.activeLocale,
-      appendix,
-    });
-
-    const modelRuntime = await runtime.ModelRuntime.create({
-      refreshOnCreate: false,
-      allowModelNetwork: false,
-    });
-    stack.defer(() => modelRuntime.dispose());
-    const piApi =
-      resolvedLlm.provider === "anthropic"
-        ? "anthropic-messages"
-        : resolvedLlm.provider === "openai-responses"
-          ? "openai-responses"
-          : "openai-completions";
-    const registeredIds = [...new Set([resolvedLlm.model, ...(llmCfg.availableModels ?? [])].map((m) => m.trim()).filter(Boolean))];
-    modelRuntime.registerProvider(resolvedLlm.provider, {
-      baseUrl: resolvedLlm.baseUrl,
-      apiKey: resolvePiProviderApiKey(resolvedLlm.provider, resolvedLlm.apiKey),
-      api: piApi,
-      ...(llmCfg.headers ? { headers: llmCfg.headers } : {}),
-      models: registeredIds.map((id) => ({
-        id,
-        name: id,
-        api: piApi,
-        input: ["text", "image"],
-        reasoning: this.activeThinkingLevel !== "off",
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        contextWindow: llmCfg.contextWindow ?? defaultContextWindowForModel(id),
-        maxTokens: llmCfg.maxTokens ?? 8192,
-      })),
-    });
-    const resolvedModel = modelRuntime.getModel(resolvedLlm.provider, resolvedLlm.model);
-
-    const hostHooksExt = {
-      id: "anyscreendive-session-hooks",
-      name: "anyscreendive-session-hooks",
-      factory: (pi: {
-        on?: (event: string, fn: (...args: unknown[]) => unknown) => void;
-      }) => {
-        pi.on?.("before_tool_call", () => this.askUserState.onBeforeToolCall());
-        pi.on?.("tool_result", (ev: unknown) => {
-          const rec = ev as Parameters<typeof trimHandler>[0];
-          const guarded = this.turnImageReadGuard.onToolResult(rec);
-          return trimHandler(guarded ? { ...rec, ...guarded } : rec) ?? guarded;
-        });
-      },
-    };
-
-    const agentsFiles = this.opts.piExtension?.loadAgentsFiles
-      ? await this.opts.piExtension.loadAgentsFiles({
-          sessionId: this.sessionId,
-          pluginId: this.pluginId,
-          deviceId: this.deviceId,
-          platform: this.platform,
-        })
-      : null;
-    const agentDir = path.join(this.sessionDir, "_agent");
-    await mkdir(agentDir, { recursive: true });
-    const resourceLoader = new runtime.DefaultResourceLoader({
-      cwd: this.opts.cwd,
-      agentDir,
-      noSkills: true,
-      noPromptTemplates: true,
-      noThemes: true,
-      noContextFiles: true,
-      noExtensions: true,
-      ...(agentsFiles?.length ? { agentsFilesOverride: () => ({ agentsFiles: [...agentsFiles] }) } : {}),
-      skillsOverride: () => ({ skills: loadedSkills, diagnostics: [] }),
-      systemPromptOverride: () => systemPrompt,
-      extensionFactories: [hostHooksExt.factory],
-    } as unknown as ConstructorParameters<PiRuntime["DefaultResourceLoader"]>[0]);
-    await resourceLoader.reload();
-
-    const canReopen =
-      Boolean(this.jsonlPath) &&
-      isPathInsideDir(this.jsonlPath!, this.sessionDir) &&
-      (await fileExists(this.jsonlPath!));
-    const sessionManager = canReopen
-      ? runtime.SessionManager.open(this.jsonlPath!, this.sessionDir, this.opts.cwd)
-      : runtime.SessionManager.create(this.opts.cwd, this.sessionDir);
-    const activeJsonl = sessionManager.getSessionFile?.() ?? null;
-    if (activeJsonl && isPathInsideDir(activeJsonl, this.sessionDir)) {
-      this.jsonlPath = activeJsonl;
-      await writeFile(path.join(this.sessionDir, `${this.sessionId}.jsonl.ref`), activeJsonl, {
-        encoding: "utf8",
-        mode: 0o600,
-      }).catch(() => {});
-    }
-
-    const settingsManager = runtime.SettingsManager.inMemory({
-      defaultThinkingLevel: this.activeThinkingLevel,
-    } as unknown as Parameters<PiRuntime["SettingsManager"]["inMemory"]>[0]);
-
-    const created = await runtime.createAgentSession({
-      cwd: this.opts.cwd,
-      agentDir,
-      sessionManager,
-      settingsManager,
-      resourceLoader,
-      customTools: [bashTool, ...allCustomTools] as unknown as Parameters<PiRuntime["createAgentSession"]>[0] extends { customTools?: infer T } ? T : never,
-      modelRuntime,
-      model: resolvedModel,
-      thinkingLevel: this.activeThinkingLevel as Parameters<PiRuntime["createAgentSession"]>[0] extends { thinkingLevel?: infer T } ? T : never,
-    });
-
-    const agent = created.session.agent;
-    // A rebinding tool cannot run alongside an operation using the previous device.
-    if (this.opts.rebindDevice && extraTools.length) agent.toolExecution = "sequential";
-    const origStream = agent.streamFunction;
-    if (typeof origStream === "function") {
-      const wrapped: typeof origStream = (model, context, options) => {
-        let nextContext = context;
-        if (
-          this.activeLlmConfig.statefulKvCache !== true &&
-          context &&
-          typeof context === "object" &&
-          Array.isArray((context as { messages?: unknown }).messages)
-        ) {
-          const pruned = pruneInTurnScreenshots(context.messages as unknown as ContextMessageLike[], {
-            statefulKvCache: false,
-            keepRecentImages: 6,
-          });
-          if (pruned.replacedCount > 0) {
-            nextContext = { ...context, messages: pruned.messages as unknown as typeof context.messages };
+        emitNeedsInput: (payload) => this.emit("event", payload),
+        emitSurface: (surface, mode) => this.emitAgUiSurface(surface, mode),
+        onRunCard: (toolCallId, runCard) => {
+          const normalizedCard = normalizeRunCardAssetUrls(runCard);
+          this.lastRunId = normalizedCard.runId;
+          this.pendingRunCards.set(toolCallId, normalizedCard);
+          this.activeTurnState = applyActiveTurnRunCard(this.activeTurnState, toolCallId, normalizedCard);
+        },
+        onWriteActionLatched: (toolName) => {
+          this.hasWriteAction = true;
+          const name = toolName?.trim();
+          if (name) this.attemptedWriteToolSet.add(name);
+          this.opts.onWriteActionLatched?.();
+        },
+        onToolResultGuard: (ev) => this.turnImageReadGuard.onToolResult(ev),
+        onSessionEvent: (rec) => {
+          this.accumulator.handleSessionEvent(rec);
+          if (rec.type === "tool_execution_end" && rec.toolName === "ask_user" && this.askUserState.getPendingQuestion() !== null && this.askUserState.getInteractionMode() === "non_interactive") {
+            this.activeAbort?.abort();
+            void this.session?.abort?.();
           }
-        }
-        return origStream(model, nextContext, applyPiStreamRequestBounds(options, effectiveFetch, this.activeDeadlineMs));
-      };
-      runtime.markRuntimeStreamFunction(wrapped, modelRuntime);
-      agent.streamFunction = wrapped;
-    }
-
-    const session = created.session as unknown as PiAgentSessionLike;
-    this.session = session;
-    stack.defer(() => created.session.dispose?.());
-    if (created.session.subscribe) {
-      const unsub = created.session.subscribe((event) => {
-        const rec = event as unknown as Record<string, unknown>;
-        this.accumulator.handleSessionEvent(rec);
-        if (
-          rec.type === "tool_execution_end" &&
-          rec.toolName === "ask_user" &&
-          this.askUserState.getPendingQuestion() !== null &&
-          this.askUserState.getInteractionMode() === "non_interactive"
-        ) {
-          this.activeAbort?.abort();
-          void this.session?.abort?.();
-        }
+        },
+        getStatefulKvCache: () => this.activeLlmConfig.statefulKvCache === true,
       });
-      stack.defer(() => unsub());
-    }
-    return session;
+      this.activeSessionFetchFlush = built.fetchFlush;
+      this.jsonlPath = built.jsonlPath;
+      if (built.inlineSkillDir) this.inlineSkillDir = built.inlineSkillDir;
+      this.session = built.session;
+      return built.session;
     } catch (err) {
       this.activeLlmSig = "";
+      this.activeSessionFetchFlush = null;
       await this.releaseActiveSessionRuntime();
       throw err;
     }
@@ -817,18 +468,21 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     readonly thinkingLevel?: string;
     readonly locale?: string;
     readonly deadlineMs?: number | null;
+    readonly taskTimeoutSec?: number | null;
     readonly skydiveFixtures?: SkydiveWebFixtureContext;
   }): Promise<void> {
     await this.hydrateProjection();
-    if (input.interactionMode) {
-      this.askUserState.setInteractionMode(input.interactionMode);
-    }
+    if (input.interactionMode) this.askUserState.setInteractionMode(input.interactionMode);
     this.askUserState.resetForTurn();
     this.turnImageReadGuard.reset();
     const tid = input.turnId?.trim() || `turn-${randomUUID()}`;
     this.activeTurnId = tid;
     this.activeDeadlineMs =
       typeof input.deadlineMs === "number" && Number.isFinite(input.deadlineMs) ? input.deadlineMs : null;
+    this.activeTaskTimeoutSec =
+      typeof input.taskTimeoutSec === "number" && Number.isFinite(input.taskTimeoutSec) && input.taskTimeoutSec > 0
+        ? input.taskTimeoutSec
+        : null;
     this.accumulator.beginTurn(tid);
     this.activeTurnState = createActiveTurnState(Date.now(), "thinking");
     this.activeTurnCount += 1;
@@ -838,32 +492,13 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     try {
       await this.opts.onTurnStart?.(this.pluginId, this.deviceId, tid);
       const baseCfg = await this.refreshLlmConfig();
-      if (input.model?.trim()) {
-        this.activeLlmConfig = { ...baseCfg, model: input.model.trim() };
-      }
+      if (input.model?.trim()) this.activeLlmConfig = { ...baseCfg, model: input.model.trim() };
       this.activeThinkingLevel = normalizeThinkingLevel(input.thinkingLevel ?? this.opts.thinkingLevel);
       if (input.locale?.trim()) this.activeLocale = input.locale.trim();
       if (!this.lastUserPrompt.trim() || !isAskUserReplyText(input.prompt)) this.lastUserPrompt = input.prompt;
       this.pendingRunCards.clear();
-      const userImages = Array.isArray(input.images)
-        ? input.images
-            .filter((img): img is Record<string, unknown> => typeof img === "object" && img !== null)
-            .map((img, i) => ({
-              id: typeof img.id === "string" ? img.id : `img-${Date.now()}-${i}`,
-              name: typeof img.name === "string" ? img.name : `image-${i + 1}`,
-              mimeType: typeof img.mimeType === "string" ? img.mimeType : "image/jpeg",
-              ...(typeof img.relativePath === "string" ? { relativePath: img.relativePath } : {}),
-              ...(typeof img.url === "string" && !img.url.startsWith("data:") ? { url: img.url } : {}),
-              ...(typeof img.byteSize === "number" ? { byteSize: img.byteSize } : {}),
-            }))
-            .filter((img) => Boolean(img.relativePath || img.url))
-        : [];
-      this.projectionMessages.push(
-        createPersistedMessage("user", {
-          text: input.prompt,
-          ...(userImages.length ? { images: userImages } : {}),
-        }),
-      );
+      const userImages = normalizePersistedUserImages(input.images);
+      this.projectionMessages.push(createPersistedMessage("user", { text: input.prompt, ...(userImages.length ? { images: userImages } : {}) }));
       await this.persistProjection();
       let finalText = "";
       let finalTrailingText: string | undefined;
@@ -885,17 +520,13 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       this.on("event", captureTurnEnd);
       try {
         const session = await this.ensureSession();
-        if (abort.signal.aborted) {
-          throw new DOMException("Turn aborted before start", "AbortError");
-        }
+        if (abort.signal.aborted) throw new DOMException("Turn aborted before start", "AbortError");
         if (Array.isArray(session.messages) && session.messages.length > 0) {
           const pruned = pruneHistoricalContextImages(session.messages, {
             statefulKvCache: this.activeLlmConfig.statefulKvCache,
             keepRecentTurns: 0,
           });
-          if (pruned.replacedCount > 0) {
-            session.messages.splice(0, session.messages.length, ...pruned.messages);
-          }
+          if (pruned.replacedCount > 0) session.messages.splice(0, session.messages.length, ...pruned.messages);
         }
         const images = this.contextImages.normalizePromptImages(input.images);
         await session.prompt(input.prompt, images.length ? { images } : undefined);
@@ -942,6 +573,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
         this.activeTurnState = createActiveTurnState();
         this.activeTurnId = null;
         this.activeDeadlineMs = null;
+        this.activeTaskTimeoutSec = null;
       }
       if (this.activeAbort === abort) this.activeAbort = null;
     }
@@ -978,6 +610,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       this.activeAbort = null;
       this.activeTurnId = null;
       this.activeDeadlineMs = null;
+      this.activeTaskTimeoutSec = null;
       this.lastRunId = undefined;
       this.lastUserPrompt = "";
       this.runtime = null;
@@ -992,5 +625,3 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     await this.dispose();
   }
 }
-
-export { SessionRegistry, type SessionRegistryOptions } from "./session-registry.ts";

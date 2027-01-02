@@ -152,12 +152,15 @@ export interface TurnImageReadGuard {
 }
 
 /**
- * Pure per-turn guard against repetitive `read` calls on the exact same unchanged image file
- * (breaks amnesia loops caused by `keepRecentImages` eviction while still allowing up to
- * `maxReadsPerImage` inspections per unique `(path, sha256)` within a single turn).
+ * Pure per-turn guard against repetitive `read` calls on unchanged image files and
+ * byte-identical repeated `device_screenshot` captures (breaks amnesia loops caused
+ * by `keepRecentImages` eviction).
  */
-export function createTurnImageReadGuard(opts: { maxReadsPerImage?: number } = {}): TurnImageReadGuard {
+export function createTurnImageReadGuard(
+  opts: { maxReadsPerImage?: number; maxIdenticalScreenshots?: number } = {},
+): TurnImageReadGuard {
   const maxReads = Math.max(1, Math.trunc(opts.maxReadsPerImage ?? 2));
+  const maxScreenshots = Math.max(1, Math.trunc(opts.maxIdenticalScreenshots ?? 1));
   const counts = new Map<string, number>();
 
   return {
@@ -165,18 +168,31 @@ export function createTurnImageReadGuard(opts: { maxReadsPerImage?: number } = {
       counts.clear();
     },
     onToolResult(ev) {
-      if (!ev || ev.toolName !== "read" || !Array.isArray(ev.content) || ev.content.length === 0) {
+      if (!ev || (ev.toolName !== "read" && ev.toolName !== "device_screenshot") || !Array.isArray(ev.content) || ev.content.length === 0) {
         return undefined;
       }
       const imageBlocks = ev.content.filter((b) => b?.type === "image" && typeof b.data === "string" && b.data.length > 0);
       if (imageBlocks.length === 0) return undefined;
-      const rawPath = extractReadImagePath(ev as ContextMessageLike, ev.input?.path);
-      if (!rawPath) return undefined;
-      const normalizedPath = rawPath.replace(/\\/g, "/").trim();
       const digest = createHash("sha256")
         .update(imageBlocks.map((b) => String(b.data ?? "")).join("|"))
         .digest("hex")
         .slice(0, 16);
+      if (ev.toolName === "device_screenshot") {
+        const key = `device_screenshot|${digest}`;
+        const seen = (counts.get(key) ?? 0) + 1;
+        counts.set(key, seen);
+        if (seen <= maxScreenshots) return undefined;
+        const notice =
+          `[Duplicate screenshot skipped (${seen}x in this turn): pixels are byte-identical to an earlier ` +
+          `device_screenshot in this turn. Reuse your prior observations or perform an action before capturing again.]`;
+        const content = ev.content.map((block) =>
+          block?.type === "image" ? { type: "text", text: notice } : block,
+        );
+        return { content };
+      }
+      const rawPath = extractReadImagePath(ev as ContextMessageLike, ev.input?.path);
+      if (!rawPath) return undefined;
+      const normalizedPath = rawPath.replace(/\\/g, "/").trim();
       const key = `${normalizedPath}|${digest}`;
       const seen = (counts.get(key) ?? 0) + 1;
       counts.set(key, seen);

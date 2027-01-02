@@ -515,52 +515,16 @@ def test_cli_custom_backend_and_osp_pre_navigation_web_fixtures(tmp_path: Path) 
 
         def do_GET(self) -> None:
             if self.path.startswith("/api/v1/devices?pluginId=usb-android"):
-                return self._send_json(200, {
-                    "ok": True,
-                    "devices": [{
-                        "id": "mob-1",
-                        "pluginId": "usb-android",
-                        "platform": "android",
-                        "generation": 1,
-                        "capabilities": {"platform": "android", "codecs": ["jpeg"], "inputs": ["touch"], "nativeWidth": 320, "nativeHeight": 240},
-                    }],
-                })
+                return self._send_json(200, {"ok": True, "devices": [{"id": "mob-1", "pluginId": "usb-android", "platform": "android", "generation": 1, "capabilities": {"platform": "android", "codecs": ["jpeg"], "inputs": ["touch"], "nativeWidth": 320, "nativeHeight": 240}}]})
             if self.path.startswith("/api/v1/devices?pluginId=chrome-cdp"):
-                return self._send_json(200, {
-                    "ok": True,
-                    "devices": [{
-                        "id": "web-1",
-                        "pluginId": "chrome-cdp",
-                        "platform": "web",
-                        "generation": 1,
-                        "capabilities": {"platform": "web", "codecs": ["dirty-rect"], "inputs": ["mouse", "keyboard", "scroll"], "nativeWidth": 320, "nativeHeight": 240},
-                        "meta": {"currentUrl": "about:blank"},
-                    }],
-                })
+                return self._send_json(200, {"ok": True, "devices": [{"id": "web-1", "pluginId": "chrome-cdp", "platform": "web", "generation": 1, "capabilities": {"platform": "web", "codecs": ["dirty-rect"], "inputs": ["mouse", "keyboard", "scroll"], "nativeWidth": 320, "nativeHeight": 240}, "meta": {"currentUrl": "about:blank"}}]})
             if self.path.split("?", 1)[0].endswith("/screenshot"):
-                return self._send_json(200, {
-                    "ok": True,
-                    "mimeType": "image/jpeg",
-                    "width": 320,
-                    "height": 240,
-                    "generation": 1,
-                    "meta": {"currentUrl": "https://app.example.test/dashboard"},
-                    "dataBase64": jpg_b64,
-                })
+                return self._send_json(200, {"ok": True, "mimeType": "image/jpeg", "width": 320, "height": 240, "generation": 1, "meta": {"currentUrl": "https://app.example.test/dashboard"}, "dataBase64": jpg_b64})
             if self.path.endswith("/tools"):
-                return self._send_json(200, {
-                    "toolkits": [{
-                        "toolkitId": "chrome-cdp",
-                        "tools": [
-                            {"name": "navigate", "description": "Navigate", "timeoutMs": 10000, "readOnly": False, "idempotent": True, "isSetupTool": True, "metaArgBindings": {"url": "target_url"}},
-                            {"name": "resize_viewport", "description": "Resize viewport", "timeoutMs": 10000, "readOnly": False, "idempotent": True},
-                            {"name": "set_cookies", "description": "Set cookies", "timeoutMs": 10000, "readOnly": False, "idempotent": True},
-                            {"name": "seed_storage", "description": "Seed storage", "timeoutMs": 10000, "readOnly": False, "idempotent": True},
-                            {"name": "set_headers", "description": "Set headers", "timeoutMs": 10000, "readOnly": False, "idempotent": True},
-                            {"name": "set_http_mock", "description": "Set HTTP mocks", "timeoutMs": 10000, "readOnly": False, "idempotent": True},
-                        ],
-                    }],
-                })
+                return self._send_json(200, {"toolkits": [{"toolkitId": "chrome-cdp", "tools": [
+                    {"name": "navigate", "description": "Navigate", "timeoutMs": 10000, "readOnly": False, "idempotent": True, "isSetupTool": True, "metaArgBindings": {"url": "target_url"}},
+                    *({"name": n, "description": n, "timeoutMs": 10000, "readOnly": False, "idempotent": True} for n in ("resize_viewport", "set_cookies", "seed_storage", "set_headers", "set_http_mock")),
+                ]}]})
             return self._send_json(404, {"ok": False})
 
         def do_POST(self) -> None:
@@ -587,33 +551,11 @@ def test_cli_custom_backend_and_osp_pre_navigation_web_fixtures(tmp_path: Path) 
     base = f"http://127.0.0.1:{srv.server_address[1]}"
 
     cookies_path = tmp_path / "cookies.json"
-    cookies_path.write_text(json.dumps({
-        "cookies": [{"name": "sid", "value": "cookie-123"}],
-        "origins": [{
-            "origin": "https://app.example.test",
-            "localStorage": [{"name": "token", "value": "storage-123"}],
-        }],
-    }), encoding="utf-8")
+    cookies_path.write_text(json.dumps({"cookies": [{"name": "sid", "value": "cookie-123"}], "origins": [{"origin": "https://app.example.test", "localStorage": [{"name": "token", "value": "storage-123"}]}]}), encoding="utf-8")
     headers_path = tmp_path / "headers.json"
-    headers_path.write_text(
-        json.dumps({
-            "headers": {"X-Env": "staging"},
-            "rules": [{"match": "https://app.example.test/api/*", "headers": {"X-Scoped": "yes"}}],
-        }),
-        encoding="utf-8",
-    )
+    headers_path.write_text(json.dumps({"headers": {"X-Env": "staging"}, "rules": [{"match": "https://app.example.test/api/*", "headers": {"X-Scoped": "yes"}}]}), encoding="utf-8")
     mock_path = tmp_path / "mock.json"
-    mock_path.write_text(
-        json.dumps({
-            "rules": [{
-                "name": "profile_mock",
-                "match": {"url": "https://app.example.test/api/profile", "method": "get"},
-                "response": {"status": 200, "json_body": {"ok": True}, "delay_ms": 10},
-                "min_hits": 1,
-            }]
-        }),
-        encoding="utf-8",
-    )
+    mock_path.write_text(json.dumps({"rules": [{"name": "profile_mock", "match": {"url": "https://app.example.test/api/profile", "method": "get"}, "response": {"status": 200, "json_body": {"ok": True}, "delay_ms": 10}, "min_hits": 1}]}), encoding="utf-8")
 
     try:
         # Part A: Pre-navigation OSP Web fixtures execute strictly BEFORE navigation and LLM action turns.
@@ -762,52 +704,18 @@ def test_cli_custom_backend_and_osp_pre_navigation_web_fixtures(tmp_path: Path) 
         strip_redundant_prenav(dup_plan, "https://app.example.test/dashboard")
         assert len(dup_plan.setup_tools) == 1 and dup_plan.setup_tools[0]["args"]["reload"] is True
         assert dup_plan.steps[0].tool_call is None
+        only_nav = SplitPlan(meta=SplitMeta(urls={"URL1": "https://app.example.test/dashboard"}), setup_tools=[{"tool": "navigate", "args": {"url": "URL1"}}], steps=[])
+        strip_redundant_prenav(only_nav, "https://app.example.test/dashboard")
+        assert len(only_nav.setup_tools) == 1
 
         # Part D: Mid-flow --completed-setup-tool navigate skips re-navigation, and non-web skips web pre-nav.
         tool_order.clear()
-        rc_midflow = run_cli([
-            "run",
-            "--backend", "osp",
-            "--osp-url", base,
-            "--plugin-id", "chrome-cdp",
-            "--device-id", "web-1",
-            "--platform", "web",
-            "--url", "https://app.example.test/dashboard",
-            "--completed-setup-tool", "navigate",
-            "--direct",
-            "--no-audit",
-            "--quiet",
-            "--runs-dir", str(tmp_path / "runs_midflow"),
-            "--run-id", "run_midflow",
-            "--base-url", f"{base}/v1",
-            "--api-key", "sk-test",
-            "--model", "test-vlm",
-            "--goal", "Verify dashboard",
-        ])
-        assert rc_midflow == 0
-        assert "navigate" not in [n for n, _ in tool_order]
+        rc_midflow = run_cli(["run", "--backend", "osp", "--osp-url", base, "--plugin-id", "chrome-cdp", "--device-id", "web-1", "--platform", "web", "--url", "https://app.example.test/dashboard", "--completed-setup-tool", "navigate", "--direct", "--no-audit", "--quiet", "--runs-dir", str(tmp_path / "runs_midflow"), "--run-id", "run_midflow", "--base-url", f"{base}/v1", "--api-key", "sk-test", "--model", "test-vlm", "--goal", "Verify dashboard"])
+        assert rc_midflow == 0 and "navigate" not in [n for n, _ in tool_order]
 
         tool_order.clear()
-        rc_nonweb = run_cli([
-            "run",
-            "--backend", "osp",
-            "--osp-url", base,
-            "--plugin-id", "usb-android",
-            "--device-id", "mob-1",
-            "--platform", "android",
-            "--url", "https://app.example.test/deep",
-            "--direct",
-            "--no-audit",
-            "--quiet",
-            "--runs-dir", str(tmp_path / "runs_nonweb"),
-            "--run-id", "run_nonweb",
-            "--base-url", f"{base}/v1",
-            "--api-key", "sk-test",
-            "--model", "test-vlm",
-            "--goal", "Check screen",
-        ])
-        assert rc_nonweb == 0
-        assert "navigate" not in [n for n, _ in tool_order]
+        rc_nonweb = run_cli(["run", "--backend", "osp", "--osp-url", base, "--plugin-id", "usb-android", "--device-id", "mob-1", "--platform", "android", "--url", "https://app.example.test/deep", "--direct", "--no-audit", "--quiet", "--runs-dir", str(tmp_path / "runs_nonweb"), "--run-id", "run_nonweb", "--base-url", f"{base}/v1", "--api-key", "sk-test", "--model", "test-vlm", "--goal", "Check screen"])
+        assert rc_nonweb == 0 and "navigate" not in [n for n, _ in tool_order]
 
         # Part E: RemoteHttpToolkit syncs generation & activeTargetId (including 409) and clamps locate_elements fx/fy,
         # and forensics supersedes supplements when sampled activeTargetId changes.
@@ -877,6 +785,7 @@ def test_cli_custom_backend_and_osp_pre_navigation_web_fixtures(tmp_path: Path) 
                     # Pre-freeze refresh populates mock_tracker on real OspDeviceBackend web run.
                     dev._generation = 11
                     dev._target_id = "tab-other"
+                    dev.ring.push(jpeg_bytes=_make_jpeg_bytes(), width=320, height=240, meta={"target_generation": 11, "target_id": "tab-other"})
                     final_sum = await run_session(
                         device=dev,
                         plan=SplitPlan(steps=[SplitStep(index=1, action="Finish")]),
@@ -889,6 +798,13 @@ def test_cli_custom_backend_and_osp_pre_navigation_web_fixtures(tmp_path: Path) 
                     await dev.stop()
 
             class _FinishLlm:
+                last_usage: dict[str, Any] = {}
+                last_ttft_ms: float | None = 1.0
+                stateful_kv = False
+
+                async def stream_fast_action(self, *_args: Any, **_kwargs: Any):
+                    yield 'done "ok"\n'
+
                 async def complete(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
                     return {"content": 'done "ok"', "usage": {}}
 

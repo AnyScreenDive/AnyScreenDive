@@ -10,6 +10,7 @@ import math
 import os
 import queue
 import re
+import signal
 import sys
 import threading
 import time
@@ -238,7 +239,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
     capture_ref: list[StartupCaptureHandle | None] = [None]
     device_ref: list[DeviceBackend | None] = [None]
 
-    def _on_parent_eof() -> None:
+    def _flush_interrupted(reason: str) -> None:
         if interrupted_flag.is_set():
             return
         interrupted_flag.set()
@@ -265,11 +266,12 @@ async def _cmd_run(args: argparse.Namespace) -> int:
                     case_name=case_name,
                     platform=platform,
                     serial=args.device_id or args.serial or "",
-                    reason="parent_stdin_eof",
+                    reason=reason,
                     recording_path=rec_rel,
                     web_forensics=web_forensics,
                     has_write_action=has_write,
                     token_usage=token_tracker.to_dict() if token_tracker.has_usage else None,
+                    extra_meta=({"splitter": split_meta_ref[0]} if split_meta_ref[0] else None),
                 )
         finally:
             flush_done.set()
@@ -278,10 +280,30 @@ async def _cmd_run(args: argparse.Namespace) -> int:
             if watchdog is not None:
                 watchdog.mark_flushed()
 
+    def _on_parent_eof() -> None:
+        _flush_interrupted("parent_stdin_eof")
+
     def _on_cmd(cmd: dict[str, Any]) -> None:
         if str(cmd.get("type") or cmd.get("cmd") or "").lower() in ("stop", "abort", "cancel"):
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(stop_event.set)
+
+    split_meta_ref: list[dict[str, Any] | None] = [None]
+    prev_sig_handlers: dict[int, Any] = {}
+    if threading.current_thread() is threading.main_thread():
+        def _on_signal(signum: int, _frame: Any) -> None:
+            sig_name = signal.Signals(signum).name.lower() if signum in signal.Signals._value2member_map_ else f"sig{signum}"
+            if not interrupted_flag.is_set():
+                threading.Thread(
+                    target=_flush_interrupted, args=(f"signal_{sig_name}",), name=f"skydive-{sig_name}-flush", daemon=True
+                ).start()
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(stop_event.set)
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with contextlib.suppress(ValueError, OSError):
+                prev_sig_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _on_signal)
 
     if _should_enable_watchdog():
         watchdog = ParentStdinWatchdog(on_eof=_on_parent_eof, on_command=_on_cmd)
@@ -497,6 +519,13 @@ async def _cmd_run(args: argparse.Namespace) -> int:
                         run_id=run_id, stage_index=0, label="splitter_progress", ts_ms=ts_now, data=dict(ev_data),
                     ))
 
+            from . import session_helpers as _sh
+
+            run_dl = _sh.wall_deadline_monotonic(run_started_mono, float(args.max_wall_sec))
+            rem_wall = _sh.remaining_budget_s(run_dl)
+            split_cap = _sh.splitter_budget_cap_s(float(args.max_wall_sec), rem_wall if rem_wall is not None else float(args.max_wall_sec))
+            split_dl = min(run_dl, time.monotonic() + split_cap) if run_dl is not None else None
+            split_err: str | None = None
             try:
                 plan = await split_case_intent(
                     goal,
@@ -517,13 +546,20 @@ async def _cmd_run(args: argparse.Namespace) -> int:
                     default_meta=meta,
                     on_prompt=lambda name, content: reporter.record_prompt(name, content),
                     on_progress=_on_split_progress,
-                    wall_timeout_s=float(args.max_wall_sec),
+                    wall_timeout_s=split_cap,
+                    deadline_monotonic=split_dl,
                 )
+            except Exception as exc:
+                split_err = reporter.redact(f"{type(exc).__name__}: {exc}")
+                raise
             finally:
                 ACTIVE_TOKEN_TRACKER.reset(tok_ctx)
-            split_meta = summarize_split_progress(
-                split_events, elapsed_ms=round((time.perf_counter() - split_t0) * 1000.0, 1),
-            )
+                split_meta = summarize_split_progress(
+                    split_events,
+                    elapsed_ms=round((time.perf_counter() - split_t0) * 1000.0, 1),
+                    error=split_err,
+                )
+                split_meta_ref[0] = split_meta
         skip_setup = frozenset(args.completed_setup_tool)
         if args.retry_stage:
             wanted = set(args.retry_stage)
@@ -536,6 +572,9 @@ async def _cmd_run(args: argparse.Namespace) -> int:
             from skydive_ext.devices.osp_fixtures import strip_redundant_prenav
 
             strip_redundant_prenav(plan, pre_navigated_url)
+        if not plan.steps and not plan.setup_tools:
+            print("Error: resolved plan has no executable steps or setup tools", file=sys.stderr)
+            return 2
         cfg = SessionConfig(
             case_name=case_name,
             target_package=args.package or "",
@@ -581,11 +620,13 @@ async def _cmd_run(args: argparse.Namespace) -> int:
             phase = str(getattr(exc, "phase", "") or "").strip() or None
             elapsed_ms = getattr(exc, "elapsed_ms", None)
             raw_reason = f"{err_code}: {exc}" if err_code else f"{type(exc).__name__}: {exc}"
-            fk = (
-                "timeout"
-                if ("timeout" in (err_code or "").lower() or isinstance(exc, (TimeoutError, httpx.TimeoutException)))
-                else "execution_error"
-            )
+            err_low = f"{err_code or ''} {exc}".lower()
+            if "budget_exhausted" in err_low or "wall_budget_exceeded" in err_low:
+                fk = "wall_budget_exceeded"
+            elif "timeout" in (err_code or "").lower() or isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+                fk = "timeout"
+            else:
+                fk = "execution_error"
             with contextlib.suppress(Exception):
                 reporter.write_interrupted(
                     case_name=case_name,
@@ -599,9 +640,13 @@ async def _cmd_run(args: argparse.Namespace) -> int:
                     failure_kind=fk,
                     has_write_action=has_write,
                     token_usage=token_tracker.to_dict() if token_tracker.has_usage else None,
+                    extra_meta=({"splitter": split_meta_ref[0]} if split_meta_ref[0] else None),
                 )
         raise
     finally:
+        for sig, prev in prev_sig_handlers.items():
+            with contextlib.suppress(ValueError, OSError):
+                signal.signal(sig, prev)
         if interrupted_flag.is_set():
             flush_done.wait(timeout=4.0)
         if (cap := capture_ref[0]) is not None:

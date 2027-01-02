@@ -146,13 +146,13 @@ def test_normalize_plan_preserves_declared_tools_and_runtime_meta_bindings() -> 
 
     raw = {
         "steps": [
-            {"index": 1, "action": "run custom", "tool_call": {"tool": "switch_swimlane", "args": {"env": "ppe"}}},
+            {"index": 1, "action": "run custom", "tool_call": {"tool": "switch_env", "args": {"env": "staging"}}},
             {"index": 2, "action": "scroll widget", "tool_call": {"tool": "scroll", "args": {"id": "main"}}},
             {"index": 3, "action": "bad gui", "tool_call": {"tool": "click", "args": {}}},
         ]
     }
-    plan = _normalize_plan(raw, None, declared_tools=frozenset({"switch_swimlane", "scroll"}))
-    assert plan.steps[0].tool_call == {"tool": "switch_swimlane", "args": {"env": "ppe"}}
+    plan = _normalize_plan(raw, None, declared_tools=frozenset({"switch_env", "scroll"}))
+    assert plan.steps[0].tool_call == {"tool": "switch_env", "args": {"env": "staging"}}
     assert plan.steps[1].tool_call == {"tool": "scroll", "args": {"id": "main"}}
     assert plan.steps[2].tool_call is None
 
@@ -678,3 +678,47 @@ def test_splitter_25s_default_and_bounded_timeout_retry_with_deadline_clipping()
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_plan_schema_subfields_short_chunking_and_atomic_cache(tmp_path: Any) -> None:
+    from skydive_ext.engine.splitter import (
+        _PLAN_JSON_SCHEMA,
+        SPLITTER_CHUNK_ADDENDUM,
+        split_case_intent,
+    )
+
+    for field in ("sub_actions", "sub_assertions", "sub_assertion_anchors"):
+        assert f'"{field}"' in _PLAN_JSON_SCHEMA
+    captured_sys: list[str] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+        def do_POST(self) -> None:
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or "0")).decode())
+            captured_sys.append(str(body["messages"][0]["content"]))
+            raw = json.dumps({"choices": [{"message": {"content": json.dumps({
+                "steps": [{"index": 1, "action": "Check table", "sub_actions": ["Open"], "sub_assertions": ["Visible"], "sub_assertion_anchors": [1]}]
+            })}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    cdir = tmp_path / "atomic_cache"
+    try:
+        plan = asyncio.run(split_case_intent(
+            "Open table and check", base_url=f"http://127.0.0.1:{srv.server_address[1]}/v1",
+            api_key="k", model="m", chunk_steps=True, use_cache=True, cache_dir=cdir,
+        ))
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert SPLITTER_CHUNK_ADDENDUM.strip() in captured_sys[0]
+    assert plan.steps[0].sub_actions == ["Open"] and plan.steps[0].sub_assertion_anchors == [1]
+    files = list(cdir.iterdir())
+    assert len(files) == 1 and files[0].suffix == ".json" and json.loads(files[0].read_text(encoding="utf-8"))["steps"]

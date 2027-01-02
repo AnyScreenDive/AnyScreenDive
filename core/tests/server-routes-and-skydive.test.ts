@@ -117,61 +117,21 @@ test("reports metadata & artifacts enforce containment and support HTTP 206 vide
 });
 
 test("sessions list returns enriched metadata, compact enforces auth/status, skills includes description", async () => {
+  const shotData = "data:image/jpeg;base64,QUJD";
   await writeFile(
     path.join(handle.paths.piSessionsDir, "sess-meta-1.ui.json"),
     JSON.stringify({
-      schemaVersion: 2,
-      sessionId: "sess-meta-1",
-      deviceKey: "web-plug:dev-1",
-      pluginId: "web-plug",
-      deviceId: "dev-1",
-      platform: "web",
-      title: "Checkout Check",
+      schemaVersion: 2, sessionId: "sess-meta-1", deviceKey: "web-plug:dev-1", pluginId: "web-plug", deviceId: "dev-1", platform: "web", title: "Checkout Check",
       messages: [
         { role: "user", text: "Run check", createdAt: "2026-01-01T00:00:00Z" },
         {
-          role: "assistantTurn",
-          text: "Done",
-          createdAt: "2026-01-01T00:00:05Z",
-          runCard: {
-            runId: "r-1",
-            status: "passed",
-            outcome: "pass",
-            stages: [{
-              index: 1,
-              mode: "s1",
-              act: "Open page",
-              execDone: true,
-              stageStatus: "pass",
-              frameRelativePath: "frames/ckpt_S01_settled.jpg",
-              frameURLString: "frames/ckpt_S01_settled.jpg",
-            }],
-          },
-          toolCalls: [
-            {
-              id: "tc-1",
-              toolName: "device_screenshot",
-              argsSummary: "",
-              status: "done",
-              mediaUrl: "data:image/jpeg;base64,QUJD",
-            },
-          ],
-          aguiSurfaces: [
-            {
-              id: "s-1",
-              kind: "screenshot_gallery",
-              items: [{ label: "shot", imageUrl: "data:image/jpeg;base64,QUJD" }],
-            },
-          ],
+          role: "assistantTurn", text: "Done", createdAt: "2026-01-01T00:00:05Z",
+          runCard: { runId: "r-1", status: "passed", outcome: "pass", stages: [{ index: 1, mode: "s1", act: "Open page", execDone: true, stageStatus: "pass", frameRelativePath: "frames/ckpt_S01_settled.jpg", frameURLString: "frames/ckpt_S01_settled.jpg" }] },
+          toolCalls: [{ id: "tc-1", toolName: "device_screenshot", argsSummary: "", status: "done", mediaUrl: shotData }],
+          aguiSurfaces: [{ id: "s-1", kind: "screenshot_gallery", items: [{ label: "shot", imageUrl: shotData }] }],
         },
       ],
-      lastOriginalUserPrompt: "Run check",
-      modelId: "demo-model",
-      thinkingLevel: "high",
-      pendingQuestion: null,
-      followUpQueue: [],
-      contextWindowState: null,
-      updatedAtMs: Date.now(),
+      lastOriginalUserPrompt: "Run check", modelId: "demo-model", thinkingLevel: "high", pendingQuestion: null, followUpQueue: [], contextWindowState: null, updatedAtMs: Date.now(),
     }),
   );
 
@@ -322,60 +282,23 @@ test("DELETE non-deletable device preserves stream; ControlEvent, Pi task needs_
   let streamClosedCount = 0;
   let deletedIds: string[] = [];
   const driver = makeDriver("del-plug", [
-    {
-      id: keepId,
-      name: "Keep",
-      platform: "desktop",
-      state: "available",
-      deletable: false,
-      capabilities: { platform: "desktop", codecs: ["jpeg"], inputs: ["mouse"], nativeWidth: 64, nativeHeight: 64 },
-    },
-    {
-      id: dropId,
-      name: "Drop",
-      platform: "desktop",
-      state: "available",
-      deletable: true,
-      capabilities: { platform: "desktop", codecs: ["jpeg"], inputs: ["mouse"], nativeWidth: 64, nativeHeight: 64 },
-    },
+    { id: keepId, name: "Keep", platform: "desktop", state: "available", deletable: false, capabilities: { platform: "desktop", codecs: ["jpeg"], inputs: ["mouse"], nativeWidth: 64, nativeHeight: 64 } },
+    { id: dropId, name: "Drop", platform: "desktop", state: "available", deletable: true, capabilities: { platform: "desktop", codecs: ["jpeg"], inputs: ["mouse"], nativeWidth: 64, nativeHeight: 64 } },
   ]);
-  driver.getManifest = async () => ({
-    ospVersion: "1",
-    pluginId: pid,
-    name: "del-plug",
-    version: "1.0.0",
-    providerKind: "in-process",
-    features: [OSP_FEATURES.INSTANCE_CRUD],
-  });
-  driver.deleteDevice = async (id) => {
-    deletedIds.push(id);
-  };
-  driver.openStream = async () => ({
-    close: async () => {
-      streamClosedCount += 1;
-    },
-  });
+  driver.getManifest = async () => ({ ospVersion: "1", pluginId: pid, name: "del-plug", version: "1.0.0", providerKind: "in-process", features: [OSP_FEATURES.INSTANCE_CRUD] });
+  driver.deleteDevice = async (id) => { deletedIds.push(id); };
+  driver.openStream = async () => ({ close: async () => { streamClosedCount += 1; } });
   await handle.pluginRegistry.mountInProcessDriver(driver);
 
-  const ctrlWs = await new Promise<WebSocket>((resolve, reject) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${handle.port}/ws/control`, {
-      headers: { Authorization: `Bearer ${handle.token}` },
-    });
+  const openWs = (p: string) => new Promise<WebSocket>((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${handle.port}${p}`, { headers: { Authorization: `Bearer ${handle.token}` } });
     ws.once("open", () => resolve(ws));
     ws.once("error", reject);
   });
+  const ctrlWs = await openWs("/ws/control");
   const controlEvents: ControlEvent[] = [];
-  ctrlWs.on("message", (d) => {
-    controlEvents.push(ControlEventSchema.parse(JSON.parse(d.toString())));
-  });
-
-  const keepStream = await new Promise<WebSocket>((resolve, reject) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${handle.port}/ws/stream/del-plug/keep-1`, {
-      headers: { Authorization: `Bearer ${handle.token}` },
-    });
-    ws.once("open", () => resolve(ws));
-    ws.once("error", reject);
-  });
+  ctrlWs.on("message", (d) => { controlEvents.push(ControlEventSchema.parse(JSON.parse(d.toString()))); });
+  const keepStream = await openWs("/ws/stream/del-plug/keep-1");
   await new Promise((r) => setTimeout(r, 60));
 
   const denyDel = await fetch(`${handle.baseUrl}/api/v1/devices/del-plug/keep-1`, {
@@ -389,28 +312,17 @@ test("DELETE non-deletable device preserves stream; ControlEvent, Pi task needs_
   assert.equal(keepStream.readyState, WebSocket.OPEN);
   assert.ok(handle.runtime.getActiveLeaseCount() >= 1);
 
-  const sessId = "sess-drop-1";
-  const dropCtrl = handle.runtime.sessionRegistry.getOrCreate({
-    sessionId: sessId,
-    pluginId: pid,
-    deviceId: dropId,
-    platform: "desktop",
-    cwd: tmpDir,
-    sessionDir: handle.paths.piSessionsDir,
-    mediaRoot: handle.paths.chatMediaDir,
-    port: driver,
-    toolDispatcher: handle.runtime.toolDispatcher,
+  const mkCtrl = (sessionId: string, deviceId: typeof dropId) => handle.runtime.sessionRegistry.getOrCreate({
+    sessionId, pluginId: pid, deviceId, platform: "desktop", cwd: tmpDir,
+    sessionDir: handle.paths.piSessionsDir, mediaRoot: handle.paths.chatMediaDir,
+    port: driver, toolDispatcher: handle.runtime.toolDispatcher,
     llmConfig: { provider: "openai-compatible", baseUrl: "http://127.0.0.1:9/v1", model: "demo", statefulKvCache: false },
     interactionMode: "non_interactive",
-    runSkydive: async () => {
-      throw new Error("unused");
-    },
-    getDefaultSkydiveConfig: () => ({
-      runsDir: handle.paths.runsDir,
-      ospBaseUrl: handle.baseUrl,
-      llm: { baseUrl: "http://127.0.0.1:9/v1", model: "demo", statefulKvCache: false },
-    }),
+    runSkydive: async () => { throw new Error("unused"); },
+    getDefaultSkydiveConfig: () => ({ runsDir: handle.paths.runsDir, ospBaseUrl: handle.baseUrl, llm: { baseUrl: "http://127.0.0.1:9/v1", model: "demo", statefulKvCache: false } }),
   });
+  const sessId = "sess-drop-1";
+  const dropCtrl = mkCtrl(sessId, dropId);
   const okDel = await fetch(`${handle.baseUrl}/api/v1/devices/del-plug/drop-1`, {
     method: "DELETE",
     headers: { Authorization: `Bearer ${handle.token}` },
@@ -420,27 +332,7 @@ test("DELETE non-deletable device preserves stream; ControlEvent, Pi task needs_
   assert.equal(dropCtrl.isOffline, true);
 
   const taskSessId = "sess-pi-task";
-  const taskCtrl = handle.runtime.sessionRegistry.getOrCreate({
-    sessionId: taskSessId,
-    pluginId: pid,
-    deviceId: keepId,
-    platform: "desktop",
-    cwd: tmpDir,
-    sessionDir: handle.paths.piSessionsDir,
-    mediaRoot: handle.paths.chatMediaDir,
-    port: driver,
-    toolDispatcher: handle.runtime.toolDispatcher,
-    llmConfig: { provider: "openai-compatible", baseUrl: "http://127.0.0.1:9/v1", model: "demo", statefulKvCache: false },
-    interactionMode: "non_interactive",
-    runSkydive: async () => {
-      throw new Error("unused");
-    },
-    getDefaultSkydiveConfig: () => ({
-      runsDir: handle.paths.runsDir,
-      ospBaseUrl: handle.baseUrl,
-      llm: { baseUrl: "http://127.0.0.1:9/v1", model: "demo", statefulKvCache: false },
-    }),
-  });
+  const taskCtrl = mkCtrl(taskSessId, keepId);
   taskCtrl.askUserState.dispatch({
     type: "request",
     request: { requestId: "q-task", kind: "text", title: "Need key", prompt: "Enter value" },

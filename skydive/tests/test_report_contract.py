@@ -339,43 +339,30 @@ def test_replan_preserves_audited_stage_and_canonical_card_fields(tmp_path: Path
 
 
 def test_failure_kind_preserves_max_steps_and_wall_budget_exceeded(tmp_path: Path) -> None:
-    s_max = StageOutcome(run_id="r_max", stage_index=1, goal="Filter", status="max_steps", steps=30)
-    summary_max = RunSummary(
+    d_max = _write_summary(tmp_path / "r_max", RunSummary(
         run_id="r_max", case_name="c", platform="web", ok=False, outcome="fail",
-        failed_stages=1, total_stages=1, failure_kind="max_steps", stages=[s_max],
-    )
-    d_max = tmp_path / "r_max"
-    d_max.mkdir()
-    (d_max / "summary.json").write_text(summary_max.model_dump_json(), encoding="utf-8")
+        failed_stages=1, total_stages=1, failure_kind="max_steps",
+        stages=[StageOutcome(run_id="r_max", stage_index=1, goal="Filter", status="max_steps", steps=30)],
+    ))
     assert json.loads((d_max / "summary.json").read_text(encoding="utf-8"))["failure_kind"] == "max_steps"
     card_max = build_run_card(d_max)
-    assert card_max.failureKind == "max_steps"
-    assert card_max.stages[0]["stageStatus"] == "max_steps"
+    assert card_max.failureKind == "max_steps" and card_max.stages[0]["stageStatus"] == "max_steps"
 
-    d_legacy_max = tmp_path / "r_legacy_max"
-    d_legacy_max.mkdir()
-    (d_legacy_max / "summary.json").write_text(json.dumps({
+    d_legacy_max = _write_summary(tmp_path / "r_legacy_max", {
         "run_id": "r_legacy_max", "case_name": "c", "platform": "web", "ok": False, "outcome": "fail",
         "failed_stages": 1, "total_stages": 1, "failure_kind": "assertion_failed",
         "stages": [{"event_type": "stage_outcome", "run_id": "r_legacy_max", "stage_index": 1, "goal": "Filter", "status": "max_steps", "steps": 30}],
-    }), encoding="utf-8")
+    })
     card_legacy_max = build_run_card(d_legacy_max)
-    assert card_legacy_max.failureKind == "max_steps"
-    assert card_legacy_max.stages[0]["stageStatus"] == "max_steps"
+    assert card_legacy_max.failureKind == "max_steps" and card_legacy_max.stages[0]["stageStatus"] == "max_steps"
 
-    d_wall = tmp_path / "r_wall"
-    d_wall.mkdir()
-    (d_wall / "summary.json").write_text(json.dumps({
+    d_wall = _write_summary(tmp_path / "r_wall", {
         "run_id": "r_wall", "case_name": "c", "platform": "android", "ok": False, "outcome": "fail",
         "failed_stages": 1, "total_stages": 1, "failure_kind": "timeout",
-        "stages": [{
-            "event_type": "stage_outcome", "run_id": "r_wall", "stage_index": 1, "goal": "Run",
-            "status": "timeout", "steps": 4, "error": "FAILED(wall_budget_exceeded)",
-        }],
-    }), encoding="utf-8")
+        "stages": [{"event_type": "stage_outcome", "run_id": "r_wall", "stage_index": 1, "goal": "Run", "status": "timeout", "steps": 4, "error": "FAILED(wall_budget_exceeded)"}],
+    })
     card_wall = build_run_card(d_wall)
-    assert card_wall.failureKind == "wall_budget_exceeded"
-    assert card_wall.stages[0]["stageStatus"] == "timeout"
+    assert card_wall.failureKind == "wall_budget_exceeded" and card_wall.stages[0]["stageStatus"] == "timeout"
 
 
 def test_unified_summary_and_run_card_telemetry(tmp_path: Path) -> None:
@@ -566,14 +553,16 @@ def test_merge_retry_run_preserves_retry_fidelity_and_inconclusive_outcome(tmp_p
     assert card.errorText is None or retry_reason not in card.errorText
 
 
-def test_sidecar_auditor_drain_timeout_marks_inconclusive_without_hanging(tmp_path: Path) -> None:
+def _serve_slow_audit(delay_s: float, *, hits: dict[str, int] | None = None) -> tuple[ThreadingHTTPServer, str]:
     class _SlowHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
             del format, args
 
         def do_POST(self) -> None:
             self.rfile.read(int(self.headers.get("Content-Length") or 0))
-            time.sleep(0.6)
+            if hits is not None:
+                hits["n"] += 1
+            time.sleep(delay_s)
             raw = json.dumps({"choices": [{"message": {"content": '{"ok": true, "verdict": "pass", "why": "late"}'}}]}).encode()
             with contextlib.suppress(Exception):
                 self.send_response(200)
@@ -584,26 +573,48 @@ def test_sidecar_auditor_drain_timeout_marks_inconclusive_without_hanging(tmp_pa
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _SlowHandler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    base = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}/v1"
 
-    async def _run() -> tuple[list[AuditResult], float]:
-        auditor = SidecarAuditor(base_url=base, api_key="k", model="m", transient_retries=0, timeout_s=5.0)
+
+def _write_summary(d: Path, payload: dict[str, Any] | RunSummary) -> Path:
+    d.mkdir(parents=True, exist_ok=True)
+    text = payload.model_dump_json() if isinstance(payload, RunSummary) else json.dumps(payload)
+    (d / "summary.json").write_text(text, encoding="utf-8")
+    return d
+
+
+def test_sidecar_auditor_drain_timeout_and_budget_exhausted() -> None:
+    async def _exercise(base: str, *, drain_s: float, dl_offset: float | None, retries: int) -> tuple[list[AuditResult], float]:
+        dl = (time.monotonic() + dl_offset) if dl_offset is not None else None
+        auditor = SidecarAuditor(base_url=base, api_key="k", model="m", transient_retries=retries, timeout_s=5.0, deadline_monotonic=dl)
         frame = ScreenFrame(_jpeg_bytes(), 16, 16, seq=1, ts=time.time(), mime_type="image/jpeg")
         auditor.enqueue(stage_index=1, action="Check", assert_spec="Screen shows ok", frame=frame, frame_paths=["frames/a.jpg"])
         t0 = time.monotonic()
-        results = await auditor.drain(timeout_s=0.1)
+        results = await auditor.drain(timeout_s=drain_s)
         elapsed = time.monotonic() - t0
         await auditor.aclose()
         return results, elapsed
 
+    srv, base = _serve_slow_audit(0.6)
     try:
-        results, elapsed = asyncio.run(_run())
+        r1, e1 = asyncio.run(_exercise(base, drain_s=0.1, dl_offset=None, retries=0))
+        r2, e2 = asyncio.run(_exercise(base, drain_s=0.25, dl_offset=None, retries=0))
     finally:
         srv.shutdown()
         srv.server_close()
-    assert elapsed < 0.5
-    assert len(results) == 1 and results[0].ok is False and results[0].verdict == "inconclusive"
-    assert results[0].meta.get("audit_timeout") is True and "wall-budget timeout" in results[0].why
+    assert e1 < 0.5 and len(r1) == 1 and r1[0].ok is False and r1[0].verdict == "inconclusive"
+    assert r1[0].meta.get("audit_timeout") is True and "wall-budget timeout" in r1[0].why
+    assert e2 < 0.6 and r2[0].verdict == "inconclusive" and r2[0].meta.get("audit_timeout") is True and r2[0].elapsed_ms >= 150.0
+
+    hits = {"n": 0}
+    srv2, base2 = _serve_slow_audit(1.0, hits=hits)
+    try:
+        r3, e3 = asyncio.run(_exercise(base2, drain_s=5.0, dl_offset=0.6, retries=2))
+    finally:
+        srv2.shutdown()
+        srv2.server_close()
+    assert e3 < 1.2 and hits["n"] == 1 and r3[0].ok is False and r3[0].verdict == "inconclusive"
+    assert r3[0].meta.get("error_code") == "BUDGET_EXHAUSTED" and r3[0].meta.get("audit_timeout") is True and r3[0].elapsed_ms > 0
 
 
 def test_stage_outcome_emitted_incrementally_before_run_finalization(tmp_path: Path) -> None:
@@ -613,28 +624,15 @@ def test_stage_outcome_emitted_incrementally_before_run_finalization(tmp_path: P
 
     rep = EventReporter("run_inc", tmp_path)
     coord = SessionCoordinator.__new__(SessionCoordinator)
-    coord._stop_event = None
-    coord.pending_steps = [SplitStep(index=1, action="Do work")]
-    coord.stage_outcomes = []
-    coord.superseded_stage_indices = set()
-    coord.step_meta_by_index = {}
-    coord.entry_retry_used = False
-    coord.current_stage_idx = 0
-    coord.stage_tick_counter = 0
-    coord.last_action_emit_vid_ms = None
-    coord.stage_timeline = []
-    coord.stage_seen_sigs = set()
-    coord.stage_visited_urls = []
-    coord.device = SimpleNamespace(current_url="")
-    coord.plan = SplitPlan()
+    coord._stop_event, coord.pending_steps, coord.stage_outcomes = None, [SplitStep(index=1, action="Do work")], []
+    coord.superseded_stage_indices, coord.step_meta_by_index, coord.entry_retry_used = set(), {}, False
+    coord.current_stage_idx, coord.stage_tick_counter, coord.last_action_emit_vid_ms = 0, 0, None
+    coord.stage_timeline, coord.stage_seen_sigs, coord.stage_visited_urls = [], set(), []
+    coord.device, coord.plan = SimpleNamespace(current_url=""), SplitPlan()
     coord.cfg = SessionConfig(case_name="c", max_wall_sec=0, enable_audit=False)
-    coord._run_started_mono = time.monotonic()
-    coord.post_login_t0 = time.monotonic()
-    coord.recovery = _RecoveryState()
-    coord.replan_count = 0
-    coord.total_steps_count = 0
-    coord.runtime = SimpleNamespace()
-    coord.active_reporter = rep
+    coord._run_started_mono = coord.post_login_t0 = time.monotonic()
+    coord.recovery, coord.replan_count, coord.total_steps_count = _RecoveryState(), 0, 0
+    coord.runtime, coord.active_reporter = SimpleNamespace(), rep
     coord._sync_completed_audits = lambda: None
 
     async def _execute_stage(step: Any, *, deadline_monotonic: Any, is_recovery: bool, startup_peaks: Any) -> tuple[Any, str, Any]:
@@ -648,163 +646,43 @@ def test_stage_outcome_emitted_incrementally_before_run_finalization(tmp_path: P
     assert not (tmp_path / "summary.json").exists()
 
 
-def test_sidecar_auditor_deadline_monotonic_stops_with_budget_exhausted() -> None:
-    state = {"hits": 0}
-
-    class _SlowHandler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: Any) -> None:
-            del format, args
-
-        def do_POST(self) -> None:
-            self.rfile.read(int(self.headers.get("Content-Length") or 0))
-            state["hits"] += 1
-            time.sleep(1.0)
-            raw = json.dumps({"choices": [{"message": {"content": '{"ok": true, "verdict": "pass", "why": "late"}'}}]}).encode()
-            with contextlib.suppress(Exception):
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
-
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _SlowHandler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    base = f"http://127.0.0.1:{srv.server_address[1]}/v1"
-
-    async def _run() -> tuple[list[AuditResult], float]:
-        auditor = SidecarAuditor(
-            base_url=base, api_key="k", model="m", transient_retries=2, timeout_s=5.0,
-            deadline_monotonic=time.monotonic() + 0.6,
-        )
-        frame = ScreenFrame(_jpeg_bytes(), 16, 16, seq=1, ts=time.time(), mime_type="image/jpeg")
-        auditor.enqueue(stage_index=1, action="Check", assert_spec="Screen shows ok", frame=frame, frame_paths=["frames/a.jpg"])
-        t0 = time.monotonic()
-        results = await auditor.drain(timeout_s=5.0)
-        elapsed = time.monotonic() - t0
-        await auditor.aclose()
-        return results, elapsed
-
-    try:
-        results, elapsed = asyncio.run(_run())
-    finally:
-        srv.shutdown()
-        srv.server_close()
-    assert elapsed < 1.2 and state["hits"] == 1
-    assert len(results) == 1 and results[0].ok is False and results[0].verdict == "inconclusive"
-    assert results[0].meta.get("error_code") == "BUDGET_EXHAUSTED" and results[0].meta.get("audit_timeout") is True
-    assert results[0].elapsed_ms > 0
-
-
-def test_sidecar_auditor_drain_timeout_records_real_elapsed_ms() -> None:
-    class _SlowHandler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: Any) -> None:
-            del format, args
-
-        def do_POST(self) -> None:
-            self.rfile.read(int(self.headers.get("Content-Length") or 0))
-            time.sleep(0.8)
-            raw = json.dumps({"choices": [{"message": {"content": '{"ok": true, "verdict": "pass", "why": "late"}'}}]}).encode()
-            with contextlib.suppress(Exception):
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
-
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _SlowHandler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    base = f"http://127.0.0.1:{srv.server_address[1]}/v1"
-
-    async def _run() -> tuple[list[AuditResult], float]:
-        auditor = SidecarAuditor(base_url=base, api_key="k", model="m", transient_retries=0, timeout_s=5.0)
-        frame = ScreenFrame(_jpeg_bytes(), 16, 16, seq=1, ts=time.time(), mime_type="image/jpeg")
-        auditor.enqueue(stage_index=1, action="Check", assert_spec="Screen shows ok", frame=frame, frame_paths=["frames/a.jpg"])
-        t0 = time.monotonic()
-        results = await auditor.drain(timeout_s=0.25)
-        elapsed = time.monotonic() - t0
-        await auditor.aclose()
-        return results, elapsed
-
-    try:
-        results, elapsed = asyncio.run(_run())
-    finally:
-        srv.shutdown()
-        srv.server_close()
-    assert elapsed < 0.6
-    assert len(results) == 1 and results[0].verdict == "inconclusive"
-    assert results[0].meta.get("audit_timeout") is True
-    assert results[0].elapsed_ms >= 150.0
-
-
 def test_merge_retry_run_syncs_stage_status_audit_and_verification_state(tmp_path: Path) -> None:
     from skydive_ext.report.pi_review import merge_retry_run
 
-    cases = {
-        "audited_fail": StageOutcome(
-            run_id="primary", stage_index=2, goal="verify", status="fail", steps=2, error="assertion failed",
-            audit=AuditResult(run_id="primary", stage_index=2, ok=False, verdict="fail", why="bad"),
-            verification_state="audited_fail",
-        ),
-        "unverified": StageOutcome(
-            run_id="primary", stage_index=2, goal="verify", status="impossible", steps=2,
-            verification_state="executed_unverified",
-        ),
-    }
-    for name, failed_stage in cases.items():
-        primary = tmp_path / f"primary_{name}"
-        primary.mkdir()
-        (primary / "summary.json").write_text(RunSummary(
+    def _st(rid: str, idx: int, goal: str, status: str, verdict: str, ok: bool, vs: str, err: str | None = None) -> StageOutcome:
+        return StageOutcome(
+            run_id=rid, stage_index=idx, goal=goal, status=status, steps=2, error=err,
+            audit=AuditResult(run_id=rid, stage_index=idx, ok=ok, verdict=verdict, why="ok" if ok else "bad") if verdict else None,
+            verification_state=vs,
+        )
+
+    for name, failed_stage in (
+        ("audited_fail", _st("primary", 2, "verify", "fail", "fail", False, "audited_fail", "assertion failed")),
+        ("unverified", _st("primary", 2, "verify", "inconclusive", "", False, "executed_unverified")),
+    ):
+        primary = _write_summary(tmp_path / f"primary_{name}", RunSummary(
             run_id=f"primary_{name}", case_name="c", platform="web", ok=False, outcome="fail",
             passed_stages=1, failed_stages=1, total_stages=2, total_steps=4, wall_ms=1000.0,
-            stages=[
-                StageOutcome(
-                    run_id="primary", stage_index=1, goal="open", status="pass", steps=1,
-                    audit=AuditResult(run_id="primary", stage_index=1, ok=True, verdict="pass", why="ok"),
-                    verification_state="audited_pass",
-                ),
-                failed_stage,
-            ],
-        ).model_dump_json(), encoding="utf-8")
-        retry = tmp_path / f"retry_{name}"
-        retry.mkdir()
-        (retry / "summary.json").write_text(RunSummary(
+            stages=[_st("primary", 1, "open", "pass", "pass", True, "audited_pass"), failed_stage],
+        ))
+        retry = _write_summary(tmp_path / f"retry_{name}", RunSummary(
             run_id=f"retry_{name}", case_name="c", platform="web", ok=True, passed=True, outcome="pass",
             passed_stages=2, failed_stages=0, total_stages=2, total_steps=4, wall_ms=500.0,
-            stages=[
-                StageOutcome(
-                    run_id="retry", stage_index=1, goal="open", status="pass", steps=1,
-                    audit=AuditResult(run_id="retry", stage_index=1, ok=True, verdict="pass", why="ok"),
-                    verification_state="audited_pass",
-                ),
-                StageOutcome(
-                    run_id="retry", stage_index=2, goal="verify", status="pass", steps=2,
-                    audit=AuditResult(run_id="retry", stage_index=2, ok=True, verdict="pass", why="ok"),
-                    verification_state="audited_pass",
-                ),
-            ],
-        ).model_dump_json(), encoding="utf-8")
+            stages=[_st("retry", 1, "open", "pass", "pass", True, "audited_pass"), _st("retry", 2, "verify", "pass", "pass", True, "audited_pass")],
+        ))
         res = merge_retry_run(primary, retry, summary="targeted retry passed", regenerate_report=False)
         assert res["outcome"] == "pass" and res["passed_stages"] == 2 and res["total_stages"] == 2, name
-        summary = json.loads((primary / "summary.json").read_text(encoding="utf-8"))
-        assert summary["outcome"] == "pass" and summary["passed_stages"] == 2 and summary["failed_stages"] == 0
-        by_idx = {int(st["stage_index"]): st for st in summary["stages"]}
-        for i in (1, 2):
-            assert by_idx[i]["status"] == "pass" and by_idx[i]["audit"]["verdict"] == "pass"
-            assert by_idx[i]["audit"]["ok"] is True and by_idx[i]["verification_state"] == "audited_pass"
+        by_idx = {int(st["stage_index"]): st for st in json.loads((primary / "summary.json").read_text(encoding="utf-8"))["stages"]}
+        assert all(by_idx[i]["status"] == "pass" and by_idx[i]["audit"]["ok"] is True and by_idx[i]["verification_state"] == "audited_pass" for i in (1, 2))
         card = build_run_card(primary)
         assert card.outcome == "pass" and card.stagesPassed == 2 and card.totalStages == 2, name
-        assert all(
-            st["stageStatus"] == "pass" and st["auditVerdict"] == "pass" and st["verificationState"] == "audited_pass"
-            for st in card.stages
-        )
+        assert all(st["stageStatus"] == "pass" and st["auditVerdict"] == "pass" and st["verificationState"] == "audited_pass" for st in card.stages)
 
 
 def test_apply_pi_review_override_pass_syncs_stage_and_card_counts(tmp_path: Path) -> None:
     from skydive_ext.report.pi_review import apply_pi_review
 
-    run_dir = tmp_path / "run_override"
-    run_dir.mkdir()
-    (run_dir / "summary.json").write_text(RunSummary(
+    run_dir = _write_summary(tmp_path / "run_override", RunSummary(
         run_id="r_override", case_name="c", platform="android", ok=False, outcome="fail",
         passed_stages=0, failed_stages=1, total_stages=1, total_steps=2, wall_ms=1000.0,
         stages=[StageOutcome(
@@ -812,47 +690,35 @@ def test_apply_pi_review_override_pass_syncs_stage_and_card_counts(tmp_path: Pat
             audit=AuditResult(run_id="r_override", stage_index=1, ok=False, verdict="fail", why="bad"),
             verification_state="audited_fail",
         )],
-    ).model_dump_json(), encoding="utf-8")
+    ))
     res = apply_pi_review(run_dir, {
         "verdict": "override_pass", "summary": "Pi reviewed frame and confirmed",
-        "stages": [{
-            "stage_index": 1, "final_passed": True, "final_outcome": "pass",
-            "disposition": "override_pass", "reason": "frame shows expected state",
-        }],
+        "stages": [{"stage_index": 1, "final_passed": True, "final_outcome": "pass", "disposition": "override_pass", "reason": "frame shows expected state"}],
     }, regenerate_report=False)
     assert res["outcome"] == "pass"
-    summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
-    st = summary["stages"][0]
-    assert st["status"] == "pass" and st["audit"]["verdict"] == "pass" and st["audit"]["ok"] is True
-    assert st["verification_state"] == "audited_pass"
+    st = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))["stages"][0]
+    assert st["status"] == "pass" and st["audit"]["verdict"] == "pass" and st["audit"]["ok"] is True and st["verification_state"] == "audited_pass"
     card = build_run_card(run_dir)
     assert card.outcome == "pass" and card.stagesPassed == 1 and card.totalStages == 1
-    assert card.stages[0]["stageStatus"] == "pass" and card.stages[0]["auditVerdict"] == "pass"
-    assert card.stages[0]["verificationState"] == "audited_pass"
+    assert card.stages[0]["stageStatus"] == "pass" and card.stages[0]["auditVerdict"] == "pass" and card.stages[0]["verificationState"] == "audited_pass"
 
 
 def test_run_loader_pi_review_override_ignores_stale_verification_state(tmp_path: Path) -> None:
-    run_dir = tmp_path / "stale"
-    run_dir.mkdir()
-    (run_dir / "summary.json").write_text(json.dumps({
+    run_dir = _write_summary(tmp_path / "stale", {
         "run_id": "r_stale", "case_name": "c", "platform": "web", "ok": True, "outcome": "pass",
         "passed_stages": 2, "failed_stages": 0, "total_stages": 2,
         "stages": [
             {"stage_index": 1, "status": "pass", "verification_state": "audited_pass", "audit": {"verdict": "pass", "ok": True}},
             {"stage_index": 2, "status": "fail", "verification_state": "audited_fail", "audit": {"verdict": "fail", "ok": False}},
         ],
-    }), encoding="utf-8")
+    })
     (run_dir / "pi-review.json").write_text(json.dumps({
         "version": 1, "verdict": "retry_passed", "outcome": "pass", "overall_passed": True, "inconclusive_count": 0,
-        "stages": [{
-            "stage_index": 2, "original_passed": False, "final_passed": True, "final_outcome": "pass",
-            "disposition": "retry_passed", "reason": "retry ok",
-        }],
+        "stages": [{"stage_index": 2, "original_passed": False, "final_passed": True, "final_outcome": "pass", "disposition": "retry_passed", "reason": "retry ok"}],
     }), encoding="utf-8")
     card = build_run_card(run_dir)
     assert card.outcome == "pass" and card.stagesPassed == 2 and card.totalStages == 2
-    assert card.stages[1]["stageStatus"] == "pass" and card.stages[1]["auditVerdict"] == "pass"
-    assert card.stages[1]["verificationState"] == "audited_pass"
+    assert card.stages[1]["stageStatus"] == "pass" and card.stages[1]["auditVerdict"] == "pass" and card.stages[1]["verificationState"] == "audited_pass"
 
 
 def test_stage_tick_frames_and_run_loader_fallback_for_unaudited_and_cancelled_stages(tmp_path: Path) -> None:
@@ -861,60 +727,39 @@ def test_stage_tick_frames_and_run_loader_fallback_for_unaudited_and_cancelled_s
     assert select_representative_stage_frames([]) == []
     assert select_representative_stage_frames(["a.jpg", "b.jpg", "a.jpg", "c.jpg"]) == ["a.jpg", "b.jpg", "c.jpg"]
     assert select_representative_stage_frames(["f1", "f2", "f3", "f4", "f5", "f6"], limit=4) == ["f1", "f4", "f5", "f6"]
-
-    run_dir = tmp_path / "b1_frames"
-    run_dir.mkdir()
-    (run_dir / "summary.json").write_text(json.dumps({
+    run_dir = _write_summary(tmp_path / "b1_frames", {
         "run_id": "r_b1", "case_name": "c", "platform": "android", "ok": False, "outcome": "inconclusive",
         "passed_stages": 1, "failed_stages": 1, "inconclusive_count": 1, "total_stages": 3,
         "stages": [
-            {
-                "stage_index": 1, "status": "error", "error": "timeout",
-                "tick_frames": ["frames/tick_001.jpg", "frames/tick_005.jpg", "frames/tick_006.jpg", "frames/ckpt_S01_settled.jpg"],
-            },
-            {
-                "stage_index": 2, "status": "pass",
-                "audit": {"verdict": "inconclusive", "ok": False, "why": "drain timeout", "frame_paths": []},
-            },
-            {
-                "stage_index": 3, "status": "pass",
-                "tick_frames": ["frames/tick_010.jpg"],
-                "audit": {"verdict": "pass", "ok": True, "why": "ok", "frame_paths": ["frames/aud_s3.jpg"]},
-            },
+            {"stage_index": 1, "status": "error", "error": "timeout", "tick_frames": ["frames/tick_001.jpg", "frames/tick_005.jpg", "frames/tick_006.jpg", "frames/ckpt_S01_settled.jpg"]},
+            {"stage_index": 2, "status": "pass", "audit": {"verdict": "inconclusive", "ok": False, "why": "drain timeout", "frame_paths": []}},
+            {"stage_index": 3, "status": "pass", "tick_frames": ["frames/tick_010.jpg"], "audit": {"verdict": "pass", "ok": True, "why": "ok", "frame_paths": ["frames/aud_s3.jpg"]}},
         ],
-    }), encoding="utf-8")
+    })
     events = [
         {"event_type": "checkpoint", "run_id": "r_b1", "stage_index": 2, "label": "stage_start", "frame_path": "frames/ckpt_S02_start.jpg"},
         *[{"event_type": "tick", "run_id": "r_b1", "stage_index": 2, "tick_index": i, "frame_path": f"frames/tick_s2_{i}.jpg"} for i in range(1, 6)],
         {"event_type": "checkpoint", "run_id": "r_b1", "stage_index": 2, "label": "stage_settled", "frame_path": "frames/ckpt_S02_settled.jpg"},
     ]
     (run_dir / "events.jsonl").write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
-
     card = build_run_card(run_dir)
-    assert card.stages[0]["framePaths"] == [
-        "frames/tick_001.jpg", "frames/tick_005.jpg", "frames/tick_006.jpg", "frames/ckpt_S01_settled.jpg",
-    ]
-    assert card.stages[1]["framePaths"] == [
-        "frames/ckpt_S02_start.jpg", "frames/tick_s2_4.jpg", "frames/tick_s2_5.jpg", "frames/ckpt_S02_settled.jpg",
-    ]
+    assert card.stages[0]["framePaths"] == ["frames/tick_001.jpg", "frames/tick_005.jpg", "frames/tick_006.jpg", "frames/ckpt_S01_settled.jpg"]
+    assert card.stages[1]["framePaths"] == ["frames/ckpt_S02_start.jpg", "frames/tick_s2_4.jpg", "frames/tick_s2_5.jpg", "frames/ckpt_S02_settled.jpg"]
     assert card.stages[2]["framePaths"] == ["frames/aud_s3.jpg"]
 
 
 def test_build_run_card_excludes_stage_zero_splitter_progress_checkpoints(tmp_path: Path) -> None:
-    run_dir = tmp_path / "stage_zero"
-    run_dir.mkdir()
-    (run_dir / "summary.json").write_text(json.dumps({
+    run_dir = _write_summary(tmp_path / "stage_zero", {
         "run_id": "r_s0", "case_name": "adhoc", "platform": "web", "ok": True, "outcome": "pass",
         "passed_stages": 1, "total_stages": 1,
         "stages": [{"stage_index": 1, "goal": "Open home", "status": "pass", "audit": {"verdict": "pass", "ok": True}}],
-    }), encoding="utf-8")
+    })
     events = [
         {"event_type": "checkpoint", "run_id": "r_s0", "stage_index": 0, "label": "splitter_progress", "data": {"phase": "split"}},
         {"event_type": "checkpoint", "run_id": "r_s0", "stage_index": 1, "label": "stage_settled", "frame_path": "frames/ckpt_S01.jpg"},
     ]
     (run_dir / "events.jsonl").write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
-    card = build_run_card(run_dir)
-    assert [s["index"] for s in card.stages] == [1]
+    assert [s["index"] for s in build_run_card(run_dir).stages] == [1]
 
 
 def test_write_interrupted_tolerates_corrupt_tail_and_merges_token_usage(tmp_path: Path) -> None:

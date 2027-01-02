@@ -28,6 +28,16 @@ from skydive_ext.devices.osp_device import OspDeviceBackend
 from skydive_ext.tools.remote_http_toolkit import RemoteHttpToolkit
 
 
+def _valid_tiny_jpg_b64() -> str:
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8), (30, 120, 210)).save(buf, format="JPEG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
 def _start_loopback_osp_server() -> tuple[ThreadingHTTPServer, dict[str, Any]]:
     state: dict[str, Any] = {
         "generation": 3,
@@ -36,8 +46,9 @@ def _start_loopback_osp_server() -> tuple[ThreadingHTTPServer, dict[str, Any]]:
         "last_input": None,
         "last_screenshot_path": "",
         "ledger_sent": False,
+        "screenshot_override": None,
     }
-    tiny_jpg = base64.b64encode(b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\xff\xd9").decode("ascii")
+    tiny_jpg = _valid_tiny_jpg_b64()
 
     class _Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
@@ -66,6 +77,7 @@ def _start_loopback_osp_server() -> tuple[ThreadingHTTPServer, dict[str, Any]]:
                 })
             if self.path.split("?", 1)[0].endswith("/screenshot"):
                 state["last_screenshot_path"] = self.path
+                b64_data = tiny_jpg if state["screenshot_override"] is None else state["screenshot_override"]
                 return self._send_json(200, {
                     "ok": True,
                     "mimeType": "image/jpeg",
@@ -73,7 +85,7 @@ def _start_loopback_osp_server() -> tuple[ThreadingHTTPServer, dict[str, Any]]:
                     "height": 600,
                     "generation": state["generation"],
                     "meta": {"currentUrl": "https://example.org/updated"},
-                    "dataBase64": tiny_jpg,
+                    "dataBase64": b64_data,
                 })
             if self.path.endswith("/tools"):
                 return self._send_json(200, {
@@ -148,7 +160,17 @@ def test_osp_loopback_generation_alert_dirty_rect_and_tool_safety() -> None:
             # expectedGeneration < 1 is omitted; screenshot forwards maxEdge/quality query params.
             await dev.capture_screen_frame(max_edge=960, quality=70)
             assert "maxEdge=960" in state["last_screenshot_path"] and "quality=70" in state["last_screenshot_path"]
+            prev_seq = dev.ring.seq
+            for bad_b64 in ("", base64.b64encode(b"not-a-jpeg").decode("ascii")):
+                state["screenshot_override"] = bad_b64
+                with pytest.raises(ValueError):
+                    await dev.capture_screen_frame(max_edge=960, quality=70)
+            state["screenshot_override"] = None
+            assert dev.ring.seq == prev_seq
+            dev.last_scroll_feedback, dev.last_scroll_moved = "stale", False
             assert (await dev.send_input([{"type": "system_key", "key": "enter"}], expected_generation=0)).ok is True
+            assert dev.last_scroll_feedback == "" and dev.last_scroll_moved is True
+            assert dev._stopped is False
             assert "expectedGeneration" not in state["last_input"]
 
             # Desktop tap(hold_ms>=500) stays left button + emits wait; swipe emits waits summing to duration_ms.
@@ -191,6 +213,7 @@ def test_osp_loopback_generation_alert_dirty_rect_and_tool_safety() -> None:
         finally:
             await tk.close()
             await dev.stop()
+            assert dev._stopped is True
 
     try:
         asyncio.run(_exercise())
@@ -301,7 +324,7 @@ def test_osp_https_wss_scoped_core_ca_cert(tmp_path: Path, monkeypatch: pytest.M
 
     server_ssl = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server_ssl.load_cert_chain(certfile=str(leaf_cert), keyfile=str(leaf_key))
-    tiny_jpg = base64.b64encode(b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\xff\xd9").decode("ascii")
+    tiny_jpg = _valid_tiny_jpg_b64()
 
     def _json_response(status: int, payload: dict[str, Any]) -> Response:
         raw = json.dumps(payload).encode("utf-8")

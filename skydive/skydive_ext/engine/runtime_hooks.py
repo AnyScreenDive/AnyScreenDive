@@ -244,13 +244,35 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
             return False
         return self.memory.stats()["attached_images"] > min_attached
 
+    def _prune_images_clean(self, keep_recent_frames: int) -> int:
+        turns = getattr(self.memory, "_turns", None)
+        if not isinstance(turns, list) or not turns:
+            return 0
+        seen, pruned, keep = 0, 0, max(0, int(keep_recent_frames))
+        for turn in reversed(turns):
+            frames = list(turn.all_frames()) if callable(getattr(turn, "all_frames", None)) else (
+                [turn.frame] if getattr(turn, "frame", None) is not None else []
+            )
+            if not frames:
+                continue
+            if seen < keep:
+                seen += len(frames)
+                continue
+            turn.frame = None
+            if hasattr(turn, "extra_frames") and isinstance(turn.extra_frames, list):
+                turn.extra_frames.clear()
+            pruned += len(frames)
+        if pruned and hasattr(self.memory, "_prefix_epoch"):
+            self.memory._prefix_epoch += 1
+        return pruned
+
     def _maybe_prune_images(self) -> int:
         thresh = max(20, getattr(self.profile, "wan_prune_threshold", 20))
-        return self.memory.prune_old_images(keep_recent_frames=3) if self._can_prune_images(thresh) else 0
+        return self._prune_images_clean(3) if self._can_prune_images(thresh) else 0
 
     def prune_stage_images(self, keep_recent_frames: int = 3) -> int:
         keep = max(1, int(keep_recent_frames))
-        return self.memory.prune_old_images(keep_recent_frames=keep) if self._can_prune_images(keep + 1) else 0
+        return self._prune_images_clean(keep) if self._can_prune_images(keep + 1) else 0
 
     def _memory_turns(self, start_idx: int = 0) -> list[Any]:
         turns = getattr(self.memory, "_turns", None)
@@ -294,15 +316,7 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
         if self._finalized_turn_idx > cur_len:
             self._finalized_turn_idx = 0
         self._redact_memory_turns(start_idx=self._finalized_turn_idx)
-        if "\n" in self._last_stage_goal and "\n" in (mg := mask_secrets(self._last_stage_goal)) and (head := mg.splitlines()[0].strip()):
-            target_blk, short_blk, seen = f"Goal: {mg}\n", f"Goal: {head}\n", False
-            for t in self._memory_turns(self._finalized_turn_idx):
-                if isinstance(old := getattr(t, "text", ""), str) and target_blk in old:
-                    if not seen:
-                        seen = True
-                    else:
-                        t.text = old.replace(target_blk, short_blk, 1)
-        pruned = 0 if getattr(self.llm, "_dedup_enabled", False) else self.memory.prune_old_images(keep_recent_frames=0)
+        pruned = 0 if getattr(self.llm, "_dedup_enabled", False) else self._prune_images_clean(0)
         self._finalized_turn_idx = len(turns) if isinstance(turns, list) else 0
         return pruned
 
@@ -437,12 +451,9 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
         return parsed_cmds, raw_chunks, early_cmd, early_task, early_at
 
     def _compact_in_stage_images(
-        self, *, stage_start_turn: int = 0, keep_recent: int = _IN_STAGE_IMAGE_KEEP_RECENT
+        self, *, stage_start_turn: int = 0, keep_recent: int = _IN_STAGE_IMAGE_KEEP_RECENT, batch_size: int = 4
     ) -> int:
-        """Bound in-stage image context with a sliding window (initial frame + most recent N frames).
-
-        Preserves all text/action history and skips stateful KV prefix caches.
-        """
+        """Bound in-stage image context without mutating historical turn text (preserves remote KV prefix)."""
         if self._is_lan_llm():
             return 0
         turns = getattr(self.memory, "_turns", None)
@@ -454,8 +465,8 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
             if (callable(af := getattr(turns[idx], "all_frames", None)) and af())
             or getattr(turns[idx], "frame", None) is not None
         ]
-        keep = max(1, int(keep_recent))
-        if len(img_indices) <= keep + 1:
+        keep, batch = max(1, int(keep_recent)), max(1, int(batch_size))
+        if len(img_indices) < keep + 1 + batch:
             return 0
         protected = {img_indices[0], *img_indices[-keep:]}
         pruned = 0
@@ -468,13 +479,9 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
             )
             if not frames:
                 continue
-            seqs = ",".join(str(getattr(f, "seq", "?")) for f in frames)
             turn.frame = None
             if hasattr(turn, "extra_frames") and isinstance(turn.extra_frames, list):
                 turn.extra_frames.clear()
-            marker = f"[archived img seq={seqs}]"
-            if isinstance(getattr(turn, "text", None), str) and marker not in turn.text:
-                turn.text = f"{turn.text}\n{marker}"
             pruned += len(frames)
         if pruned and hasattr(self.memory, "_prefix_epoch"):
             self.memory._prefix_epoch += 1
@@ -485,7 +492,10 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
             meta = getattr(r, "meta", None)
             if isinstance(meta, Mapping) and meta.get("dom_state_changed") is True:
                 return True
-        if bool(getattr(getattr(self.executor, "device", None), "last_input_state_changed", False)):
+        dev = getattr(self.executor, "device", None)
+        if step_results and all(r.command.verb.lower() == "scroll" for r in step_results) and getattr(dev, "last_scroll_moved", None) is False:
+            return False
+        if bool(getattr(dev, "last_input_state_changed", False)):
             return True
         has_text_key = any(r.command.verb.lower() in _TEXT_KEY_VERBS for r in step_results)
         band_hh = _TEXT_BAND_HALF_HEIGHT if has_text_key else None
@@ -701,7 +711,7 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
                 }
                 if (term := next((r for r in step_results if r.command.verb in ("unreachable", "fail")), None)) is not None:
                     all_steps.append(step_rec)
-                    final_status = "impossible" if term.command.verb == "unreachable" else "error"
+                    final_status = "inconclusive" if term.command.verb == "unreachable" else "error"
                     final_error = str(term.error or "").strip()
                     break
                 if (fw := find_fatal_write_action(step_results)) is not None:
@@ -879,7 +889,7 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
                     break
                 if not decision.should_continue:
                     plan_txt = str(decision.next_action_plan or "").strip()
-                    final_status = "impossible" if plan_txt.lower().startswith("unreachable") else "paused"
+                    final_status = "inconclusive" if plan_txt.lower().startswith("unreachable") else "paused"
                     final_error = plan_txt
                     break
                 active_plan, live = decision.next_action_plan, self._latest_frame
@@ -913,11 +923,16 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            err_code = str(getattr(exc, "error_code", "") or "").strip()
+            err_low = f"{err_code} {exc}".lower()
+            is_to = isinstance(exc, TimeoutError) or err_code in ("BUDGET_EXHAUSTED", "LLM_TIMEOUT") or "wall_budget_exceeded" in err_low
+            exc_status = "timeout" if is_to else "error"
             self._last_stage_observation_note = self._format_observation_facts(all_steps)
             await self._emit("error", message=str(exc), goal=goal, step=step)
-            await self._emit("task.completed", status="error", goal=goal, total_steps=step)
+            await self._emit("task.completed", status=exc_status, goal=goal, total_steps=step)
             return {
-                "status": "error", "goal": goal, "total_steps": step, "error": str(exc),
+                "status": exc_status, "goal": goal, "total_steps": step, "error": str(exc),
+                **({"error_code": err_code} if err_code else {}),
                 "history_file": str(self.history.history_path), "steps": all_steps, "context": self.memory.stats(),
             }
         finally:

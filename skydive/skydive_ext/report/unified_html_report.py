@@ -175,7 +175,7 @@ def _make_assertion(
 ) -> dict[str, Any]:
     return {
         "id": f"kp_{gid}", "global_index": gid, "stage_index": si, "stage_kp_index": kpi, "ok": ok, "inconclusive": inc,
-        "verdict": "impossible" if inc else ("pass" if ok else "fail"), "point": mask_secrets(point),
+        "verdict": "inconclusive" if inc else ("pass" if ok else "fail"), "point": mask_secrets(point),
         "evidence": mask_secrets(clean_human_evidence(evidence)), "observed": mask_secrets(clean_human_evidence(observed)),
         "frame": _url(ap, frame_rel), "frame_rel": frame_rel, "evidence_frames": ev_frames, "video_time_ms": _f1(vms),
         "timeline_ms": _f1(tl_ms if tl_ms is not None else vms), "video_source_id": vid_src, "segment_index": seg_idx,
@@ -327,7 +327,7 @@ def _apply_segments_and_pi(
             st.update({"ok": True, "inconclusive": False, "status": "pass", "summary": s3, "status_label": "补跑通过" if disp == "retry_passed" else ("复核确认通过" if (disp == "confirm_pass" or iok) else "复核通过")})
             ret_p, conf_p, ov_p = (ret_p + 1, conf_p, ov_p) if disp == "retry_passed" else ((ret_p, conf_p + 1, ov_p) if (disp == "confirm_pass" or iok) else (ret_p, conf_p, ov_p + 1))
         elif is_inc:
-            st.update({"ok": False, "inconclusive": True, "status": "impossible", "status_label": "无法判定", "summary": s3})
+            st.update({"ok": False, "inconclusive": True, "status": "inconclusive", "status_label": "无法判定", "summary": s3})
         else:
             st.update({"ok": False, "inconclusive": False, "status": "fail", "status_label": "补跑未通过" if disp == "retry_failed" else "复核确认失败"})
         rebuilt.extend(rev_as)

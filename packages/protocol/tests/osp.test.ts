@@ -10,6 +10,7 @@ import {
   DeviceInputBatchRequestSchema,
   DeviceInputCapabilitySchema,
   DeviceInputEventSchema,
+  DeviceInputResponseSchema,
   DeviceStateSchema,
   HostResumeEventSchema,
   InstanceConfigSchema,
@@ -562,4 +563,17 @@ test("RunCardSchema preserves V2/V3 review, failure, and terminal fields without
   assert.equal(card.piReview?.stages[0]?.evidenceFrameURLs?.[0], "/api/v1/reports/run-1/artifacts/frames/a.jpg");
   assert.equal(card.strongReview?.items.length, 1);
   assert.equal(card.segments?.[0]?.segmentLabel, "续段");
+});
+
+test("DeviceInputResponseSchema preserves scrollFeedback and scrollMoved fields", () => {
+  const parsed = DeviceInputResponseSchema.parse({
+    ok: true,
+    generation: 2,
+    observedAlert: "none",
+    scrollFeedback: "scrolled +240px inside #sub-frame",
+    scrollMoved: true,
+  });
+  assert.equal(parsed.scrollFeedback, "scrolled +240px inside #sub-frame");
+  assert.equal(parsed.scrollMoved, true);
+  assert.deepEqual(DeviceInputResponseSchema.parse({ ok: true }), { ok: true });
 });

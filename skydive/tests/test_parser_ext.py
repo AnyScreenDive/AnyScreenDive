@@ -135,3 +135,35 @@ def test_click_button_forms_and_inline_comments() -> None:
     assert parse_mobile_action_line("click 100 200 button=right").args == {"x": 100, "y": 200, "button": "right"}
     assert parse_mobile_action_line("click (1, 2) # right").args == {"x": 1, "y": 2}
     assert parse_mobile_action_line("scroll 1,2 -30 # test").args == {"x": 1, "y": 2, "dx": 0, "dy": -30}
+
+
+def test_multiline_quoted_type_streaming_escapes_and_unclosed_eof() -> None:
+    dbl = 'type "line1\nline2\nline3"\nclick 10 20\n'
+    p = MobileLineActionParser()
+    assert p.feed('type "line1\n') == []
+    res = p.feed('line2"\n')
+    assert [(c.verb, c.args, c.raw) for c in res] == [("type", {"text": "line1\nline2"}, 'type "line1\nline2"')]
+    assert p.flush() == []
+
+    streamed = _streamed(MobileLineActionParser, *dbl)
+    assert len(streamed) == 2 and streamed[1] == "click 10 20"
+    p2 = MobileLineActionParser()
+    cmds = [cmd for ch in dbl for cmd in p2.feed(ch)] + p2.flush()
+    assert [(c.verb, c.args) for c in cmds] == [
+        ("type", {"text": "line1\nline2\nline3"}),
+        ("click", {"x": 10, "y": 20}),
+    ]
+
+    p3 = MobileLineActionParser()
+    cmds3 = [cmd for ch in 'type \'a\n"b"\\\\\'\n' for cmd in p3.feed(ch)] + p3.flush()
+    assert cmds3[0].args == {"text": 'a\n"b"\\'}
+
+    p4 = MobileLineActionParser()
+    cmds4 = [cmd for ch in 'type "say \\"hi\\"\nnext"\n' for cmd in p4.feed(ch)] + p4.flush()
+    assert cmds4[0].args == {"text": 'say "hi"\nnext'}
+
+    p5 = MobileLineActionParser()
+    assert p5.feed('type "unclosed\nline2') == []
+    eof_cmds = p5.flush()
+    assert len(eof_cmds) == 1 and eof_cmds[0].verb == "type"
+    assert eof_cmds[0].args == {"text": "unclosed\nline2"}

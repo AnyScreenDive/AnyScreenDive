@@ -176,4 +176,16 @@ test("pruneInTurnScreenshots extracts read image basename and createTurnImageRea
   assert.equal(guard.onToolResult(makeEv("img-v2")), undefined);
   guard.reset();
   assert.equal(guard.onToolResult(makeEv("img-v1")), undefined);
+
+  // Byte-identical repeated device_screenshot captures are deduplicated within a turn.
+  const shotEv = (data: string) => ({
+    toolName: "device_screenshot",
+    content: [{ type: "text", text: "Captured 800x600 image/jpeg" }, { type: "image", mimeType: "image/jpeg", data }],
+  });
+  assert.equal(guard.onToolResult(shotEv("same-shot")), undefined);
+  const dupShot = guard.onToolResult(shotEv("same-shot"));
+  assert.ok(dupShot && dupShot.content[1]?.type === "text" && dupShot.content[1].text?.includes("Duplicate screenshot skipped"));
+  assert.equal(guard.onToolResult(shotEv("new-shot")), undefined);
+  guard.reset();
+  assert.equal(guard.onToolResult(shotEv("same-shot")), undefined);
 });

@@ -26,7 +26,7 @@ const PY_TRACEBACK_RE = /Traceback \(most recent call last\)|",\s*line\s+\d+,\s*
 const PY_FRAME_LINE_RE = /^(?:File "|Traceback \(most recent call last\))|",\s*line\s+\d+,\s*in\s+/;
 const PY_CARET_LINE_RE = /^[\s~^]+$/;
 const PRESET_LABEL_RE =
-  /^(?:(?:点击|双击|长按|悬停)\s*\(|点击「|双击「|长按「|悬停「|反思：|正在反思规划|返回上一页|返回桌面|回车确认|等待页面加载|坐标点击|双击坐标|悬停目标|拖拽操作|滚动页面|输入文本|清空文本|确认步骤完成|启动应用|重启应用|打开目标链接|登录账号|切换环境泳道|执行组合操作|调用工具|导入 Cookie|注入请求头|启用接口 Mock|定位页面元素|任务无法达成|步骤失败)/;
+  /^(?:(?:点击|双击|长按|悬停)\s*\(|点击「|双击「|长按「|悬停「|反思：|正在反思规划|返回上一页|返回桌面|回车确认|等待页面加载|坐标点击|双击坐标|悬停目标|拖拽操作|滚动页面|输入文本|清空文本|确认步骤完成|启动应用|重启应用|打开目标链接|登录账号|切换环境|执行组合操作|调用工具|导入 Cookie|注入请求头|启用接口 Mock|定位页面元素|任务无法达成|步骤失败)/;
 const PRESS_ACTION_RE = /^press[\s_]+(back|home|enter)$/i;
 const MODEL_PROVIDER_PREFIX_RE = /^(?:openai|anthropic|deepseek|ollama)\//gi;
 const COMPILING_EFFORT_SUFFIX_RE =
@@ -55,7 +55,8 @@ const FIXED_VERBS: Record<string, () => string> = {
   open_url: () => chatPick("Open URL", "打开目标链接"),
   login: () => chatPick("Sign in", "登录账号"),
   login_password: () => chatPick("Sign in", "登录账号"),
-  swimlane: () => chatPick("Switch environment", "切换环境泳道"),
+  switch_env: () => chatPick("Switch environment", "切换环境"),
+  swimlane: () => chatPick("Switch environment", "切换环境"),
   seq: () => chatPick("Action sequence", "执行组合操作"),
 };
 

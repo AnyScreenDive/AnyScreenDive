@@ -1,4 +1,4 @@
-import { toJsonSchema } from "@anyscreendive/protocol";
+import { OspPluginError, toJsonSchema } from "@anyscreendive/protocol";
 import { z } from "zod";
 import { parseShortcut } from "./keysym-map.ts";
 import type { RfbClient } from "./rfb-client.ts";
@@ -23,6 +23,7 @@ export interface VncToolDefinition {
   timeoutMs: number;
   readOnly: boolean;
   idempotent: boolean;
+  writeAction?: boolean;
 }
 
 export const VNC_TOOLKIT_MANIFEST = {
@@ -57,6 +58,7 @@ export const VNC_TOOLKIT_MANIFEST = {
       timeoutMs: 15000,
       readOnly: false,
       idempotent: true,
+      writeAction: false,
     },
   ] satisfies VncToolDefinition[],
 };
@@ -161,6 +163,7 @@ export async function executeVncTool(
       fatal: false,
     };
   } catch (err) {
+    if (err instanceof OspPluginError) throw err;
     return {
       ok: false,
       summary: `VNC tool "${toolName}" failed`,

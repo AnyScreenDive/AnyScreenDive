@@ -29,7 +29,6 @@ DEFAULT_MAX_REPAIR_ROUNDS = _sllm.DEFAULT_BATCH_MAX_REPAIR_ROUNDS
 DEFAULT_SPLITTER_TIMEOUT_S = 25.0
 DEFAULT_SPLITTER_HTTP_TRANSIENT_RETRIES = 1
 
-_MULTI_STEP_MARKER_RE = re.compile(r"(?:^|\n)\s*(?:\d+\s*[.、)）]|step\s*\d+)", re.IGNORECASE)
 _PROD_ENV_TOKENS = frozenset({"prod", "product", "production", "online", "线上", "生产", "线上环境", "生产环境"})
 _PROD_PHRASE_TOKENS = _PROD_ENV_TOKENS | frozenset({"环境", "正式", "主线"})
 _GUI_ACTION_TOOL_NAMES = frozenset({
@@ -45,7 +44,8 @@ _PLAN_JSON_SCHEMA = (
     '  "superseded_stages": [],\n'
     '  "steps": [{"index": 1, "action": "pure action + minimal visual stop anchor (no assertions)", '
     '"assert_spec": "visual assertion only (empty if none)", "conditional": false, '
-    '"depends_on_prior_stage": false, "tool_call": null}]\n}'
+    '"depends_on_prior_stage": false, "tool_call": null, '
+    '"sub_actions": [], "sub_assertions": [], "sub_assertion_anchors": []}]\n}'
 )
 
 SPLITTER_SYSTEM_PROMPT = f"""你是跨端 UI 测试用例「动作/断言分离器」。请把自然语言测试用例拆解为严格 JSON：
@@ -576,28 +576,31 @@ async def _call_splitter_with_repair(
             **({"error": _compact_split_error(ev.error, max_len=240)} if ev.error else {}),
         })
 
-    result = await _sllm.call_structured_json_with_repair(
-        base_messages=[{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_content}],
-        validator=lambda obj: _normalize_plan(
-            obj, default_meta, raw_goal=raw_goal, platform=platform,
-            package_name=package_name, app_mode=app_mode, allowed_setup_tools=allowed_setup_tools,
-            declared_tools=declared_tools, setup_tool_specs=setup_tool_specs, declared_tool_specs=declared_tool_specs,
-            post_normalize_plan=post_normalize_plan, override_default_urls=not is_replan,
-        ),
-        base_url=resolved_base, api_key=resolved_key, model=resolved_model, dialect=dialect, slot_id=slot_id,
-        initial_reasoning=initial_reasoning, initial_max_tokens=initial_max_tokens, stateful_kv=stateful_kv,
-        max_repair_rounds=max_repair_rounds,
-        client=client, timeout_s=timeout_s, error_prefix=error_prefix,
-        provider=provider, http_transient_retries=http_transient_retries,
-        wall_timeout_s=wall_timeout_s, deadline_monotonic=deadline_monotonic,
-        english_feedback=bool(raw_goal and not any("\u4e00" <= ch <= "\u9fff" for ch in raw_goal)),
-        extra_repair_hint=(
-            'Ensure all string fields are non-null (use "" when absent) and every item in `sub_actions` is a non-empty string.'
-            if (raw_goal and not any("\u4e00" <= ch <= "\u9fff" for ch in raw_goal))
-            else '确保所有字符串字段非 null（缺失填 ""），`sub_actions` 数组内每项均为非空纯字符串。'
-        ),
-        on_attempt=_on_attempt if on_progress is not None else None,
-    )
+    from .token_tracker import token_role
+
+    with token_role("replan" if is_replan else "splitter"):
+        result = await _sllm.call_structured_json_with_repair(
+            base_messages=[{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_content}],
+            validator=lambda obj: _normalize_plan(
+                obj, default_meta, raw_goal=raw_goal, platform=platform,
+                package_name=package_name, app_mode=app_mode, allowed_setup_tools=allowed_setup_tools,
+                declared_tools=declared_tools, setup_tool_specs=setup_tool_specs, declared_tool_specs=declared_tool_specs,
+                post_normalize_plan=post_normalize_plan, override_default_urls=not is_replan,
+            ),
+            base_url=resolved_base, api_key=resolved_key, model=resolved_model, dialect=dialect, slot_id=slot_id,
+            initial_reasoning=initial_reasoning, initial_max_tokens=initial_max_tokens, stateful_kv=stateful_kv,
+            max_repair_rounds=max_repair_rounds,
+            client=client, timeout_s=timeout_s, error_prefix=error_prefix,
+            provider=provider, http_transient_retries=http_transient_retries,
+            wall_timeout_s=wall_timeout_s, deadline_monotonic=deadline_monotonic,
+            english_feedback=bool(raw_goal and not any("\u4e00" <= ch <= "\u9fff" for ch in raw_goal)),
+            extra_repair_hint=(
+                'Ensure all string fields are non-null (use "" when absent) and every item in `sub_actions` is a non-empty string.'
+                if (raw_goal and not any("\u4e00" <= ch <= "\u9fff" for ch in raw_goal))
+                else '确保所有字符串字段非 null（缺失填 ""），`sub_actions` 数组内每项均为非空纯字符串。'
+            ),
+            on_attempt=_on_attempt if on_progress is not None else None,
+        )
     n, rounds = len(result.value.steps), max(0, int(max_repair_rounds))
     repair_note = f"，经 {result.attempts - 1} 次自修复" if result.attempts > 1 else ""
     await _emit_split_progress(on_progress, {
@@ -630,7 +633,7 @@ async def split_case_intent(
 
     ext = get_active_extension()
     rb, rk, rm = resolve_llm_credentials(api_key=api_key, base_url=base_url, model=model, dialect=dialect, provider=provider, require_key=client is None)
-    eff_chunk = bool(chunk_steps and not (len(text) < 180 and len(_MULTI_STEP_MARKER_RE.findall(text)) < 2))
+    eff_chunk = bool(chunk_steps)
     base_sys = (
         (invoke_flexible(ext.splitter_prompt_provider, mode="split", platform=platform, package_name=package_name, app_mode=app_mode) or SPLITTER_SYSTEM_PROMPT)
         if ext.splitter_prompt_provider is not None
@@ -684,7 +687,17 @@ async def split_case_intent(
     if use_cache:
         with contextlib.suppress(OSError):
             cdir.mkdir(parents=True, exist_ok=True)
-            cpath.write_text(plan.model_dump_json(ensure_ascii=False, indent=2), encoding="utf-8")
+            payload = plan.model_dump_json(ensure_ascii=False, indent=2)
+            fd, tmp_name = tempfile.mkstemp(dir=cdir, prefix=f".{cpath.stem}.", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as tmp_f:
+                    tmp_f.write(payload)
+                    tmp_f.flush()
+                os.replace(tmp_name, cpath)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name)
+                raise
     return post_normalize_plan(plan) if post_normalize_plan is not None else plan
 
 

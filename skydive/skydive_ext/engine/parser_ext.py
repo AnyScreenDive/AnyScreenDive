@@ -31,6 +31,9 @@ _KV_RE = re.compile(r"""([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|(\
 _URL_PLACEHOLDER_RE = re.compile(r"^(?:URL|url)_?(\d+)$")
 _WAIT_MS_PLACEHOLDER_RE = re.compile(r"^wait(?:\s+(?:ms|MS|<ms>|\[ms\]))?$", re.IGNORECASE)
 _RAW_STRING_KEYS = frozenset({"code", "sms_code", "verify_code", "password", "payment_password", "phone", "mobile", "pin", "lane", "swimlane", "env", "serial", "url"})
+_ESCAPE_MAP = {"\\": "\\", '"': '"', "'": "'", "n": "\n", "t": "\t", "r": "\r"}
+_ESCAPE_RE = re.compile(r"\\([\\\"'ntr])")
+_QUOTED_TYPE_HEAD_RE = re.compile(r"""^(?:\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+))*\s*type\s+(["'\u201c\u201d\u201e\u2018\u2019])""", re.IGNORECASE)
 _QUOTE_TRANS = str.maketrans({"“": '"', "”": '"', "„": '"', "‘": "'", "’": "'"})
 _COORD_TRANS = str.maketrans({"，": ",", "(": " ", ")": " ", "[": " ", "]": " "})
 
@@ -158,6 +161,41 @@ def _salvage_function_tag(line: str, max_wait_ms: int | None) -> ActionCommand |
     return None
 
 
+def _unescape_type_text(inner: str) -> str:
+    return _ESCAPE_RE.sub(lambda m: _ESCAPE_MAP[m.group(1)], inner)
+
+
+def _parse_type_payload(tail: str) -> str:
+    if tail and tail[0] in ('"', "'"):
+        quote, escaped = tail[0], False
+        for idx in range(1, len(tail)):
+            ch = tail[idx]
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                return _unescape_type_text(tail[1:idx])
+        return _unescape_type_text(tail[1:])
+    return _strip_inline_comment(tail).strip()
+
+
+def _find_quoted_type_action_end(buf: str) -> tuple[str, int] | None:
+    if not (m := _QUOTED_TYPE_HEAD_RE.match(buf)):
+        return None
+    quote, escaped = m.group(1).translate(_QUOTE_TRANS), False
+    for idx in range(m.end(), len(buf)):
+        ch = buf[idx]
+        if escaped:
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch.translate(_QUOTE_TRANS) == quote:
+            nl_idx = buf.find("\n", idx + 1)
+            return ("complete", nl_idx) if nl_idx != -1 else ("need_more", -1)
+    return ("need_more", -1)
+
+
 def _try_parse_mobile_verb(
     line: str, *, target_package: str = "", global_urls: dict[str, str] | None = None, max_wait_ms: int | None = None
 ) -> ActionCommand | None:
@@ -170,6 +208,10 @@ def _try_parse_mobile_verb(
 
     parts = line.split(None, 1)
     verb, tail = parts[0].lower(), (parts[1].strip() if len(parts) == 2 else "")
+    if verb == "type":
+        if not tail:
+            return None
+        return ActionCommand(verb="type", args={"text": _parse_type_payload(tail)}, raw=line)
     if verb not in ("press", "hotkey"):
         tail = _strip_inline_comment(tail).strip()
 
@@ -303,7 +345,13 @@ class MobileLineActionParser:
         self._buf += chunk
         out: list[ActionCommand] = []
         while "\n" in self._buf:
-            line, self._buf = self._buf.split("\n", 1)
+            if self._dsml_verb is None and (qstate := _find_quoted_type_action_end(self._buf)) is not None:
+                status, nl_idx = qstate
+                if status == "need_more":
+                    break
+                line, self._buf = self._buf[:nl_idx], self._buf[nl_idx + 1:]
+            else:
+                line, self._buf = self._buf.split("\n", 1)
             out.extend(self._consume_line(line))
         return out
 

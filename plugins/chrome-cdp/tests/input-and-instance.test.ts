@@ -56,249 +56,114 @@ import { buildManagedChromeLaunchArgs, hasExactUserDataDirArg, parseSingletonLoc
 
 describe("input mapping", () => {
   it("maps pointer, hover, scroll, text, modifiers, system_key, and clipboard to CDP commands", () => {
-    assert.deepEqual(mapDeviceInputToCdp({ type: "pointer", action: "down", x: 0.5, y: 0.25, button: "right" }, 1000, 800), [
-      { kind: "cdp", method: "Input.dispatchMouseEvent", params: { type: "mousePressed", x: 500, y: 200, button: "right", buttons: 2, clickCount: 1, modifiers: 0 } },
-    ]);
-    assert.deepEqual(
-      mapDeviceInputToCdp({ type: "pointer", action: "down", x: 0.5, y: 0.25, modifiers: ["ctrl", "shift"] } as Parameters<typeof mapDeviceInputToCdp>[0], 1000, 800),
-      [{ kind: "cdp", method: "Input.dispatchMouseEvent", params: { type: "mousePressed", x: 500, y: 200, button: "left", buttons: 1, clickCount: 1, modifiers: 10 } }],
-    );
-    assert.deepEqual(
-      mapDeviceInputToCdp({ type: "pointer", action: "hover", x: 0.5, y: 0.25, modifiers: ["meta"] } as Parameters<typeof mapDeviceInputToCdp>[0], 1000, 800),
-      [{ kind: "cdp", method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x: 500, y: 200, button: "none", modifiers: 4 } }],
-    );
-    assert.deepEqual(mapDeviceInputToCdp({ type: "pointer", action: "hover", x: 1.5, y: -0.2 }, 1000, 800), [
-      { kind: "cdp", method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x: 1000, y: 0, button: "none", modifiers: 0 } },
-    ]);
-    assert.deepEqual(mapDeviceInputToCdp({ type: "scroll", x: 0.5, y: 0.5, deltaX: 10, deltaY: 120 }, 1000, 800), [
-      { kind: "cdp", method: "Input.dispatchMouseEvent", params: { type: "mouseWheel", x: 500, y: 400, deltaX: 10, deltaY: 120 } },
-    ]);
-    const keyPress = mapDeviceInputToCdp({ type: "key", key: "k", modifiers: ["ctrl", "shift"] }, 1000, 800);
+    const map = (ev: Parameters<typeof mapDeviceInputToCdp>[0], w = 1000, h = 800) => mapDeviceInputToCdp(ev, w, h);
+    assert.deepEqual(map({ type: "pointer", action: "down", x: 0.5, y: 0.25, button: "right" }), [{ kind: "cdp", method: "Input.dispatchMouseEvent", params: { type: "mousePressed", x: 500, y: 200, button: "right", buttons: 2, clickCount: 1, modifiers: 0 } }]);
+    assert.deepEqual(map({ type: "pointer", action: "down", x: 0.5, y: 0.25, modifiers: ["ctrl", "shift"] } as Parameters<typeof mapDeviceInputToCdp>[0]), [{ kind: "cdp", method: "Input.dispatchMouseEvent", params: { type: "mousePressed", x: 500, y: 200, button: "left", buttons: 1, clickCount: 1, modifiers: 10 } }]);
+    assert.deepEqual(map({ type: "pointer", action: "hover", x: 0.5, y: 0.25, modifiers: ["meta"] } as Parameters<typeof mapDeviceInputToCdp>[0]), [{ kind: "cdp", method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x: 500, y: 200, button: "none", modifiers: 4 } }]);
+    assert.deepEqual(map({ type: "pointer", action: "hover", x: 1.5, y: -0.2 }), [{ kind: "cdp", method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x: 1000, y: 0, button: "none", modifiers: 0 } }]);
+    assert.deepEqual(map({ type: "scroll", x: 0.5, y: 0.5, deltaX: 10.9, deltaY: 120.7 }), [{ kind: "cdp", method: "Input.dispatchMouseEvent", params: { type: "mouseWheel", x: 500, y: 400, deltaX: 10, deltaY: 120 } }]);
+    assert.deepEqual(map({ type: "scroll", x: 0.5, y: 0.5, deltaX: 0, deltaY: 0 }), []);
+    const keyPress = map({ type: "key", key: "k", modifiers: ["ctrl", "shift"] });
     assert.equal(keyPress.length, 2);
     assert.equal(keyPress[0]?.kind === "cdp" && keyPress[0].params.modifiers, 10);
     assert.equal(keyPress[0]?.kind === "cdp" && "text" in keyPress[0].params, false);
-    const editCases: Array<[string, Array<"ctrl" | "meta" | "shift" | "alt">, string[] | undefined]> = [
-      ["z", ["meta"], ["undo"]],
-      ["z", ["meta", "shift"], ["redo"]],
-      ["y", ["ctrl"], ["redo"]],
-      ["a", ["ctrl", "alt"], undefined],
-    ];
-    for (const [k, mods, expected] of editCases) {
-      const mapped = mapDeviceInputToCdp({ type: "key", key: k, action: "down", modifiers: mods }, 1000, 800);
-      assert.equal(mapped[0]?.kind, "cdp");
+    for (const [k, mods, expected] of [["z", ["meta"], ["undo"]], ["z", ["meta", "shift"], ["redo"]], ["y", ["ctrl"], ["redo"]], ["a", ["ctrl", "alt"], undefined]] as const) {
+      const mapped = map({ type: "key", key: k, action: "down", modifiers: [...mods] });
       assert.deepEqual(mapped[0]?.kind === "cdp" ? mapped[0].params.commands : undefined, expected);
     }
-    assert.deepEqual(mapDeviceInputToCdp({ type: "system_key", key: "back" }, 1000, 800), [{ kind: "history_back" }]);
-    assert.deepEqual(
-      mapDeviceInputToCdp({ type: "system_key", key: "forward" } as unknown as Parameters<typeof mapDeviceInputToCdp>[0], 1000, 800),
-      [{ kind: "history_forward" }],
-    );
-    assert.deepEqual(mapDeviceInputToCdp({ type: "clipboard", text: "hi", paste: true }, 1000, 800), [{ kind: "clipboard", text: "hi", paste: true }]);
+    assert.deepEqual(map({ type: "system_key", key: "back" }), [{ kind: "history_back" }]);
+    assert.deepEqual(map({ type: "system_key", key: "forward" } as unknown as Parameters<typeof mapDeviceInputToCdp>[0]), [{ kind: "history_forward" }]);
+    assert.deepEqual(map({ type: "clipboard", text: "hi", paste: true }), [{ kind: "clipboard", text: "hi", paste: true }]);
+    assert.deepEqual(map({ type: "clipboard", text: "hi", paste: false }), [{ kind: "clipboard", text: "hi", paste: false }]);
     assert.deepEqual(mapBinaryKeycodeToEvent(66), { type: "system_key", key: "enter" });
-    assert.deepEqual(mapDeviceInputToCdp({ type: "resize", width: 2560, height: 1440 }, 1920, 1080), [
-      { kind: "resize", width: 2560, height: 1440 },
-    ]);
-    assert.deepEqual(mapDeviceInputToCdp({ type: "scroll", x: 0.5, y: 0.5, deltaX: 0, deltaY: 0 }, 1000, 800), []);
-    assert.deepEqual(mapDeviceInputToCdp({ type: "scroll", x: 0.5, y: 0.5, deltaX: 10.9, deltaY: 120.7 }, 1000, 800), [
-      { kind: "cdp", method: "Input.dispatchMouseEvent", params: { type: "mouseWheel", x: 500, y: 400, deltaX: 10, deltaY: 120 } },
-    ]);
-    assert.deepEqual(mapDeviceInputToCdp({ type: "wait", durationMs: 250 }, 1920, 1080), [
-      { kind: "wait", durationMs: 250 },
-    ]);
+    assert.deepEqual(map({ type: "resize", width: 2560, height: 1440 }, 1920, 1080), [{ kind: "resize", width: 2560, height: 1440 }]);
+    assert.deepEqual(map({ type: "wait", durationMs: 250 }, 1920, 1080), [{ kind: "wait", durationMs: 250 }]);
   });
 
   it("normalizes standard key aliases and editing shortcuts to CDP key events", () => {
-    assert.equal(normalizeKeyName("up"), "ArrowUp");
-    assert.equal(normalizeKeyName("arrow_down"), "ArrowDown");
-    assert.equal(normalizeKeyName("left"), "ArrowLeft");
-    assert.equal(normalizeKeyName("right"), "ArrowRight");
-    assert.equal(normalizeKeyName("page_down"), "PageDown");
-    assert.equal(normalizeKeyName("esc"), "Escape");
-    assert.equal(normalizeKeyName("enter"), "Enter");
-    assert.equal(normalizeKeyName("bksp"), "Backspace");
-    assert.equal(normalizeKeyName("del"), "Delete");
-    assert.equal(normalizeKeyName(" "), "Space");
-
-    const aliasCases: Array<[string, string, string, number]> = [
-      ["up", "ArrowUp", "ArrowUp", 38],
-      ["arrow_up", "ArrowUp", "ArrowUp", 38],
-      ["ArrowUp", "ArrowUp", "ArrowUp", 38],
-      ["down", "ArrowDown", "ArrowDown", 40],
-      ["arrow_down", "ArrowDown", "ArrowDown", 40],
-      ["ArrowDown", "ArrowDown", "ArrowDown", 40],
-      ["left", "ArrowLeft", "ArrowLeft", 37],
-      ["arrow_left", "ArrowLeft", "ArrowLeft", 37],
-      ["ArrowLeft", "ArrowLeft", "ArrowLeft", 37],
-      ["right", "ArrowRight", "ArrowRight", 39],
-      ["arrow_right", "ArrowRight", "ArrowRight", 39],
-      ["ArrowRight", "ArrowRight", "ArrowRight", 39],
-      ["tab", "Tab", "Tab", 9],
-      ["Tab", "Tab", "Tab", 9],
-      ["home", "Home", "Home", 36],
-      ["End", "End", "End", 35],
-      ["PageUp", "PageUp", "PageUp", 33],
-      ["page_down", "PageDown", "PageDown", 34],
-      ["escape", "Escape", "Escape", 27],
-      ["enter", "Enter", "Enter", 13],
-      ["backspace", "Backspace", "Backspace", 8],
-      ["delete", "Delete", "Delete", 46],
+    const aliasCases: Array<[string, string, number]> = [
+      ["up", "ArrowUp", 38], ["arrow_up", "ArrowUp", 38], ["ArrowUp", "ArrowUp", 38],
+      ["down", "ArrowDown", 40], ["arrow_down", "ArrowDown", 40], ["ArrowDown", "ArrowDown", 40],
+      ["left", "ArrowLeft", 37], ["arrow_left", "ArrowLeft", 37], ["ArrowLeft", "ArrowLeft", 37],
+      ["right", "ArrowRight", 39], ["arrow_right", "ArrowRight", 39], ["ArrowRight", "ArrowRight", 39],
+      ["tab", "Tab", 9], ["home", "Home", 36], ["End", "End", 35], ["PageUp", "PageUp", 33],
+      ["page_down", "PageDown", 34], ["esc", "Escape", 27], ["escape", "Escape", 27],
+      ["enter", "Enter", 13], ["bksp", "Backspace", 8], ["del", "Delete", 46],
     ];
-    for (const [raw, key, code, vk] of aliasCases) {
+    for (const [raw, key, vk] of aliasCases) {
+      assert.equal(normalizeKeyName(raw), key);
       const [down] = mapDeviceInputToCdp({ type: "key", key: raw, action: "down" }, 1000, 800);
-      assert.equal(down?.kind, "cdp");
       assert.equal(down?.kind === "cdp" && down.method, "Input.dispatchKeyEvent");
-      const params = down?.kind === "cdp" ? down.params : {};
-      assert.equal(params.key, key, raw);
-      assert.equal(params.code, code, raw);
-      assert.equal(params.windowsVirtualKeyCode, vk, raw);
+      const p = down?.kind === "cdp" ? down.params : {};
+      assert.deepEqual([p.key, p.code, p.windowsVirtualKeyCode], [key, key, vk]);
     }
-
+    assert.equal(normalizeKeyName(" "), "Space");
     for (const mod of ["ctrl", "meta"] as const) {
-      const expectedMask = mod === "ctrl" ? 2 : 4;
+      const mask = mod === "ctrl" ? 2 : 4;
       for (const [k, commands] of [["a", ["selectAll"]], ["c", ["copy"]], ["v", ["paste"]], ["x", ["cut"]]] as const) {
-        const mapped = mapDeviceInputToCdp({ type: "key", key: k, action: "down", modifiers: [mod] }, 1000, 800);
-        const params = mapped[0]?.kind === "cdp" ? mapped[0].params : {};
-        assert.equal(params.key, k);
-        assert.equal(params.code, `Key${k.toUpperCase()}`);
-        assert.equal(params.windowsVirtualKeyCode, k.toUpperCase().charCodeAt(0));
-        assert.equal(params.modifiers, expectedMask);
-        assert.deepEqual(params.commands, commands);
+        const p = mapDeviceInputToCdp({ type: "key", key: k, action: "down", modifiers: [mod] }, 1000, 800)[0];
+        const params = p?.kind === "cdp" ? p.params : {};
+        assert.deepEqual([params.key, params.code, params.windowsVirtualKeyCode, params.modifiers, params.commands], [k, `Key${k.toUpperCase()}`, k.toUpperCase().charCodeAt(0), mask, [...commands]]);
       }
     }
     assert.equal(modifiersBitmask(["ctrl", "shift"]), 10);
     assert.equal(modifiersBitmask(["meta"]), 4);
-
-    assert.deepEqual(mapDeviceInputToCdp({ type: "system_key", key: "home" }, 1000, 800)[0], {
-      kind: "cdp",
-      method: "Input.dispatchKeyEvent",
-      params: {
-        type: "keyDown",
-        key: "Home",
-        modifiers: 0,
-        code: "Home",
-        windowsVirtualKeyCode: 36,
-        nativeVirtualKeyCode: 36,
-      },
-    });
-    assert.deepEqual(mapBinaryKeycodeToEvent(19), { type: "key", key: "ArrowUp" });
-    assert.deepEqual(mapBinaryKeycodeToEvent(61), { type: "key", key: "Tab" });
-    assert.deepEqual(mapBinaryKeycodeToEvent(3), { type: "system_key", key: "home" });
+    assert.deepEqual(mapDeviceInputToCdp({ type: "system_key", key: "home" }, 1000, 800)[0], { kind: "cdp", method: "Input.dispatchKeyEvent", params: { type: "keyDown", key: "Home", modifiers: 0, code: "Home", windowsVirtualKeyCode: 36, nativeVirtualKeyCode: 36 } });
+    assert.deepEqual([mapBinaryKeycodeToEvent(19), mapBinaryKeycodeToEvent(61), mapBinaryKeycodeToEvent(3)], [{ type: "key", key: "ArrowUp" }, { type: "key", key: "Tab" }, { type: "system_key", key: "home" }]);
   });
 
   it("maps normalized [0, 1] coords strictly to CSS logical pixels even at deviceScaleFactor=2", () => {
     const parsed = BrowserInstanceConfigSchema.parse({ name: "Retina", viewportWidth: 1920, viewportHeight: 1080, deviceScaleFactor: 2 });
-    assert.equal(parsed.deviceScaleFactor, 2);
-    assert.equal(parsed.quality, 85);
+    assert.deepEqual([parsed.deviceScaleFactor, parsed.quality], [2, 85]);
     assert.deepEqual(mapNormalizedToCssPoint(0.5, 0.25, parsed.viewportWidth, parsed.viewportHeight), { x: 960, y: 270 });
-    const click = mapDeviceInputToCdp({ type: "pointer", action: "down", x: 0.5, y: 0.5, button: "left" }, 1920, 1080);
-    assert.deepEqual(click, [
-      { kind: "cdp", method: "Input.dispatchMouseEvent", params: { type: "mousePressed", x: 960, y: 540, button: "left", buttons: 1, clickCount: 1, modifiers: 0 } },
-    ]);
-    assert.deepEqual(computeStreamFrameSize(1920, 1080), { width: 1920, height: 1080 });
-    assert.deepEqual(computeStreamFrameSize(1280, 720), { width: 1280, height: 720 });
-    assert.deepEqual(computeStreamFrameSize(1440, 900), { width: 1440, height: 900 });
-    assert.deepEqual(computeStreamFrameSize(1366, 768), { width: 1366, height: 768 });
-    assert.deepEqual(computeStreamFrameSize(1920, 1081), { width: 1918, height: 1080 });
-    assert.deepEqual(computeStreamFrameSize(2000, 1000), { width: 1920, height: 960 });
-    assert.deepEqual(computeStreamFrameSize(2560, 1440), { width: 1920, height: 1080 });
-    assert.deepEqual(computeStreamFrameSize(3840, 2160), { width: 1920, height: 1080 });
-    assert.deepEqual(computeStreamFrameSize(1000, 1900), { width: 568, height: 1079 });
-    assert.deepEqual(computeScreenshotSize(1920, 1080, 2), { width: 2560, height: 1440 });
-    assert.deepEqual(computeScreenshotSize(1280, 720, 2), { width: 2560, height: 1440 });
-    assert.deepEqual(computeScreenshotSize(1440, 900, 2), { width: 2304, height: 1440 });
-    assert.deepEqual(computeScreenshotSize(1366, 768, 2), { width: 2559, height: 1439 });
-    assert.deepEqual(computeScreenshotSize(3000, 1000, 1), { width: 2559, height: 853 });
+    assert.deepEqual(mapDeviceInputToCdp({ type: "pointer", action: "down", x: 0.5, y: 0.5, button: "left" }, 1920, 1080), [{ kind: "cdp", method: "Input.dispatchMouseEvent", params: { type: "mousePressed", x: 960, y: 540, button: "left", buttons: 1, clickCount: 1, modifiers: 0 } }]);
+    for (const [w, h, ew, eh] of [[1920, 1080, 1920, 1080], [1280, 720, 1280, 720], [1440, 900, 1440, 900], [1366, 768, 1366, 768], [1920, 1081, 1918, 1080], [2000, 1000, 1920, 960], [2560, 1440, 1920, 1080], [3840, 2160, 1920, 1080], [1000, 1900, 568, 1079]] as const) {
+      assert.deepEqual(computeStreamFrameSize(w, h), { width: ew, height: eh });
+    }
+    for (const [w, h, dsf, ew, eh] of [[1920, 1080, 2, 2560, 1440], [1280, 720, 2, 2560, 1440], [1440, 900, 2, 2304, 1440], [1366, 768, 2, 2559, 1439], [3000, 1000, 1, 2559, 853]] as const) {
+      assert.deepEqual(computeScreenshotSize(w, h, dsf), { width: ew, height: eh });
+    }
     assert.deepEqual(computeScreencastSize(1920, 1080, 2), { maxWidth: 2560, maxHeight: 1440 });
-    // Both stream and screenshot dimensions must be idempotent clip fixed points.
     for (let w = 320; w <= 3840; w += 137) {
       for (let h = 240; h <= 2160; h += 193) {
         const stream = computeStreamFrameSize(w, h);
-        assert.deepEqual(computeStreamFrameSize(stream.width, stream.height), stream, `stream fixed point ${w}x${h}`);
+        assert.deepEqual(computeStreamFrameSize(stream.width, stream.height), stream);
         assert.ok(stream.width <= 1920 && stream.height <= 1080);
         for (const dsf of [1, 2]) {
           const shot = computeScreenshotSize(w, h, dsf);
-          const physW = w * dsf;
-          const physH = h * dsf;
-          const scale = Math.min(1, shot.width / physW, shot.height / physH);
-          assert.equal(Math.round(physW * scale), shot.width, `clip W ${w}x${h}@${dsf}`);
-          assert.equal(Math.round(physH * scale), shot.height, `clip H ${w}x${h}@${dsf}`);
+          const physW = w * dsf, physH = h * dsf, scale = Math.min(1, shot.width / physW, shot.height / physH);
+          assert.deepEqual([Math.round(physW * scale), Math.round(physH * scale)], [shot.width, shot.height]);
         }
       }
     }
     assert.deepEqual(clampViewportSize(100, 9000), { width: 320, height: 2160 });
-    const resolve = (query: Partial<Parameters<typeof resolveLocateQueryCoords>[0]>) =>
-      resolveLocateQueryCoords({ viewportWidth: 1920, viewportHeight: 1080, frameWidth: 2560, frameHeight: 1440, ...query });
+    const resolve = (q: Partial<Parameters<typeof resolveLocateQueryCoords>[0]>) => resolveLocateQueryCoords({ viewportWidth: 1920, viewportHeight: 1080, frameWidth: 2560, frameHeight: 1440, ...q });
     assert.deepEqual(resolve({ x: 0.5, y: 0.25, radius: 0.1 }), { cssX: 960, cssY: 270, cssRadius: 192, resolvedSpace: "normalized" });
     assert.deepEqual(resolve({ x: 1280, y: 720, radius: 160, coordSpace: "frame" }), { cssX: 960, cssY: 540, cssRadius: 120, resolvedSpace: "frame" });
     assert.deepEqual(resolve({ x: 2560, y: 1440, radius: 200 }), { cssX: 1920, cssY: 1080, cssRadius: 150, resolvedSpace: "frame" });
-    const modelShot = { x: 735, y: 413.5, radius: 147, screenSize: { width: 1470, height: 827 } };
-    const fromModelShot = resolve(modelShot);
-    assert.equal(fromModelShot.resolvedSpace, "frame");
-    assert.ok(Math.abs(fromModelShot.cssX - 960) < 0.01);
-    assert.ok(Math.abs(fromModelShot.cssY - 540) < 0.01);
-    assert.ok(Math.abs(fromModelShot.cssRadius - 192) < 0.2);
-    assert.deepEqual(resolve({ ...modelShot, coordSpace: "css" }), { cssX: 735, cssY: 413.5, cssRadius: 147, resolvedSpace: "css" });
-    // Pixel (1, 1) must not be misguessed as normalized bottom-right.
+    const fromShot = resolve({ x: 735, y: 413.5, radius: 147, screenSize: { width: 1470, height: 827 } });
+    assert.equal(fromShot.resolvedSpace, "frame");
+    assert.ok(Math.abs(fromShot.cssX - 960) < 0.01 && Math.abs(fromShot.cssY - 540) < 0.01 && Math.abs(fromShot.cssRadius - 192) < 0.2);
+    assert.deepEqual(resolve({ x: 735, y: 413.5, radius: 147, screenSize: { width: 1470, height: 827 }, coordSpace: "css" }), { cssX: 735, cssY: 413.5, cssRadius: 147, resolvedSpace: "css" });
     assert.deepEqual(resolve({ x: 1, y: 1, radius: 40 }), { cssX: 1, cssY: 1, cssRadius: 40, resolvedSpace: "css" });
     assert.equal(resolve({ x: 1, y: 1, radius: 40, screenSize: { width: 1470, height: 827 } }).resolvedSpace, "frame");
-    const initUrlProp = INSTANCE_CONFIG_JSON_SCHEMA.properties.initialUrl;
-    assert.ok(initUrlProp && initUrlProp.type === "string" && initUrlProp.format === undefined);
-    assert.equal(typeof CHROME_CDP_PROMPT_INSTRUCTIONS, "string");
-    assert.ok(CHROME_CDP_PROMPT_INSTRUCTIONS.trim().length > 0);
-    assert.equal(CHROME_TOOL_SPECS.length, 20);
-    for (const tool of CHROME_TOOL_SPECS) {
-      assert.equal(tool.params.type, "object");
-      assert.equal(typeof tool.params.properties, "object");
-      assert.equal(typeof tool.writeAction, "boolean");
-    }
-    assert.ok(CHROME_TOOL_SPECS.some((t) => t.name === "clear_network_log"));
-    assert.ok(CHROME_TOOL_SPECS.some((t) => t.name === "seed_storage"));
-    const readOnlyNames = ["list_tabs", "http_count", "locate_elements", "page_diagnostics", "eval_console_errors", "get_page_text"];
-    for (const name of readOnlyNames) {
-      const spec = CHROME_TOOL_SPECS.find((t) => t.name === name);
-      assert.equal(spec?.readOnly, true, `${name} must be readOnly`);
-      assert.equal(spec?.writeAction, false, `${name} must not be a writeAction`);
-    }
-    const navigationNames = ["navigate", "back", "forward", "switch_tab", "new_tab", "close_tab", "resize_viewport", "reconnect", "clear_network_log"];
-    for (const name of navigationNames) {
-      const spec = CHROME_TOOL_SPECS.find((t) => t.name === name);
-      assert.equal(spec?.writeAction, false, `${name} must not be a writeAction`);
-    }
-    const mutatorNames = ["set_http_mock", "clear_http_mock", "set_cookies", "seed_storage", "set_headers"];
-    for (const name of mutatorNames) {
-      const spec = CHROME_TOOL_SPECS.find((t) => t.name === name);
-      assert.equal(spec?.readOnly, false, `${name} must not be readOnly`);
-      assert.equal(spec?.writeAction, true, `${name} must be a writeAction`);
-    }
-    const pageTextTool = CHROME_TOOL_SPECS.find((t) => t.name === "get_page_text");
-    assert.equal(pageTextTool?.idempotent, true);
-    const pageTextProps = pageTextTool?.params.properties as Record<string, Record<string, unknown>> | undefined;
-    assert.ok(pageTextProps?.selector && pageTextProps?.offset && pageTextProps?.maxChars);
-    assert.equal(pageTextProps?.offset?.default, 0);
-    assert.equal(pageTextProps?.maxChars?.default, 4000);
-    assert.equal(pageTextProps?.maxChars?.maximum, 16000);
-    assert.ok(pageTextProps?.includeControls);
-    const locateTool = CHROME_TOOL_SPECS.find((t) => t.name === "locate_elements");
-    const locateProps = locateTool?.params.properties as Record<string, Record<string, unknown>> | undefined;
-    assert.ok(locateProps?.tag);
+    assert.ok(INSTANCE_CONFIG_JSON_SCHEMA.properties.initialUrl?.type === "string" && INSTANCE_CONFIG_JSON_SCHEMA.properties.initialUrl.format === undefined);
+    assert.ok(CHROME_CDP_PROMPT_INSTRUCTIONS.trim().length > 0 && CHROME_TOOL_SPECS.length === 20);
+    for (const tool of CHROME_TOOL_SPECS) assert.ok(tool.params.type === "object" && typeof tool.params.properties === "object" && typeof tool.writeAction === "boolean");
+    const byName = (name: string) => CHROME_TOOL_SPECS.find((t) => t.name === name)!;
+    for (const name of ["list_tabs", "http_count", "locate_elements", "page_diagnostics", "eval_console_errors", "get_page_text"]) assert.deepEqual([byName(name).readOnly, byName(name).writeAction], [true, false], name);
+    for (const name of ["navigate", "back", "forward", "switch_tab", "new_tab", "close_tab", "resize_viewport", "reconnect", "clear_network_log"]) assert.equal(byName(name).writeAction, false, name);
+    for (const name of ["set_http_mock", "clear_http_mock", "set_cookies", "seed_storage", "set_headers"]) assert.deepEqual([byName(name).readOnly, byName(name).writeAction], [false, true], name);
+    const ptProps = byName("get_page_text").params.properties as Record<string, Record<string, unknown>>;
+    assert.deepEqual([byName("get_page_text").idempotent, ptProps.offset?.default, ptProps.maxChars?.default, ptProps.maxChars?.maximum], [true, 0, 4000, 16000]);
+    assert.ok(ptProps.selector && ptProps.includeControls && (byName("locate_elements").params.properties as Record<string, unknown>).tag);
     const locateJs = buildLocateElementsJs({ query: "PAY-42", hasXY: false, cssX: -1, cssY: -1, cssRadius: 200, scaleX: 1, scaleY: 1, limit: 8 });
-    for (const tag of ["strong", "em", "p", "code", "h1", "h6", "footer", "mark", "summary"]) {
-      assert.ok(locateJs.includes(tag), `LOCATE_SEL missing ${tag}`);
-    }
-    assert.ok(locateJs.includes("ch.matches(LOCATE_SEL)"));
-    assert.ok(locateJs.includes("shadowRoot"));
-    assert.ok(locateJs.includes("IFRAME"));
-    assert.ok(locateJs.includes("inert"));
-    assert.ok(locateJs.includes("aria-hidden"));
+    for (const tok of ["strong", "em", "p", "code", "h1", "h6", "footer", "mark", "summary", "ch.matches(LOCATE_SEL)", "shadowRoot", "IFRAME", "inert", "aria-hidden", "inClip", "MAX_IFRAME_DEPTH", "lbl.slice(0,120)"]) assert.ok(locateJs.includes(tok), `missing ${tok}`);
     const tagLocateJs = buildLocateElementsJs({ query: "", tag: "select", hasXY: false, cssX: -1, cssY: -1, cssRadius: 200, scaleX: 1, scaleY: 1, limit: 8 });
-    assert.ok(tagLocateJs.includes('tagFilter = "select"'));
-    assert.ok(tagLocateJs.includes("selectedText"));
-    const navTool = CHROME_TOOL_SPECS.find((t) => t.name === "navigate");
-    assert.equal(navTool?.params.required, undefined);
-    assert.ok((navTool?.params.properties as Record<string, unknown> | undefined)?.reload);
-    assert.ok((navTool?.params.properties as Record<string, unknown> | undefined)?.url);
-    const mockTool = CHROME_TOOL_SPECS.find((t) => t.name === "set_http_mock");
-    assert.deepEqual(mockTool?.params.required, ["rules"]);
+    assert.ok(tagLocateJs.includes('tagFilter = "select"') && tagLocateJs.includes("selectedText"));
+    assert.equal(byName("navigate").params.required, undefined);
+    assert.ok((byName("navigate").params.properties as Record<string, unknown>).reload && (byName("navigate").params.properties as Record<string, unknown>).url);
+    assert.deepEqual(byName("set_http_mock").params.required, ["rules"]);
   });
 });
 
@@ -692,5 +557,14 @@ describe("locate_elements observation summary", () => {
     assert.equal(capped.ok, true);
     assert.ok(capped.summary.length <= 400, `summary too long: ${capped.summary.length}`);
     assert.match(capped.summary, /value="/);
+
+    await assert.rejects(
+      () => executeChromeTool(
+        { currentGeneration: 1, navigate: async () => { throw new OspPluginError({ status: 504, errorCode: "PLUGIN_TIMEOUT", message: "boom", outcomeUnknown: true }); } } as unknown as Parameters<typeof executeChromeTool>[0],
+        "navigate",
+        { url: "https://example.org/" },
+      ),
+      (err: unknown) => err instanceof OspPluginError && err.status === 504 && err.errorCode === "PLUGIN_TIMEOUT" && err.outcomeUnknown === true,
+    );
   });
 });

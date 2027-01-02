@@ -129,10 +129,19 @@ class CompositeMobileExecutor:
         self.observation_frame: ScreenFrame | None = None
         self.last_action_completed_mono, self.last_action_completed_wall = 0.0, 0.0
 
+    def _reset_device_scroll_state(self) -> None:
+        if hasattr(self.device, "last_scroll_feedback"):
+            with contextlib.suppress(Exception):
+                self.device.last_scroll_feedback = ""
+        if hasattr(self.device, "last_scroll_moved"):
+            with contextlib.suppress(Exception):
+                self.device.last_scroll_moved = True
+
     def reset_stage_state(self) -> None:
         self.last_settled_frame, self.last_action_is_video_feed, self.last_action_feedback = None, False, ""
         self.last_action_completed_mono, self.last_action_completed_wall = 0.0, 0.0
         self._stage_opened_urls.clear()
+        self._reset_device_scroll_state()
 
     def _record_write_action(self, name: str) -> None:
         self.has_write_action = True
@@ -290,6 +299,23 @@ class CompositeMobileExecutor:
     ) -> ActionResult:
         completed_mono = time.monotonic()
         self.last_action_completed_mono, self.last_action_completed_wall = completed_mono, time.time()
+        eff_meta = dict(meta or {})
+        if not ok and control is not None and isinstance(raw := getattr(control, "raw", None), dict) and raw:
+            details = raw.get("error_details") if isinstance(raw.get("error_details"), dict) else {
+                k: raw[k] for k in ("errorCode", "message", "httpStatus", "retryable", "outcomeUnknown", "outcome_unknown") if k in raw
+            }
+            if details:
+                eff_meta["error_details"] = dict(details)
+            if (
+                str(error or "").strip().lower() == "outcome_unknown"
+                or raw.get("outcome_unknown") is True
+                or raw.get("outcomeUnknown") is True
+                or (details and (details.get("outcome_unknown") is True or details.get("outcomeUnknown") is True))
+            ):
+                outcome_unknown = True
+                fatal = True
+                eff_meta.setdefault("outcome_unknown", True)
+                eff_meta.setdefault("fatal", True)
         if ok and verb in _GUI_WRITE_VERBS and self._tracks_gui_writes():
             self._record_write_action(verb)
         if self.settle_after_action and settle and error not in ("STALE_TARGET_GENERATION", "stale_target_generation") and not outcome_unknown and not fatal:
@@ -305,13 +331,6 @@ class CompositeMobileExecutor:
                 if obs_note := format_system_alert_note(consume_obs()):
                     self.last_action_feedback = obs_note
         elapsed = (time.perf_counter() - t0) * 1000.0
-        eff_meta = dict(meta or {})
-        if not ok and control is not None and isinstance(raw := getattr(control, "raw", None), dict) and raw:
-            details = raw.get("error_details") if isinstance(raw.get("error_details"), dict) else {
-                k: raw[k] for k in ("errorCode", "message", "httpStatus", "retryable", "outcomeUnknown", "outcome_unknown") if k in raw
-            }
-            if details:
-                eff_meta["error_details"] = dict(details)
         if fatal or outcome_unknown or eff_meta:
             return ExtActionResult(command=cmd, ok=ok, error=error, elapsed_ms=elapsed, fatal=fatal, outcome_unknown=outcome_unknown, meta=eff_meta)
         return ActionResult(command=cmd, ok=ok, error=error, elapsed_ms=elapsed)
@@ -429,6 +448,7 @@ class CompositeMobileExecutor:
         self, cmd: ActionCommand, frame: ScreenFrame | None = None, expected_target_generation: int | None = None
     ) -> ActionResult:
         t0, self.last_action_feedback = time.perf_counter(), ""
+        self._reset_device_scroll_state()
         verb, args = cmd.verb.lower(), cmd.args
         if verb in ("done", "noop", "say", "escalate"):
             return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
@@ -477,10 +497,21 @@ class CompositeMobileExecutor:
                     r1 = await self.device.tap(nx, ny, hold_ms=h_ms)
                     if r1.error in ("STALE_TARGET_GENERATION", "stale_target_generation"):
                         return ActionResult(command=cmd, ok=False, error="STALE_TARGET_GENERATION", elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+                    r1_raw = r1.raw if isinstance(getattr(r1, "raw", None), dict) else {}
+                    r1_unk = (not r1.ok) and (
+                        str(r1.error or "").strip().lower() == "outcome_unknown"
+                        or r1_raw.get("outcome_unknown") is True
+                        or r1_raw.get("outcomeUnknown") is True
+                    )
+                    if r1_unk:
+                        return await self._finish(
+                            cmd, t0, verb, pre_ref, is_video, False, r1.error or "outcome_unknown",
+                            settle=False, action_mono=action_mono, fatal=True, outcome_unknown=True, control=r1,
+                        )
                     await asyncio.sleep(0.06)
                     r2 = await self.device.tap(nx, ny, hold_ms=h_ms)
                     ok, err = (r1.ok and r2.ok), (None if (r1.ok and r2.ok) else (r2.error or r1.error))
-                    ctrl = r1 if not r1.ok else r2
+                    ctrl = r2 if not r2.ok else r1
                 else:
                     btn = str(args.get("button", "left")).lower()
                     is_right = verb == "right_click" or btn == "right"

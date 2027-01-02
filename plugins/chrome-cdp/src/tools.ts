@@ -591,6 +591,7 @@ export async function executeChromeTool(
         return { ok: false, summary: `Unknown tool: ${toolName}`, error: "UNKNOWN_TOOL", fatal: false };
     }
   } catch (err) {
+    if (err instanceof OspPluginError) throw err;
     return {
       ok: false,
       summary: `${toolName} failed: ${err instanceof Error ? err.message : String(err)}`,

@@ -31,18 +31,8 @@ import { OspHttpError, PluginTimeoutError, type DeviceDriverPort } from "../src/
 
 function makeDevice(id: string): DeviceDTO {
   return {
-    id: parseDeviceId(id),
-    pluginId: parsePluginId("test-plugin"),
-    name: id,
-    platform: "desktop",
-    state: "available",
-    capabilities: {
-      platform: "desktop",
-      codecs: ["jpeg"],
-      inputs: ["mouse"],
-      nativeWidth: 1280,
-      nativeHeight: 720,
-    },
+    id: parseDeviceId(id), pluginId: parsePluginId("test-plugin"), name: id, platform: "desktop", state: "available",
+    capabilities: { platform: "desktop", codecs: ["jpeg"], inputs: ["mouse"], nativeWidth: 1280, nativeHeight: 720 },
   };
 }
 
@@ -114,32 +104,13 @@ test("device eviction happens ONLY after 2 consecutive successful polls omit it"
 function createStubDriver(overrides: Partial<DeviceDriverPort>): DeviceDriverPort {
   const pluginId = parsePluginId("stub-plugin");
   return {
-    pluginId,
-    providerKind: "in-process",
-    isLoopback: true,
-    getManifest: async () => ({
-      ospVersion: "1",
-      pluginId,
-      name: "Stub",
-      version: "1.0.0",
-      features: [],
-    }),
+    pluginId, providerKind: "in-process", isLoopback: true,
+    getManifest: async () => ({ ospVersion: "1", pluginId, name: "Stub", version: "1.0.0", features: [] }),
     listDevices: async () => [makeDevice("d1")],
-    lease: async () => ({ ok: true, leaseId: "l1" }),
-    releaseLease: async () => {},
-    screenshot: async () => ({
-      ok: true,
-      mimeType: "image/jpeg",
-      width: 1,
-      height: 1,
-      timestampMs: 0,
-      dataBase64: "",
-    }),
-    sendInput: async () => ({ ok: true }),
-    listTools: async () => [],
-    callTool: async () => ({ ok: true }),
-    openStream: async () => ({ close: async () => {} }),
-    stop: async () => {},
+    lease: async () => ({ ok: true, leaseId: "l1" }), releaseLease: async () => {},
+    screenshot: async () => ({ ok: true, mimeType: "image/jpeg", width: 1, height: 1, timestampMs: 0, dataBase64: "" }),
+    sendInput: async () => ({ ok: true }), listTools: async () => [], callTool: async () => ({ ok: true }),
+    openStream: async () => ({ close: async () => {} }), stop: async () => {},
     ...overrides,
   };
 }
@@ -243,45 +214,19 @@ function makeTestPaths(dir: string) {
 }
 
 test("PluginRegistry rejects conflicting dynamic registration with 409 and StreamHub cleans failed attach", async () => {
+  const makeRegistry = (dir: string) => new PluginRegistry({
+    paths: makeTestPaths(dir), repoRoot: dir, logger: { info() {}, warn() {}, error() {} }, getAllowedRemoteHosts: () => [],
+  });
   const dir = await mkdtemp(path.join(os.tmpdir(), "asd-reg-"));
   try {
-    const registry = new PluginRegistry({
-      paths: makeTestPaths(dir),
-      repoRoot: dir,
-      logger: { info() {}, warn() {}, error() {} },
-      getAllowedRemoteHosts: () => [],
-    });
-
-    await registry.mountInProcessDriver(
-      createStubDriver({
-        openStream: async () => {
-          throw new Error("boom");
-        },
-      }),
-    );
-
+    const registry = makeRegistry(dir);
+    await registry.mountInProcessDriver(createStubDriver({ openStream: async () => { throw new Error("boom"); } }));
     await assert.rejects(
-      () =>
-        registry.registerDynamicPlugin({
-          ospVersion: "1",
-          id: "stub-plugin",
-          name: "Conflict",
-          baseUrl: "http://127.0.0.1:19999",
-        }),
+      () => registry.registerDynamicPlugin({ ospVersion: "1", id: "stub-plugin", name: "Conflict", baseUrl: "http://127.0.0.1:19999" }),
       (err: unknown) => err instanceof OspHttpError && err.status === 409 && err.errorCode === "PLUGIN_ID_CONFLICT",
     );
-
     const hub = new DeviceStreamHub(registry);
-    await assert.rejects(
-      () =>
-        hub.attachViewer(parsePluginId("stub-plugin"), parseDeviceId("d1"), {
-          bufferedAmount: 0,
-          sendBinary() {},
-          sendJson() {},
-          close() {},
-        }),
-      /boom/,
-    );
+    await assert.rejects(() => hub.attachViewer(parsePluginId("stub-plugin"), parseDeviceId("d1"), { bufferedAmount: 0, sendBinary() {}, sendJson() {}, close() {} }), /boom/);
     assert.equal(hub.getActiveViewerCount(parsePluginId("stub-plugin"), parseDeviceId("d1")), 0);
     await registry.stopAll();
   } finally {
