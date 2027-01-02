@@ -495,3 +495,107 @@ export function parsePngDimensions(bytes: Uint8Array): { width: number; height: 
     return null;
   }
 }
+
+export const SCRCPY_CLIPBOARD_MAX_BYTES = 64 * 1024;
+export const SCRCPY_DEVICE_MSG_MAX_BUFFER_BYTES = 256 * 1024;
+export const SCRCPY_DEVICE_MSG_TYPE = {
+  CLIPBOARD: 0,
+  ACK_CLIPBOARD: 1,
+  UHID_OUTPUT: 2,
+} as const;
+
+export type ScrcpyDeviceMessage =
+  | { readonly type: "clipboard"; readonly text: string; readonly byteLength: number; readonly truncated: boolean }
+  | { readonly type: "ack_clipboard"; readonly sequence: bigint }
+  | { readonly type: "uhid_output"; readonly id: number; readonly size: number };
+
+const utf8Decoder = new TextDecoder("utf-8", { fatal: false });
+const utf8Encoder = new TextEncoder();
+
+function sliceUtf8Boundary(bytes: Uint8Array, maxBytes: number): {
+  readonly slice: Uint8Array;
+  readonly truncated: boolean;
+} {
+  if (bytes.byteLength <= maxBytes) return { slice: bytes, truncated: false };
+  let end = maxBytes;
+  while (end > 0 && (bytes[end]! & 0xc0) === 0x80) end -= 1;
+  return { slice: bytes.subarray(0, end), truncated: true };
+}
+
+export function capUtf8Text(text: string, maxBytes: number = SCRCPY_CLIPBOARD_MAX_BYTES): {
+  readonly text: string;
+  readonly byteLength: number;
+  readonly truncated: boolean;
+} {
+  const { slice, truncated } = sliceUtf8Boundary(utf8Encoder.encode(text), maxBytes);
+  return { text: truncated ? utf8Decoder.decode(slice) : text, byteLength: slice.byteLength, truncated };
+}
+
+function decodeUtf8Capped(bytes: Uint8Array, maxBytes: number): { text: string; byteLength: number; truncated: boolean } {
+  const { slice, truncated } = sliceUtf8Boundary(bytes, maxBytes);
+  return { text: utf8Decoder.decode(slice), byteLength: slice.byteLength, truncated };
+}
+
+/**
+ * Pure incremental parser for scrcpy v3.3.3 device-to-host control messages:
+ * `0` (`TYPE_CLIPBOARD`), `1` (`TYPE_ACK_CLIPBOARD`), and `2` (`TYPE_UHID_OUTPUT`).
+ */
+export class ScrcpyDeviceMessageParser {
+  private pending: Uint8Array = new Uint8Array(0);
+  private readonly maxBufferBytes: number;
+  private readonly maxClipboardBytes: number;
+
+  constructor(opts: { readonly maxBufferBytes?: number; readonly maxClipboardBytes?: number } = {}) {
+    this.maxBufferBytes = opts.maxBufferBytes ?? SCRCPY_DEVICE_MSG_MAX_BUFFER_BYTES;
+    this.maxClipboardBytes = opts.maxClipboardBytes ?? SCRCPY_CLIPBOARD_MAX_BYTES;
+  }
+
+  reset(): void {
+    this.pending = new Uint8Array(0);
+  }
+
+  append(chunk: Uint8Array): ScrcpyDeviceMessage[] {
+    if (chunk.byteLength === 0) return [];
+    if (this.pending.byteLength + chunk.byteLength > this.maxBufferBytes) {
+      this.pending = new Uint8Array(0);
+      throw new RangeError(`scrcpy device message buffer exceeded ${this.maxBufferBytes} bytes`);
+    }
+    const buf = concatBytes(this.pending, chunk);
+    const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    const out: ScrcpyDeviceMessage[] = [];
+    let pos = 0;
+
+    while (pos < buf.byteLength) {
+      const msgType = buf[pos]!;
+      if (msgType === SCRCPY_DEVICE_MSG_TYPE.CLIPBOARD) {
+        if (buf.byteLength - pos < 5) break;
+        const len = view.getUint32(pos + 1, false);
+        if (len > this.maxBufferBytes - 5) {
+          this.pending = new Uint8Array(0);
+          throw new RangeError(`scrcpy clipboard message length ${len} exceeds buffer limit`);
+        }
+        if (buf.byteLength - pos < 5 + len) break;
+        const decoded = decodeUtf8Capped(buf.subarray(pos + 5, pos + 5 + len), this.maxClipboardBytes);
+        out.push({ type: "clipboard", ...decoded });
+        pos += 5 + len;
+      } else if (msgType === SCRCPY_DEVICE_MSG_TYPE.ACK_CLIPBOARD) {
+        if (buf.byteLength - pos < 9) break;
+        out.push({ type: "ack_clipboard", sequence: view.getBigUint64(pos + 1, false) });
+        pos += 9;
+      } else if (msgType === SCRCPY_DEVICE_MSG_TYPE.UHID_OUTPUT) {
+        if (buf.byteLength - pos < 5) break;
+        const id = view.getUint16(pos + 1, false);
+        const size = view.getUint16(pos + 3, false);
+        if (buf.byteLength - pos < 5 + size) break;
+        out.push({ type: "uhid_output", id, size });
+        pos += 5 + size;
+      } else {
+        this.pending = new Uint8Array(0);
+        throw new RangeError(`Unknown scrcpy device message type: ${msgType}`);
+      }
+    }
+
+    this.pending = pos < buf.byteLength ? buf.slice(pos) : new Uint8Array(0);
+    return out;
+  }
+}

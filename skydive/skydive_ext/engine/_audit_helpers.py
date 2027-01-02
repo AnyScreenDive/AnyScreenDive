@@ -162,6 +162,11 @@ def build_global_context_block(
     if run_context:
         parts = [str(run_context.get("platform") or "").strip()]
         parts.extend(f"{k}={v}" for k in ("env", "swimlane") if (v := str(run_context.get(k) or "").strip()))
+        raw_tr = run_context.get("app_transitions")
+        if isinstance(raw_tr, Sequence) and not isinstance(raw_tr, (str, bytes)):
+            clean_tr = [str(x).strip() for x in raw_tr if str(x).strip()]
+            if len(clean_tr) >= 2:
+                parts.append("app_transitions=" + " -> ".join(clean_tr[-8:]))
         if clean := [p for p in parts if p]:
             sections.append(("Environment: " if english else "运行环境：") + " · ".join(clean))
     if raw_goal:

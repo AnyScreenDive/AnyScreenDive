@@ -722,3 +722,23 @@ def test_plan_schema_subfields_short_chunking_and_atomic_cache(tmp_path: Any) ->
     assert plan.steps[0].sub_actions == ["Open"] and plan.steps[0].sub_assertion_anchors == [1]
     files = list(cdir.iterdir())
     assert len(files) == 1 and files[0].suffix == ".json" and json.loads(files[0].read_text(encoding="utf-8"))["steps"]
+
+    from skydive_ext.engine.plan_validation import validate_plan_structure
+    from skydive_ext.engine.profiles.deepseek import DEEPSEEK_PROFILE
+    from skydive_ext.engine.splitter import _normalize_plan
+
+    assert '"sub_assertion_anchors": [1]' in _PLAN_JSON_SCHEMA
+    clean = _normalize_plan(
+        {"steps": [{
+            "index": 1, "action": "Check table",
+            "sub_actions": ["Open"], "sub_assertions": ["Visible"],
+            "sub_assertion_anchors": ["Visible"],
+        }]},
+        None,
+    )
+    assert clean.steps[0].sub_assertions == ["Visible"] and clean.steps[0].sub_assertion_anchors == []
+    clean_no_sub = _normalize_plan({"steps": [{"index": 1, "action": "Tap", "sub_assertion_anchors": ["bad"]}]}, None)
+    assert clean_no_sub.steps[0].sub_assertion_anchors == []
+    clean_no_sub.steps[0].sub_assertion_anchors = ["bad"]  # type: ignore[list-item]
+    assert validate_plan_structure(clean_no_sub) == [] and clean_no_sub.steps[0].sub_assertion_anchors == []
+    assert DEEPSEEK_PROFILE.build_reflect_extras() == DEEPSEEK_PROFILE.build_fast_extras()

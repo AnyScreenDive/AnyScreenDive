@@ -212,6 +212,7 @@ export async function createInitializedPiSession(deps: BuildPiSessionDeps): Prom
     get platform() { return deps.getCurrentBinding().platform; },
     get port() { return deps.getCurrentBinding().port; },
     toolkits,
+    appCatalog: opts.appCatalog,
     ...(opts.rebindDevice ? { rebindDevice: deps.rebindDevice } : {}),
     toolDispatcher: opts.toolDispatcher,
     askUserState: deps.askUserState,

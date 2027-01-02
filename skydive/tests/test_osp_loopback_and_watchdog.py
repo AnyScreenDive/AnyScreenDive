@@ -436,3 +436,188 @@ def test_osp_https_wss_scoped_core_ca_cert(tmp_path: Path, monkeypatch: pytest.M
                 await dev.stop()
 
     asyncio.run(_exercise())
+
+
+def test_foreground_app_aware_tracker_and_steady_state_silence() -> None:
+    from skydive_ext.devices.protocol import (
+        ForegroundAppAware,
+        ForegroundTracker,
+        normalize_foreground_state,
+    )
+
+    assert normalize_foreground_state(None) is None
+    assert normalize_foreground_state({}) is None
+    assert normalize_foreground_state({"activity": ".Main"}) is None
+    norm = normalize_foreground_state({
+        "packageName": "com.example.alpha",
+        "activity": ".MainActivity",
+        "isKeyguardShowing": False,
+        "isSecureWindow": True,
+        "imeShown": False,
+    })
+    assert norm == {
+        "packageName": "com.example.alpha",
+        "activity": ".MainActivity",
+        "isKeyguardShowing": False,
+        "isSecureWindow": True,
+        "imeShown": False,
+    }
+    norm_min = normalize_foreground_state({"package": "com.example.beta", "ime_shown": True})
+    assert norm_min == {
+        "packageName": "com.example.beta",
+        "activity": None,
+        "isKeyguardShowing": None,
+        "isSecureWindow": None,
+        "imeShown": True,
+    }
+
+    fired: list[tuple[str, str, str]] = []
+    tracker = ForegroundTracker(on_change=lambda note, prev, nxt: fired.append((note, prev, nxt)))
+    assert tracker.observe(None) == ""
+    assert tracker.observe("") == ""
+    assert tracker.observe("com.example.alpha") == ""
+    assert tracker.observe("com.example.alpha") == ""
+    assert tracker.events == [] and fired == []
+    assert tracker.transitions == ["com.example.alpha"]
+
+    note1 = tracker.observe("com.example.beta")
+    assert note1 == "[Foreground changed: com.example.alpha -> com.example.beta]"
+    assert tracker.observe("com.example.beta") == ""
+    note2 = tracker.observe("com.example.alpha")
+    assert note2 == "[Foreground changed: com.example.beta -> com.example.alpha]"
+    assert tracker.transitions == ["com.example.alpha", "com.example.beta"]
+    assert tracker.events == [note1, note2]
+    assert fired == [
+        (note1, "com.example.alpha", "com.example.beta"),
+        (note2, "com.example.beta", "com.example.alpha"),
+    ]
+
+    class _StubFg:
+        def get_foreground_app(self) -> dict[str, Any] | None:
+            return norm
+
+    assert isinstance(_StubFg(), ForegroundAppAware)
+    assert isinstance(
+        OspDeviceBackend(base_url="http://127.0.0.1:1", plugin_id="p", device_id="d"),
+        ForegroundAppAware,
+    )
+
+
+def test_osp_device_foreground_send_input_and_tool_loopback() -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from skydive_ext.tools.protocol import ToolkitSpec, ToolSpec
+
+    calls: list[tuple[str, str]] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, _fmt: str, *_args: Any) -> None:
+            return None
+
+        def _send(self, status: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            path = self.path.split("?", 1)[0]
+            calls.append(("GET", path))
+            if path.endswith("/tools"):
+                self._send(200, {
+                    "toolkits": [{
+                        "toolkitId": "device",
+                        "tools": [{"name": "get_foreground_app", "readOnly": True, "idempotent": True}],
+                    }],
+                })
+                return
+            self._send(404, {"ok": False})
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            if length > 0:
+                self.rfile.read(length)
+            path = self.path.split("?", 1)[0]
+            calls.append(("POST", path))
+            if path.endswith("/tools/device/get_foreground_app"):
+                self._send(200, {
+                    "ok": True,
+                    "summary": "foreground",
+                    "data": {
+                        "packageName": "com.example.alpha",
+                        "activity": ".HomeActivity",
+                        "isKeyguardShowing": False,
+                        "isSecureWindow": False,
+                        "imeShown": False,
+                    },
+                })
+                return
+            if path.endswith("/input"):
+                self._send(200, {
+                    "ok": True,
+                    "foreground": {
+                        "packageName": "com.example.collab",
+                        "activity": ".ShareActivity",
+                        "imeShown": True,
+                    },
+                })
+                return
+            self._send(404, {"ok": False})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_port}"
+    try:
+        async def _exercise() -> None:
+            dev = OspDeviceBackend(base_url=url, plugin_id="android-local", device_id="emu-1", acquire_lease=False)
+            tk = RemoteHttpToolkit(base_url=url, plugin_id="android-local", device_id="emu-1")
+            dev_no_tool = OspDeviceBackend(base_url=url, plugin_id="android-local", device_id="emu-1", acquire_lease=False)
+            try:
+                assert dev_no_tool.get_foreground_app() is None
+                assert await dev_no_tool.refresh_foreground_app() is None
+                assert not any(p.endswith("/get_foreground_app") for _, p in calls)
+
+                await tk.fetch_manifest()
+                dev.set_app_toolkit(tk)
+                fg = await dev.refresh_foreground_app()
+                assert fg == {
+                    "packageName": "com.example.alpha",
+                    "activity": ".HomeActivity",
+                    "isKeyguardShowing": False,
+                    "isSecureWindow": False,
+                    "imeShown": False,
+                }
+                assert dev.package_name == "com.example.alpha"
+                assert dev.get_foreground_app() == fg
+
+                res = await dev.send_input([{"type": "pointer", "action": "down", "x": 0.5, "y": 0.5}])
+                assert res.ok is True
+                fg2 = dev.get_foreground_app()
+                assert fg2 is not None and fg2["packageName"] == "com.example.collab"
+                assert fg2["activity"] == ".ShareActivity" and fg2["imeShown"] is True
+                assert dev.package_name == "com.example.collab"
+            finally:
+                await dev_no_tool.stop()
+                await tk.close()
+                await dev.stop()
+
+        asyncio.run(_exercise())
+
+        # Sync fallback outside a running event loop hits the declared tool cleanly.
+        tk_sync = RemoteHttpToolkit(
+            base_url=url,
+            plugin_id="android-local",
+            device_id="emu-1",
+            toolkits=(ToolkitSpec(toolkit_id="device", tools=(ToolSpec(name="get_foreground_app", description="fg", read_only=True),)),),
+        )
+        dev_sync = OspDeviceBackend(base_url=url, plugin_id="android-local", device_id="emu-1", app_toolkit=tk_sync)
+        got = dev_sync.get_foreground_app()
+        assert got is not None and got["packageName"] == "com.example.alpha" and got["activity"] == ".HomeActivity"
+        asyncio.run(tk_sync.close())
+        asyncio.run(dev_sync.stop())
+    finally:
+        srv.shutdown()
+        srv.server_close()

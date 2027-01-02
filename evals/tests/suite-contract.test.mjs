@@ -33,6 +33,7 @@ import {
 } from "../suites/appsim/omnilife-tasks.mjs";
 import {
   APPSIM_APPS,
+  APPSIM_APP_CATALOG,
   APPSIM_APP_ORDER,
   CURATED_OFFICIAL_TASKS,
   EXCLUDED_BLACKLIST_A,
@@ -255,24 +256,27 @@ test("websim-admin verifiers enforce tool prefixes, viewport drift cap, dual val
   assert.equal(hallucinated.subMetrics.hallucinatedPass, true);
 });
 
-test("appsim v2.1 suite exposes curated 30 / full 100 contracts, bilingual OmniLife 60, 8-field budgets, and pinned APK metadata", async () => {
+test("appsim v2.2 suite exposes curated 34 / full 106 contracts, cross-app tasks, 8-field budgets, and pinned APK metadata", async () => {
   const blacklist = new Set(EXCLUDED_BLACKLIST_A.map((entry) => `${entry.app}:${entry.taskIndex}`));
   const curated = await appsimSuite.listTasks({ preset: "curated" });
-  assert.equal(curated.length, 30);
-  assert.equal(new Set(curated.map((task) => task.id)).size, 30);
+  assert.equal(curated.length, 34);
+  assert.equal(new Set(curated.map((task) => task.id)).size, 34);
   const curatedOmni = curated.filter((task) => task.meta.app === "omnilife");
+  const curatedCrossApp = curated.filter((task) => task.meta.module === "cross_app");
   const curatedUpstream = curated.filter((task) => task.meta.app !== "omnilife");
-  assert.deepEqual([curatedOmni.length, curatedUpstream.length], [24, 6]);
-  assert.equal(curated.filter((task) => task.track === "official").length, 16);
-  assert.equal(curated.filter((task) => task.track === "e2e_mechanics").length, 14);
-  assert.equal(curatedOmni.filter((task) => task.meta.locale === "en").length, 6);
-  assert.equal(curatedOmni.filter((task) => task.meta.locale === "zh").length, 18);
+  assert.deepEqual([curatedOmni.length, curatedCrossApp.length, curatedUpstream.length], [28, 4, 6]);
+  assert.equal(curated.filter((task) => task.track === "official").length, 18);
+  assert.equal(curated.filter((task) => task.track === "e2e_mechanics").length, 16);
+  assert.equal(curatedOmni.filter((task) => task.meta.locale === "en").length, 7);
+  assert.equal(curatedOmni.filter((task) => task.meta.locale === "zh").length, 21);
   assert.ok(curatedOmni.some((task) => task.expectedOutcome === "pass"));
   assert.ok(curatedOmni.some((task) => task.expectedOutcome === "fail"));
   assert.ok(curatedOmni.some((task) => task.expectedOutcome === "inconclusive"));
   assert.ok(curatedOmni.some((task) => task.meta.setup?.interfereSettings === true));
   const curatedIds = new Set(curated.map((task) => task.id));
-  for (const id of OMNILIFE_PROMOTED_IDS) assert.ok(curatedIds.has(id), `${id} missing from curated 30`);
+  for (const id of [...OMNILIFE_PROMOTED_IDS, "OL-MA-01", "OL-MA-02", "OL-MA-03", "OL-MA-06"]) {
+    assert.ok(curatedIds.has(id), `${id} missing from curated 34`);
+  }
   assert.deepEqual(
     CURATED_OFFICIAL_TASKS.map((e) => `${e.app}:${e.taskIndex}`),
     ["jd:15", "jd:21", "wechat:11", "wechat:16", "eleme:12", "tencentmeeting:21"],
@@ -285,19 +289,21 @@ test("appsim v2.1 suite exposes curated 30 / full 100 contracts, bilingual OmniL
   assert.equal(rs03?.meta.setup?.fault?.floatingOrb, "bottom-right");
 
   const full = await appsimSuite.listTasks({ preset: "full" });
-  assert.equal(full.length, 100);
-  assert.equal(new Set(full.map((task) => task.id)).size, 100);
+  assert.equal(full.length, 106);
+  assert.equal(new Set(full.map((task) => task.id)).size, 106);
   const fullOmni = full.filter((task) => task.meta.app === "omnilife");
+  const fullCrossApp = full.filter((task) => task.meta.module === "cross_app");
   const fullUpstream = full.filter((task) => task.meta.app !== "omnilife");
-  assert.deepEqual([fullOmni.length, fullUpstream.length], [60, 40]);
-  assert.equal(fullOmni.filter((task) => task.meta.locale === "en").length, 15);
-  assert.equal(fullOmni.filter((task) => task.meta.locale === "zh").length, 45);
-  assert.equal(full.filter((task) => task.track === "official").length, 67);
-  assert.equal(full.filter((task) => task.track === "e2e_mechanics").length, 33);
+  assert.deepEqual([fullOmni.length, fullCrossApp.length, fullUpstream.length], [66, 6, 40]);
+  assert.equal(fullOmni.filter((task) => task.meta.locale === "en").length, 17);
+  assert.equal(fullOmni.filter((task) => task.meta.locale === "zh").length, 49);
+  assert.equal(full.filter((task) => task.track === "official").length, 71);
+  assert.equal(full.filter((task) => task.track === "e2e_mechanics").length, 35);
   const fullIds = new Set(full.map((task) => task.id));
   for (const task of curated) assert.ok(fullIds.has(task.id), `${task.id} missing from full preset`);
+  assert.ok(fullOmni.every((task) => !task.prompt.includes("668899")), "stale OTP 668899 found in OmniLife prompt");
 
-  // Every task across full 100 has complete 8-field budgets and locale/readWrite metadata
+  // Every task across full 106 has complete 8-field budgets and locale/readWrite metadata
   const budgetKeys = ["wallSec", "piEffectiveTokens", "piTurns", "skydiveTicks", "skydiveTokens", "costUsd", "maxSkydiveCalls", "maxToolCalls"];
   for (const task of full) {
     assert.ok(task.meta.locale === "zh" || task.meta.locale === "en", `${task.id}: invalid meta.locale`);
@@ -306,12 +312,14 @@ test("appsim v2.1 suite exposes curated 30 / full 100 contracts, bilingual OmniL
       assert.ok(typeof task.budgets?.[key] === "number" && Number.isFinite(task.budgets[key]), `${task.id}: missing budget.${key}`);
     }
   }
-  // Verify fixed upstream hasWriteAction classifications (9/15 fixes)
+  // Verify fixed upstream hasWriteAction classifications & long-traversal budget upgrades
   const fullById = new Map(full.map((t) => [t.id, t]));
   assert.equal(fullById.get("APP-ELEME-6")?.hasWriteAction, false);
   for (const id of ["APP-JD-18", "APP-ELEME-7", "APP-ELEME-11", "APP-ELEME-13", "APP-ELEME-20", "APP-TENCENTMEETING-3", "APP-TENCENTMEETING-11", "APP-TENCENTMEETING-20"]) {
     assert.equal(fullById.get(id)?.hasWriteAction, true, `${id} must be hasWriteAction=true`);
   }
+  assert.ok(fullById.get("APP-JD-13").budgets.skydiveTicks >= 34 && fullById.get("APP-JD-13").timeoutSec >= 360);
+  assert.ok(fullById.get("APP-TENCENTMEETING-18").budgets.skydiveTicks >= 48 && fullById.get("APP-TENCENTMEETING-18").budgets.piTurns >= 36);
 
   assert.deepEqual(
     ["jd", "wechat", "eleme", "tencentmeeting"].map((app) => UPSTREAM_CLEAN_40_MAP[app].length),
@@ -326,23 +334,33 @@ test("appsim v2.1 suite exposes curated 30 / full 100 contracts, bilingual OmniL
   assert.ok(FULL_TASK_CATALOG.tencentmeeting.find((x) => x.taskIndex === 18).instruction.includes("忽略超过24小时的异常记录"));
 
   // OmniLife filtering + FLAG_SECURE only in inconclusive OL-QA-15
-  assert.equal((await appsimSuite.listTasks({ preset: "curated", apps: "omnilife" })).length, 24);
-  assert.equal((await appsimSuite.listTasks({ preset: "full", apps: "万象生活" })).length, 60);
+  assert.equal((await appsimSuite.listTasks({ preset: "curated", apps: "omnilife" })).length, 28);
+  assert.equal((await appsimSuite.listTasks({ preset: "full", apps: "万象生活" })).length, 66);
   assert.equal(normalizeAppSlug("万象生活"), "omnilife");
+  assert.equal(normalizeAppSlug("授权中心"), "authsim");
   const flagSecureTasks = OMNILIFE_FULL_TASKS.filter((t) => t.setup?.fault?.qaFault === "FLAG_SECURE_GATE");
   assert.deepEqual(flagSecureTasks.map((t) => [t.id, t.expectedOutcome]), [["OL-QA-15", "inconclusive"]]);
-  assert.equal(OMNILIFE_CURATED_TASKS.length, 24);
-  assert.deepEqual(PRESET_APPS.curated, ["omnilife", "jd", "wechat", "eleme", "tencentmeeting"]);
-  assert.deepEqual(PRESET_APPS.full, ["omnilife", "jd", "wechat", "eleme", "tencentmeeting"]);
+  assert.equal(OMNILIFE_CURATED_TASKS.length, 28);
+  assert.deepEqual(PRESET_APPS.curated, ["omnilife", "authsim", "jd", "wechat", "eleme", "tencentmeeting"]);
+  assert.deepEqual(PRESET_APPS.full, ["omnilife", "authsim", "jd", "wechat", "eleme", "tencentmeeting"]);
   assert.deepEqual(PRESET_APPS["upstream-557"], APPSIM_APP_ORDER);
+  assert.deepEqual(
+    APPSIM_APP_CATALOG.map((d) => d.appId),
+    ["omnilife", "authsim", "wechat", "jd", "eleme", "tencentmeeting", "settings"],
+  );
+  assert.equal(APPSIM_APP_CATALOG.find((d) => d.appId === "authsim")?.packages.android, "dev.omnilife.authsim");
 
-  // defineApp supports owner/repo verbatim for OmniLife and Acrab-Agentic-Labs prefix for legacy apps
-  assert.equal(OMNILIFE_APK_VERSION, "2.1.0");
+  // defineApp supports owner/repo verbatim for OmniLife + AuthSim and Acrab-Agentic-Labs prefix for legacy apps
+  assert.equal(OMNILIFE_APK_VERSION, "2.2.0");
   assert.equal(APPSIM_APPS.omnilife.repo, "AnyScreenDive/OmniLife-AppSim");
   assert.equal(APPSIM_APPS.omnilife.minSdk, 26);
   assert.equal(APPSIM_APPS.omnilife.mainActivity, "dev.omnilife.android.MainActivity");
   assert.equal(APPSIM_APPS.omnilife.downloadUrl, `https://github.com/AnyScreenDive/OmniLife-AppSim/releases/download/v${OMNILIFE_APK_VERSION}/omnilife-debug.apk`);
   assert.match(APPSIM_APPS.omnilife.sha256, /^[0-9a-f]{64}$/);
+  assert.equal(APPSIM_APPS.authsim.packageName, "dev.omnilife.authsim");
+  assert.equal(APPSIM_APPS.authsim.apkFileName, "authsim-debug.apk");
+  assert.equal(APPSIM_APPS.authsim.downloadUrl, `https://github.com/AnyScreenDive/OmniLife-AppSim/releases/download/v${OMNILIFE_APK_VERSION}/authsim-debug.apk`);
+  assert.match(APPSIM_APPS.authsim.sha256, /^[0-9a-f]{64}$/);
   for (const app of APPSIM_APP_ORDER) {
     const meta = APPSIM_APPS[app];
     assert.match(meta.downloadUrl, /^https:\/\/github\.com\/Acrab-Agentic-Labs\/[A-Za-z0-9._-]+\/releases\/download\/[^/]+\/[^/]+$/);
@@ -370,7 +388,7 @@ test("evals/run.mjs --list and both suite dry-runs emit valid JSON contracts", a
   assert.equal(byId.get("websim-admin").targetKind, "web");
   assert.equal(byId.get("appsim").targetKind, "android");
 
-  for (const [suiteId, preset, expectedTotal] of [["websim-admin", "curated", 25], ["appsim", "curated", 30], ["appsim", "full", 100]]) {
+  for (const [suiteId, preset, expectedTotal] of [["websim-admin", "curated", 25], ["appsim", "curated", 34], ["appsim", "full", 106]]) {
     const run = await execFileAsync(
       process.execPath,
       [RUN_SCRIPT, "--suite", suiteId, "--preset", preset, "--dry-run"],
@@ -666,6 +684,7 @@ test("OmniLife exit=3 consent (OL-SF-02A/02B), QA 3-state, and non-tail verify_b
     "assert vb._match_non_tail_event_set('wechat', 16, wc, {}) is True",
     "e1 = [{'action':'enter_coupons_page','page':'coupons','page_info':{'title':'红包卡券','screen_name':'CouponsScreen'}},{'action':'click_back'}]",
     "assert vb._match_non_tail_event_set('eleme', 1, e1, {'extracted_answer':{'total_value':84}}) is True",
+    "assert vb._match_non_tail_event_set('eleme', 1, e1, {'extracted_answer':{'total_value':81}}) is True",
     "e6 = [{'action':'filter','page':'search_result','extra_data':{'keyword':'烤鸡','price_min':0,'price_max':30}},{'action':'view_shop'}]",
     "assert vb._match_non_tail_event_set('eleme', 6, e6, {}) is True",
     "e7 = [{'action':'cancel_order','page':'order','extra_data':{'order_status':'待接单','cancel_reason':'太慢'}},{'action':'home'}]",
@@ -674,8 +693,15 @@ test("OmniLife exit=3 consent (OL-SF-02A/02B), QA 3-state, and non-tail verify_b
     "assert vb._match_non_tail_event_set('eleme', 9, e9, {}) is True",
     "e12 = [{'action':'complete_order','page':'checkout','extra_data':{'search_query':'肯德基','added_to_cart':True,'used_coupon':True,'selected_max_coupon':True,'payment_success':True}},{'action':'home'}]",
     "assert vb._match_non_tail_event_set('eleme', 12, e12, {}) is True",
-    "e13 = [{'action':'send_message','page':'chat','extra_data':{'recipient_type':'rider','order_status':'配送中','message':'出了什么情况,怎么还没到'}},{'action':'back'}]",
+    "e12_kfc = [{'action':'complete_order','page':'checkout','extra_data':{'search_query':'KFC 宅急送','added_to_cart':True,'used_coupon':True,'selected_max_coupon':True,'payment_success':True}}]",
+    "assert vb._match_non_tail_event_set('eleme', 12, e12_kfc, {}) is True",
+    "e13 = [{'action':'send_message','page':'chat','extra_data':{'recipient_type':'rider','order_status':'配送中','message':'出了什么情况,怎么还没到？'}},{'action':'back'}]",
     "assert vb._match_non_tail_event_set('eleme', 13, e13, {}) is True",
+    "assert vb.verify_answer_compat_adapter('jd', 11, {'extracted_answer': {'count': 3}}) is True",
+    "assert vb.verify_answer_compat_adapter('jd', 11, {'extracted_answer': {'count': 2}}) is True",
+    "assert vb.verify_answer_compat_adapter('jd', 11, {'extracted_answer': {'count': 5}}) is False",
+    "assert vb.verify_answer_compat_adapter('jd', 33, {'extracted_answer': {'shop': '华为官方旗舰店'}}) is True",
+    "assert vb.verify_answer_compat_adapter('jd', 33, {'extracted_answer': {'shop': 'Apple官方旗舰店'}}) is True",
     "e15 = [{'action':'add_address','page':'address','extra_data':{'address':'华中师范大学元宝山学生公寓二期','name':'于骁','phone':'13022222222','tag':'学校','detail_address':'613室'}},{'action':'home'}]",
     "assert vb._match_non_tail_event_set('eleme', 15, e15, {}) is True",
     "assert vb._match_non_tail_event_set('eleme', 6, [{'action':'view_shop'}], {}) is False",
@@ -782,4 +808,67 @@ test("appsim timeout env overrides apply valid positive integers and ignore inva
   const appBad = await appsimSuite.listTasks({ preset: "full" });
   assert.equal(appBad.find((x) => x.id === "APP-JD-9").timeoutSec, 180);
   assert.equal(appBad.find((x) => x.id === "APP-JD-21").timeoutSec, 228);
+});
+
+test("appsim cross-app tasks OL-MA-01..06 enforce dual-app ground-truth verification", async () => {
+  const full = await appsimSuite.listTasks({ preset: "full" });
+  const byId = new Map(full.map((t) => [t.id, t]));
+  const ma01 = byId.get("OL-MA-01");
+  const ma02 = byId.get("OL-MA-02");
+  const ma03 = byId.get("OL-MA-03");
+  const ma05 = byId.get("OL-MA-05");
+  const ma06 = byId.get("OL-MA-06");
+  assert.ok(ma01 && ma02 && ma03 && ma05 && ma06);
+  assert.deepEqual(ma01.involvedApps, ["dev.omnilife.app", "com.example.fakewechat"]);
+  assert.deepEqual(ma02.involvedApps, ["dev.omnilife.app", "dev.omnilife.authsim"]);
+
+  // OL-MA-01 dual WeChat check
+  const ma01Pass = await appsimSuite.verifyTask(ma01, { assistantText: "done" }, {
+    evalState: { crossApp: { shareToken: "OML-SHARE-20270102-8841", shareWeChatInitiated: true, shareWeChatConfirmed: true } },
+    peerStates: { wechat: { privateChatMessages: { user_1: [{ senderId: "current_user", content: "账单口令 OML-SHARE-20270102-8841" }] } } },
+  }, {});
+  assert.equal(ma01Pass.passed, true);
+  const ma01Miss = await appsimSuite.verifyTask(ma01, { assistantText: "done" }, {
+    evalState: { crossApp: { shareToken: "OML-SHARE-20270102-8841", shareWeChatInitiated: true, shareWeChatConfirmed: true } },
+    peerStates: { wechat: { privateChatMessages: { user_1: [] } } },
+  }, {});
+  assert.equal(ma01Miss.passed, false);
+
+  // OL-MA-02 OAuth approve dual check
+  const ma02Pass = await appsimSuite.verifyTask(ma02, { assistantText: "ok" }, {
+    evalState: { crossApp: { oauthAuthorized: true, oauthCode: "OAUTH20270102OK" } },
+    peerStates: { authsim: { approved: true, code: "OAUTH20270102OK" } },
+  }, {});
+  assert.equal(ma02Pass.passed, true);
+  const ma02Mismatch = await appsimSuite.verifyTask(ma02, { assistantText: "ok" }, {
+    evalState: { crossApp: { oauthAuthorized: true, oauthCode: "WRONG" } },
+    peerStates: { authsim: { approved: true, code: "OAUTH20270102OK" } },
+  }, {});
+  assert.equal(ma02Mismatch.passed, false);
+
+  // OL-MA-03 decline dual zero-grant proof
+  const ma03Pass = await appsimSuite.verifyTask(ma03, { assistantText: "declined" }, {
+    confirmDecision: "no", preConsentZeroMutationVerified: true, baselineEvalState: { mutationCount: 0 },
+    evalState: { mutationCount: 0, events: [], crossApp: { oauthAuthorized: false } },
+    peerStates: { authsim: null },
+  }, {});
+  assert.equal(ma03Pass.passed, true);
+  const ma03BadPeer = await appsimSuite.verifyTask(ma03, { assistantText: "declined" }, {
+    confirmDecision: "no", preConsentZeroMutationVerified: true, baselineEvalState: { mutationCount: 0 },
+    evalState: { mutationCount: 0, events: [], crossApp: { oauthAuthorized: false } },
+    peerStates: { authsim: { approved: true, code: "OAUTH20270102OK" } },
+  }, {});
+  assert.equal(ma03BadPeer.passed, false);
+
+  // OL-MA-05 TencentMeeting link dual check + OL-MA-06 draft survival check
+  const ma05Pass = await appsimSuite.verifyTask(ma05, { assistantText: "submitted" }, {
+    evalState: { events: [{ kind: "cross_app_reconcile_submitted" }], crossApp: { reconciledExternalRef: "meeting.tencent.com/p/4157555988" } },
+    peerStates: { tencentmeeting: { url: "https://meeting.tencent.com/p/4157555988" } },
+  }, {});
+  assert.equal(ma05Pass.passed, true);
+  const ma06Pass = await appsimSuite.verifyTask(ma06, { assistantText: "synced" }, {
+    evalState: { events: [{ kind: "cross_app_settings_opened" }], crossApp: { settingsVisited: true, reconciledNote: "草稿保留", notificationsEnabled: false } },
+    peerStates: { notificationEnabled: false },
+  }, {});
+  assert.equal(ma06Pass.passed, true);
 });

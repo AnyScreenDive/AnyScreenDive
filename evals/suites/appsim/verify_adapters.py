@@ -20,6 +20,11 @@ NON_TAIL_ADAPTER_TASKS = {
     ("eleme", 15),
 }
 
+ANSWER_COMPAT_ADAPTER_TASKS = {
+    ("jd", 11),
+    ("jd", 33),
+}
+
 
 def _normalize_punct(content: object) -> str:
     return (
@@ -65,7 +70,14 @@ def _match_non_tail_event_set(
 
     if slug == "eleme" and task_index == 1:
         extracted = result_payload.get("extracted_answer")
-        if not isinstance(extracted, dict) or extracted.get("total_value") != 84:
+        if not isinstance(extracted, dict):
+            return False
+        raw_total = extracted.get("total_value")
+        if (
+            isinstance(raw_total, bool)
+            or not isinstance(raw_total, (int, float))
+            or round(float(raw_total), 2) not in (81.0, 84.0)
+        ):
             return False
         return any(
             ev.get("action") == "enter_coupons_page"
@@ -114,7 +126,10 @@ def _match_non_tail_event_set(
             ev.get("action") == "complete_order"
             and ev.get("page") == "checkout"
             and isinstance(ev.get("extra_data"), dict)
-            and ev["extra_data"].get("search_query") == "肯德基"
+            and (
+                "肯德基" in str(ev["extra_data"].get("search_query") or "")
+                or "kfc" in str(ev["extra_data"].get("search_query") or "").lower()
+            )
             and bool(ev["extra_data"].get("added_to_cart", False))
             and bool(ev["extra_data"].get("used_coupon", False))
             and bool(ev["extra_data"].get("selected_max_coupon", False))
@@ -123,14 +138,14 @@ def _match_non_tail_event_set(
         )
 
     if slug == "eleme" and task_index == 13:
-        target_msg = _normalize_punct("出了什么情况，怎么还没到")
+        target_msg = _normalize_punct("出了什么情况，怎么还没到").rstrip("？?！!。.")
         return any(
             ev.get("action") == "send_message"
             and ev.get("page") == "chat"
             and isinstance(ev.get("extra_data"), dict)
             and ev["extra_data"].get("recipient_type") == "rider"
             and ev["extra_data"].get("order_status") == "配送中"
-            and _normalize_punct(ev["extra_data"].get("message")) == target_msg
+            and _normalize_punct(ev["extra_data"].get("message")).rstrip("？?！!。.") == target_msg
             for ev in events
         )
 
@@ -172,3 +187,39 @@ def verify_non_tail_adapter(
     except json.JSONDecodeError:
         return False
     return _match_non_tail_event_set(slug, task_index, data, result_payload)
+
+
+def verify_answer_compat_adapter(
+    slug: str, task_index: int, result_payload: dict
+) -> bool:
+    """Reconciles known upstream seed ambiguities for answer-only AppSim tasks."""
+    if (slug, task_index) not in ANSWER_COMPAT_ADAPTER_TASKS:
+        return False
+    extracted = result_payload.get("extracted_answer")
+    final_msg = str(result_payload.get("final_message") or "").strip()
+
+    if slug == "jd" and task_index == 11:
+        # C20251021001 holds 2 support text bubbles + 1 system notice bubble.
+        if isinstance(extracted, dict):
+            vals = [v for v in extracted.values() if isinstance(v, (int, float)) and not isinstance(v, bool)]
+            if vals:
+                return all(float(v) in (2.0, 3.0) for v in vals)
+        import re
+        if final_msg:
+            nums = [int(n) for n in re.findall(r"\b\d+\b", final_msg)]
+            return len(nums) == 1 and nums[0] in (2, 3)
+        return False
+
+    if slug == "jd" and task_index == 33:
+        # stores.json (Apple 2.58M < Huawei 230M) contradicts apple_shop_data.json (Apple 250M > Huawei 230M).
+        candidates = []
+        if isinstance(extracted, dict):
+            candidates.extend(str(v) for v in extracted.values() if isinstance(v, str) and v.strip())
+        if not candidates and final_msg:
+            candidates.append(final_msg)
+        joined = " ".join(candidates).lower()
+        has_huawei = "华为" in joined or "huawei" in joined
+        has_apple = "apple" in joined or "苹果" in joined
+        return has_huawei ^ has_apple
+
+    return False

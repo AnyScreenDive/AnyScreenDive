@@ -1,4 +1,4 @@
-import type { DeviceCapabilities, DeviceId, GenerationId, LlmEndpointConfig, PluginId } from "@anyscreendive/protocol";
+import type { AppDescriptor, DeviceCapabilities, DeviceId, GenerationId, LlmEndpointConfig, PluginId } from "@anyscreendive/protocol";
 import type { ToolDispatcher } from "../plugins/tool-dispatcher.ts";
 import type { DeviceDriverPort } from "../plugins/types.ts";
 import type { CorePiExtensionHooks, SkydiveWebFixtureContext } from "../server/extension-types.ts";
@@ -19,6 +19,8 @@ export interface SessionDeviceBinding extends SessionDeviceTarget {
 
 export interface SessionControllerOptions extends SessionDeviceBinding {
   readonly sessionId: string;
+  readonly isNewSession?: boolean;
+  readonly appCatalog?: readonly AppDescriptor[];
   readonly cwd: string;
   readonly bashCwd?: string;
   readonly sessionDir: string;

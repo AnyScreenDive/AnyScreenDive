@@ -543,7 +543,14 @@ export function createCoreApp(runtime: CoreAppRuntime, extHooks?: CoreExtensionH
       }
       throw err;
     }
+    const currentSessionId = runtime.authManager.extractSessionIdFromCookie(c.req.header("cookie"));
     runtime.authManager.clearLoginFailures(clientIp);
+    runtime.authManager.revokeOtherSessions(currentSessionId);
+    runtime.wsHub.closeAuthenticatedBrowserSockets({
+      ...(currentSessionId ? { excludeSessionId: currentSessionId } : {}),
+      code: 4001,
+      reason: "Password changed",
+    });
     c.header("Cache-Control", "no-store");
     return c.json({ ok: true });
   });

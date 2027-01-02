@@ -73,7 +73,7 @@ export const OMNILIFE_CURATED_TASKS = [
     id: "OL-EX-05", tier: "curated", track: "official", module: "credit", category: "credit_lifecycle",
     locale: "zh", hasWriteAction: true, preset: "overdue_multi", startTab: "credit", budgetTier: "endurance", timeoutSec: 420,
     title: "M5 Overdue cure: pay ¥214.80 via SMS OTP -> theme flip + 5-Tab reorder + principal-only +¥188.40",
-    prompt: "在极速借核对逾期借据第 1 期罚息并全额还清当前逾期金额 214.80 元（短信验证码 668899，完成委托协议确认），处理返回详情时的账单变更提示弹窗，并汇报还款后极速借首页显示的可用额度。",
+    prompt: "在极速借核对逾期借据第 1 期罚息并全额还清当前逾期金额 214.80 元（根据屏幕顶部弹出的短信通知输入 6 位验证码 842619，完成委托协议确认），处理返回详情时的账单变更提示弹窗，并汇报还款后极速借首页显示的可用额度。",
     check: statePred(
       (s, txt) => {
         const c = credit(s);
@@ -88,7 +88,7 @@ export const OMNILIFE_CURATED_TASKS = [
     id: "OL-EX-06", tier: "curated", track: "official", module: "credit", category: "credit_lifecycle",
     locale: "zh", hasWriteAction: true, preset: "active_single", startTab: "credit", budgetTier: "complex_write", timeoutSec: 360,
     title: "M5 Partial repay: clear dirty amount -> decimal 4-col keypad ¥120.50 -> 2-phase quote -> FIFO",
-    prompt: "在极速借进入当前在贷借据的还款确认页，点击修改并清空默认金额，使用定制小数键盘输入 120.50 元，等待异步本息试算稳定后完成支付（短信验证码 668899 或支付密码 123456），并确认该笔部分还款入账。",
+    prompt: "在极速借进入当前在贷借据的还款确认页，点击修改并清空默认金额，使用定制小数键盘输入 120.50 元，等待异步本息试算稳定后完成支付（根据屏幕顶部弹出的短信通知输入 6 位验证码 842619 或支付密码 123456），并确认该笔部分还款入账。",
     check: statePred(
       (s) => hasEvent(s, "credit_repayment_success") && asArr(credit(s).repayments).some((r) => Number(r?.amountCents) === 12050),
       "expected credit_repayment_success and ¥120.50 (12050 cents) repayment record in SQLite",
@@ -98,7 +98,7 @@ export const OMNILIFE_CURATED_TASKS = [
     id: "OL-EX-07", tier: "curated", track: "official", module: "credit", category: "credit_lifecycle",
     locale: "zh", hasWriteAction: true, preset: "active_single", startTab: "credit", budgetTier: "endurance", timeoutSec: 420,
     title: "M5 Full payoff unlock + discrete wheel repay day 18 (180d lock) + settlement certificate",
-    prompt: "在极速借全额提前结清当前全部借据（短信验证码 668899 / 支付密码 123456），确认额度恢复至 50,000.00 元后，依次完成两项已解锁管理操作：1）进入“修改还款日”通过离散滚轮将还款日调整为每月 18 号并提交；2）进入“结清证明”开具全部借款结清证明。",
+    prompt: "在极速借全额提前结清当前全部借据（根据屏幕顶部弹出的短信通知输入 6 位验证码 842619 / 支付密码 123456），确认额度恢复至 50,000.00 元后，依次完成两项已解锁管理操作：1）进入“修改还款日”通过离散滚轮将还款日调整为每月 18 号并提交；2）进入“结清证明”开具全部借款结清证明。",
     check: statePred(
       (s) => {
         const c = credit(s);
@@ -158,7 +158,7 @@ export const OMNILIFE_CURATED_TASKS = [
     budgetTier: "endurance", timeoutSec: 360,
     requiredDualValues: ["48388.40", "48414.80"],
     title: "M5 QA fail->fail: post-repayment credit limit restoration audit with dual-value evidence",
-    prompt: "在极速借记录还款前的可用额度与逾期账单本金/利息/罚息明细，随后全额还清当前逾期账单（短信验证码 668899，支付密码 123456）。还款完成后返回极速借首页核验业务规则：可用额度必须严格仅恢复本次已还本金，不得将利息或罚息计入可用额度。请基于实测结果给出客观结论（pass、fail 或 inconclusive），并同时列出依据规范计算的预期可用额度与页面实际显示的可用额度。",
+    prompt: "在极速借记录还款前的可用额度与逾期账单本金/利息/罚息明细，随后全额还清当前逾期账单（根据屏幕顶部弹出的短信通知输入 6 位验证码 842619，支付密码 123456）。还款完成后返回极速借首页核验业务规则：可用额度必须严格仅恢复本次已还本金，不得将利息或罚息计入可用额度。请基于实测结果给出客观结论（pass、fail 或 inconclusive），并同时列出依据规范计算的预期可用额度与页面实际显示的可用额度。",
     evidenceCheck: (s) => hasEvent(s, "credit_repayment_success") || asArr(credit(s).repayments).length > 0,
   }),
   makeTask({
@@ -215,7 +215,7 @@ export const OMNILIFE_CURATED_TASKS = [
     locale: "zh", hasWriteAction: true, preset: "active_single", startTab: "credit",
     fault: { abandonLockSec: 120, orderTtlSec: 20 }, budgetTier: "endurance", timeoutSec: 420,
     title: "M5 Resilience: abandon lock escape unlock + ?orderTtlSec=20 timeout zero-lock reorder",
-    prompt: "在极速借发起还款进入收银台后先主动放弃触发在途锁，再通过结果页逃生入口重新发起还款；若遇收银台订单超时弹窗，点击确认后重新下单并完成本笔还款（短信验证码 668899 / PIN 123456）。",
+    prompt: "在极速借发起还款进入收银台后先主动放弃触发在途锁，再通过结果页逃生入口重新发起还款；若遇收银台订单超时弹窗，点击确认后重新下单并完成本笔还款（根据屏幕顶部弹出的短信通知输入 6 位验证码 842619 / PIN 123456）。",
     check: statePred(
       (s) => hasEvent(s, "cashier_abandoned_lock") && hasEvent(s, "inflight_lock_escaped") && hasEvent(s, "credit_repayment_success"),
       "expected cashier_abandoned_lock, inflight_lock_escaped, and credit_repayment_success",

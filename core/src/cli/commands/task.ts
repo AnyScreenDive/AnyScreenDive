@@ -1,5 +1,5 @@
 import { parseArgs } from "node:util";
-import { parseDeviceId, parsePluginId, type AskUserRequest } from "@anyscreendive/protocol";
+import { parseDeviceId, parsePluginId, resolveAppDescriptor, type AskUserRequest } from "@anyscreendive/protocol";
 import {
   CliExitError,
   EXIT_ERROR,
@@ -116,6 +116,7 @@ export async function runTaskCommand(args: string[], ctx: CliContext): Promise<v
         prompt: { type: "string" },
         "prompt-file": { type: "string" },
         url: { type: "string" },
+        app: { type: "string" },
         "session-id": { type: "string" },
         answer: { type: "string" },
         "answer-file": { type: "string" },
@@ -136,10 +137,22 @@ export async function runTaskCommand(args: string[], ctx: CliContext): Promise<v
 
     const answer = await readTextOption(parsed.values["answer-file"], parsed.values.answer, ctx);
     const urlOpt = parsed.values.url?.trim();
+    const appOpt = parsed.values.app?.trim();
+    const resolvedApp = appOpt
+      ? resolveAppDescriptor(ctx.extHooks?.appCatalog, appOpt, "android")
+      : null;
     const rawPrompt =
       (await readTextOption(parsed.values["prompt-file"], parsed.values.prompt, ctx)) ??
       (answer !== undefined ? "" : parsed.positionals.join(" ").trim());
-    const prompt = urlOpt && rawPrompt && !rawPrompt.includes(urlOpt) ? `${rawPrompt}\nURL: ${urlOpt}` : (rawPrompt || (urlOpt ? `Open ${urlOpt}` : ""));
+    const promptParts: string[] = [];
+    if (rawPrompt) promptParts.push(rawPrompt);
+    if (resolvedApp?.packageName && !rawPrompt.includes(resolvedApp.packageName)) {
+      promptParts.push(rawPrompt ? `Target app: ${resolvedApp.packageName}` : `Open app ${resolvedApp.packageName}`);
+    }
+    if (urlOpt && !rawPrompt.includes(urlOpt)) {
+      promptParts.push(promptParts.length ? `URL: ${urlOpt}` : `Open ${urlOpt}`);
+    }
+    const prompt = promptParts.join("\n");
     if (!prompt && answer === undefined) {
       throw new CliExitError(EXIT_USAGE, "Provide --prompt, --prompt-file, or --session-id with --answer.");
     }

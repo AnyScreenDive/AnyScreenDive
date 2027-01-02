@@ -1,5 +1,6 @@
 /** Pure tool-output trimming, progress formatting, and bounded summary serialization. */
 
+import { OSP_TOOL_ERROR_CODES } from "@anyscreendive/protocol";
 import { trimJsonToolDataForBudget } from "./pure-json-trim.ts";
 import {
   asRec,
@@ -391,6 +392,7 @@ export function formatBridgedToolResultContent(
     readonly ledgerEntries?: ReadonlyArray<Record<string, unknown>>;
     readonly errorCode?: string;
     readonly error?: string | null;
+    readonly hint?: string;
     readonly outcomeUnknown?: boolean;
     readonly fatal?: boolean;
   },
@@ -411,6 +413,13 @@ export function formatBridgedToolResultContent(
   }
   if (response.error && nonEmpty(response.summary) && response.error !== response.summary) {
     parts.push(`error: ${response.error}`);
+  }
+  const hintText = nonEmpty(response.hint);
+  if (!response.ok && response.errorCode === OSP_TOOL_ERROR_CODES.CAPABILITY_UNSUPPORTED) {
+    parts.push("No write side effects occurred; visual fallback is safe.");
+  }
+  if (!response.ok && hintText) {
+    parts.push(`hint: ${hintText}`);
   }
 
   const contentBlocks: BridgedToolReplyContent["content"] = [];
@@ -464,6 +473,7 @@ export function formatBridgedToolResultContent(
       ...(compatLedger ? { ledgerEntries: compatLedger } : {}),
       ...(response.errorCode ? { errorCode: response.errorCode } : {}),
       ...(response.error !== undefined && response.error !== null ? { error: response.error } : {}),
+      ...(hintText ? { hint: hintText } : {}),
       ...(response.outcomeUnknown !== undefined ? { outcomeUnknown: response.outcomeUnknown } : {}),
       ...(response.fatal !== undefined ? { fatal: response.fatal } : {}),
     },

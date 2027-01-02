@@ -27,6 +27,7 @@ from skydive_ext.devices._feedback import (
     compute_input_timeout_s,
     extract_dom_state_signature,
     extract_page_readiness_sig,
+    fetch_foreground_sync,
     format_dom_element_feedback,
     format_recent_click_diagnostics,
     frame_strictly_after_mono,
@@ -73,6 +74,7 @@ from skydive_ext.devices.protocol import (
     DeviceCapabilities,
     DeviceFrame,
     DevicePlatform,
+    normalize_foreground_state,
 )
 from skydive_ext.engine.credentials import is_loopback_url, resolve_http_proxy, sanitize_no_proxy
 
@@ -174,6 +176,7 @@ class OspDeviceBackend:
         self._last_focused_state: tuple[Any, ...] | None = None
         self._recent_click_targets: list[dict[str, Any]] = []
         self._pending_alert: dict[str, Any] | None = None
+        self._last_foreground: dict[str, Any] | None = None
         self._deadline_monotonic: float | None = None
         self._lease_id: str | None = None
         self._control_connected = False
@@ -220,6 +223,43 @@ class OspDeviceBackend:
         return self._current_url
 
     @property
+    def package_name(self) -> str:
+        return str(self._last_foreground["packageName"]) if self._last_foreground else ""
+
+    def _record_foreground(self, raw: Any) -> dict[str, Any] | None:
+        if (fg := normalize_foreground_state(raw)) is not None:
+            self._last_foreground = fg
+        return fg
+
+    def _has_foreground_tool(self) -> bool:
+        tk = self.app_toolkit
+        if tk is None or not hasattr(tk, "list_tools"):
+            return False
+        with contextlib.suppress(Exception):
+            return any(getattr(s, "name", "") == "get_foreground_app" for s in (tk.list_tools() or ()))
+        return False
+
+    async def refresh_foreground_app(self) -> dict[str, Any] | None:
+        if not self._has_foreground_tool():
+            return dict(self._last_foreground) if self._last_foreground else None
+        tk = self.app_toolkit
+        try:
+            call_remote = getattr(tk, "call_remote", None)
+            res = await (call_remote("get_foreground_app", {}, self) if callable(call_remote) else tk.call("get_foreground_app", {}, self))
+        except Exception:
+            return dict(self._last_foreground) if self._last_foreground else None
+        if getattr(res, "ok", False) and (fg := self._record_foreground(getattr(res, "data", None))) is not None:
+            return dict(fg)
+        return dict(self._last_foreground) if self._last_foreground else None
+
+    def get_foreground_app(self) -> dict[str, Any] | None:
+        if self._last_foreground is not None:
+            return dict(self._last_foreground)
+        if not self._has_foreground_tool():
+            return None
+        return dict(fg) if (fg := self._record_foreground(fetch_foreground_sync(self))) is not None else None
+
+    @property
     def uses_dirty_rect(self) -> bool:
         return bool(self.capabilities.codecs and self.capabilities.codecs[0] == "dirty-rect")
 
@@ -248,6 +288,8 @@ class OspDeviceBackend:
                 self._current_url = url
             if "observedAlert" in meta:
                 self._record_observed_alert(meta.get("observedAlert"))
+            if "foreground" in meta:
+                self._record_foreground(meta.get("foreground"))
             if self.on_device_meta is not None:
                 gen = generation if isinstance(generation, int) and not isinstance(generation, bool) else None
                 self.on_device_meta(meta, gen)
@@ -574,6 +616,8 @@ class OspDeviceBackend:
             self.last_scroll_moved = sm
         if "observedAlert" in data:
             self._record_observed_alert(data.get("observedAlert"))
+        if "foreground" in data:
+            self._record_foreground(data.get("foreground"))
         ok = bool(data.get("ok", 200 <= resp.status_code < 300))
         if not ok:
             err_text, details = format_input_error(resp.status_code, data)

@@ -297,10 +297,26 @@ export async function findBinaryOnPath(name: string, platform: NodeJS.Platform =
   return null;
 }
 
+export const ADB_ENV_KEYS = ["ADB_PATH", "ANYSCREENDIVE_ADB_PATH", "ANDROID_ADB_BIN", "ADB_BIN"] as const;
+
+export function resolveAdbEnvCandidates(env: NodeJS.ProcessEnv = process.env): string[] {
+  const candidates: string[] = [];
+  for (const key of ADB_ENV_KEYS) {
+    const val = env[key]?.trim();
+    if (val) candidates.push(val);
+  }
+  return candidates;
+}
+
 /** Resolves `adb` across macOS, Linux, and Windows without platform restrictions. */
 export async function resolveAdbPath(platform: NodeJS.Platform = process.platform): Promise<string | null> {
-  const override = process.env.ADB_PATH?.trim();
-  if (override && (await isExecutableFile(override))) return override;
+  for (const candidate of resolveAdbEnvCandidates(process.env)) {
+    if (await isExecutableFile(candidate)) return candidate;
+    if (!candidate.includes("/") && !candidate.includes("\\")) {
+      const resolved = await findBinaryOnPath(candidate, platform);
+      if (resolved) return resolved;
+    }
+  }
 
   const fromPath = await findBinaryOnPath("adb", platform);
   if (fromPath) return fromPath;
@@ -450,7 +466,8 @@ export class AdbClient {
       throw new OspPluginError({
         status: 503,
         errorCode: "ADB_NOT_FOUND",
-        message: "Android platform-tools (adb) not found. Install Android SDK platform-tools or set ADB_PATH.",
+        message:
+          "Android platform-tools (adb) not found. Install Android SDK platform-tools or set ADB_PATH (or ANYSCREENDIVE_ADB_PATH / ANDROID_ADB_BIN / ADB_BIN).",
       });
     }
     return resolved;

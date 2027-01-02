@@ -26,7 +26,7 @@
 - `plugins/` — 官方内置 OSP v1 插件：`usb-android`、`chrome-cdp`、`vnc-remote-desktop`
 - `web/workbench/` — React 19 工作台（`MediaWorker` `OffscreenCanvas` 离屏解码与脏矩形重绘、默认英文/一键中文）
 - `skydive/` — Python >=3.12 引擎（`upstream/` 子树、`skydive_ext/`、`cases/`、`tests/`）
-- `evals/` — 零编译纯 ESM 统一评测框架（`evals/sdk/` 五维雷达 v2 与 `websim-admin` / `appsim` 双套件，`curated`/`full` 两档位，详见 [docs/evaluation-architecture.md](docs/evaluation-architecture.md) 与 [docs/benchmarks.md](docs/benchmarks.md)）
+- `evals/` — 零编译纯 ESM 统一评测框架（`evals/sdk/` 五维雷达 v2 与 `websim-admin` [`curated 25 / full 100`]、`appsim` [`curated 34 / full 106`] 双套件，详见 [docs/evaluation-architecture.md](docs/evaluation-architecture.md) 与 [docs/benchmarks.md](docs/benchmarks.md)）
 - `skills/anyscreendive/SKILL.md` — 供外部 AI Agent 安装的 CLI 驱动 Skill
 - `scripts/` — 静态架构边界、防泄漏、CLI 与 Skill 一致性校验及端到端验证框架
 
@@ -146,6 +146,46 @@ anyscreendive open --print-url
 ```
 
 在 `local-ca` 模式下，访问 `http://<host>:<port>` 会跳转至 `/setup?from=root`（已信任/放行 HTTPS 时无闪烁秒跳进入；直接访问 `http://<host>:<port>/setup` 则永远停留，随时可回来装证书）。支持一行命令自动校验 SHA-256 并信任证书（macOS/Linux：`curl -fsSL http://<host>:<port>/tls/trust.sh | bash`；Windows：`irm http://<host>:<port>/tls/trust.ps1 | iex`），也可按内联图示直接进入（`?cert=bypass` 会在工作台顶部显示可关闭轻提示条，且**设置 → 访问安全**保留常驻入口；安装完成返回 `?cert=trusted` 自动清除提示）。首次打开 HTTPS 工作台会提示设置登录密码（至少 6 位，加盐 `scrypt` 持久化于 `<configDir>/remote-auth.json`；忘记密码可在宿主机执行 `anyscreendive auth reset-password` 重置）。`install.sh` 支持 `--version`、`--dir`、`--from-source`、`--branch`、`--repo-url`、`--install-browser`、`--no-browser`、`--remote` 与 `--dev`。无头 Linux（未设置 `DISPLAY`/`WAYLAND_DISPLAY`）运行 `open` 会自动回退为打印远程启动链接。浏览器探测依次支持 `ANYSCREENDIVE_BROWSER_BIN`、`CHROME_PATH`、系统 Chrome/Chromium（含 `/snap/bin/chromium`）、Edge 与 Playwright Chromium 缓存；Android `scrcpy-server` 下载支持 `SCRCPY_SERVER_PATH` 离线覆盖与 `ANYSCREENDIVE_SCRCPY_MIRROR_URL` 镜像回退。Cloudflare DNS-01、`systemd --user` 配置与证书信任细节见 [docs/remote-https.md](docs/remote-https.md)。
+
+## 多应用跨端协同架构
+
+AnyScreenDive 在不向开源核心写入任何特定应用规则的前提下，原生支持跨应用协作与焦点切换：
+
+- **厂商中立 `AppCatalog`**：`packages/protocol/src/app-catalog.ts` 提供 `AppDescriptor` 与 `resolveAppDescriptor`，统一映射 `appId`、`aliases` 及多平台包名/协议头；宿主经 `CoreExtensionHooks.appCatalog` 注入（开源默认 `[]`），未登记标识按原值透传。
+- **客观焦点遥测（`ForegroundAppAware`）**：通过 `get_foreground_app` 与单次调用 `adb_shell_info` 返回实时前台状态（含 `isKeyguardShowing`、`isSecureWindow`、`imeShown`），并支持 scrcpy `DeviceMessage` `get_clipboard` 剪贴板读取（不可用时返回 `CAPABILITY_UNSUPPORTED`）。
+- **跨应用防拉回守卫（Anti-Yank-Back）**：执行期将初始 `entry_package` 与动态 `foreground_package` 分离并记录 `app_transitions`，防止自动拉起逻辑把已合法跳转至 OAuth 或系统验证页的 Agent 强行拉回原应用。
+- **4 级动态焦点工具路由与提示词裁剪**：工具派发严格按 `explicit args.app/package > foreground_package > wildcard/RemoteHttpToolkit > entry_package` 解析，并基于 `involved_apps` 按需裁剪跨应用工具说明。
+
+## 旗舰开源评测套件快速开始
+
+两套基准均完全经由公开 CLI 与 OSP v1 工具驱动真实应用（官方真值零 LLM-as-a-Judge）。完整环境准备与参数说明见 [docs/benchmarks.md](docs/benchmarks.md)。
+
+### 1. Web 旗舰：`WebSim`（`websim-admin`：`curated 25 / full 100`）
+
+```bash
+git clone https://github.com/AnyScreenDive/WebSim.git ~/.cache/anyscreendive-benchmarks/WebSim
+(cd ~/.cache/anyscreendive-benchmarks/WebSim && npm install && npm run build)
+node --no-warnings=ExperimentalWarning ~/.cache/anyscreendive-benchmarks/WebSim/server/index.mjs \
+  --port 7890 --db :memory: --eval-mode &
+
+node evals/run.mjs --suite websim-admin --preset curated \
+  --device chrome-cdp:<CHROME_DEVICE_ID> --check-env
+node evals/run.mjs --suite websim-admin --preset curated \
+  --device chrome-cdp:<CHROME_DEVICE_ID> --out-dir ./temp_data/eval-runs/websim-curated
+```
+
+### 2. Mobile 旗舰：`OmniLife-AppSim v2.2`（`appsim`：`curated 34 / full 106`）
+
+包含 6 道确定性跨应用协同任务（`OL-MA-01`..`OL-MA-06`）、伴随 OAuth 宿主 `dev.omnilife.authsim`、`106/106` 八字段分层预算与 `appTransitions` / `distinctAppsVisited` 遥测（并搭配清洗后的上游 Top-4 AppSim 子集）。
+
+```bash
+node evals/run.mjs --suite appsim --preset curated \
+  --device usb-android:<ANDROID_SERIAL> --check-env
+node evals/run.mjs --suite appsim --preset curated \
+  --device usb-android:<ANDROID_SERIAL> --install-apks
+node evals/run.mjs --suite appsim --preset curated \
+  --device usb-android:<ANDROID_SERIAL> --out-dir ./temp_data/eval-runs/android-curated
+```
 
 ## 常用校验命令
 

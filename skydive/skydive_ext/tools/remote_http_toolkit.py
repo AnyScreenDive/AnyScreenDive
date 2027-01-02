@@ -307,6 +307,8 @@ class RemoteHttpToolkit:
                     else payload.get("generation")
                 )
                 apply_meta({**payload, **data}, gen_val)
+            raw_hint = payload.get("hint")
+            hint = raw_hint.strip() if isinstance(raw_hint, str) and raw_hint.strip() else None
             if resp.status_code == 504 or payload.get("outcomeUnknown") is True:
                 err_code = str(payload.get("errorCode") or payload.get("error") or "TOOL_TIMEOUT")
                 err_msg = str(payload.get("message") or "").strip()
@@ -319,6 +321,7 @@ class RemoteHttpToolkit:
                     error=f"{err_code}: {err_msg}" if (err_msg and err_msg != err_code) else err_code,
                     fatal=not should_retry_tool(spec),
                     outcome_unknown=True,
+                    hint=hint,
                 )
             ok = bool(payload.get("ok", 200 <= resp.status_code < 300))
             entries = extract_ledger_entries(data)
@@ -346,6 +349,7 @@ class RemoteHttpToolkit:
                 error=err_text,
                 fatal=bool(payload.get("fatal", False)),
                 outcome_unknown=bool(payload.get("outcomeUnknown", False)),
+                hint=hint,
             )
 
         return ToolResult(ok=False, summary=f"Tool {spec.name} failed", error=last_err or "TOOL_ERROR", outcome_unknown=last_unknown)

@@ -239,9 +239,9 @@ test("llm-health and test-llm classify loopback responses across all 3 protocols
         },
       };
 
-      // HTTP 401 on GET /models still confirms network reachability (0 tokens).
+      // HTTP 401 on GET /models reports status="error" with code="401" (0 tokens).
       const health = await probeLlmHealth(saved, {});
-      assert.equal(health.pi.status, "ok");
+      assert.equal(health.pi.status, "error");
       assert.equal(health.pi.code, "401");
 
       // OpenAI Responses protocol uses /responses with input + max_output_tokens.
@@ -401,6 +401,11 @@ test("listLlmModels supports OpenAI /models, Anthropic /v1/models, Ollama /api/t
       assert.equal(missing.ok, false);
       assert.deepEqual(missing.models, []);
       assert.equal(missing.errorCode, "MODEL_NOT_FOUND");
+
+      for (const badBase of ["http://[::ffff:169.254.169.254]/v1", "http://100.100.100.200/v1", "http://[fd00:ec2::254]/v1"]) {
+        assert.equal((await testLlmEndpoint("pi", { provider: "openai-compatible", baseUrl: badBase, model: "m", apiKey: "k" }, saved, {})).ok, false);
+        assert.equal((await listLlmModels({ target: "pi", provider: "openai-compatible", baseUrl: badBase, apiKey: "k" }, saved, {})).ok, false);
+      }
     },
   );
 });

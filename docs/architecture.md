@@ -9,7 +9,7 @@ AnyScreenDive 是面向任意屏幕目标的跨平台 AI 自动化底座，技�
 - **一切皆屏幕插件**。USB 手机、浏览器、Linux VNC 远程桌面、虚拟机与远程云设备全部通过 Open Screen Protocol（OSP v1）接入，上层 Core、Web 工作台、Pi Harness 与 Skydive 不区分设备来源。
 - **单一事实与零跨语言插件胶水**。设备插件仅支持三种装载模式：`in-process`（进程内 TypeScript）、`spawn-provider`（Core 托管的任意语言本地子进程）与 `http-provider`（外部独立 HTTP 与 WebSocket 服务）。工具统一经 HTTP JSON-RPC 暴露，写设备插件无需编写 Python 代码；v1 不内置多主机 Core 级联聚合。
 - **上游零侵入**。`skydive/upstream/` 通过 `git subtree` 跟踪 `MiG-NJU/MiniSkydive`（Apache 2.0，初始基线 `f64c032`），严禁修改其内部任何文件；单仓即含完整源码，方便任意下游仓库无公网依赖克隆与同步。
-- **类型化宿主扩展面（零动态外部 JS 插件）**。除 OSP v1 设备插件协议外，Core 仅通过 `core/src/server/extension-types.ts` 提供宿主编译期注入的类型化 `CoreExtensionHooks`（`registerRoutes`、`registerWsUpgrade`、`piExtension`、`skydiveExtension`、`wsExtension`、`registerPlugins`，全部受默认全拦截鉴权保护，严禁 `authProvider` 或鉴权前置钩子）；Web 工作台仅提供编译期类型化 `WorkbenchExtensionPack`（`web/workbench/src/extensions/types.ts`），严禁引入运行期动态加载外部 JS 的 UI 插件框架，也不设 Python 插件注册表。
+- **类型化宿主扩展面（零动态外部 JS 插件）**。除 OSP v1 设备插件协议外，Core 仅通过 `core/src/server/extension-types.ts` 提供宿主编译期注入的类型化 `CoreExtensionHooks`（`registerRoutes`、`registerWsUpgrade`、`piExtension`、`skydiveExtension`、`wsExtension`、`registerPlugins`、`appCatalog` [开源默认 `[]`]，全部受默认全拦截鉴权保护，严禁 `authProvider` 或鉴权前置钩子）；Web 工作台仅提供编译期类型化 `WorkbenchExtensionPack`（`web/workbench/src/extensions/types.ts`），严禁引入运行期动态加载外部 JS 的 UI 插件框架，也不设 Python 插件注册表。
 - **标准大模型配置**。Core、Pi Harness 与 Skydive 全部只认标准 OpenAI-Compatible、Anthropic、DeepSeek 与 Ollama 的 `baseUrl` 加 `apiKey` 配置；默认共用一套配置，并支持按需把 Pi 对话模型与 Skydive 视觉操控模型（首期开放实测的 `deepseek` 与 `qwen4` 坐标方言）分开配置。是否开启有状态 KV 缓存由显式布尔开关 `statefulKvCache`（默认 `false`）控制，严禁按 `127.0.0.1` 或私网 IP 猜测。
 - **运行时标识隔离**。默认 CLI 为 `anyscreendive` 与 `asd`，默认端口为 `19627`（dev 为 `19628`），默认配置目录为 `~/.config/anyscreendive`，并全部支持通过 `ANYSCREENDIVE_APP_NAME`、`ANYSCREENDIVE_PORT`、`ANYSCREENDIVE_DATA_DIR`、`ANYSCREENDIVE_CONFIG_DIR` 覆盖，方便并行安装或下游发行版无缝复用。
 
@@ -144,6 +144,38 @@ Plugin (H.264 / JPEG / 0x30 DirtyRectTile[REFRESH|BATCH_END])
    - 上游 Provider 与下游客户端 WebSocket 均启用 15 秒 `ping/pong`（连续 2 次超时即断开并按 `0.75s -> 4s` 抖动退避重连）；`/ws/control` 单连接缓冲超 `1 MB` 丢弃 `log` 事件、超 `8 MB` 断开。
    - 每次任务结束后自动淘汰超额历史运行（默认保留最近 `200` 次、上限 `5 GiB`，跳过运行中目录）；新任务启动前若可用磁盘低于 `1 GiB` 直接返回 `DISK_LOW` 拒绝执行；会话删除时同步清理关联 `chat-media/`。
 
+### 3.4 多应用跨端协同架构（Multi-App Cross-Application Collaboration）
+
+为在不向开源核心硬编码任何业务包名或词表的前提下支持跨 App 协作（如 OAuth 登录跳转、伴随应用验证与剪贴板交接），系统由四项正交原语组成：
+
+1. **厂商中立 `AppCatalog`**：`packages/protocol/src/app-catalog.ts` 定义 `AppDescriptor`（`appId`、`aliases`、分平台 `packages`、`schemes`、`capabilities`）与纯函数 `resolveAppDescriptor(catalog, query, platform)`。宿主通过 `CoreExtensionHooks.appCatalog` 注入目录（开源默认 `[]`），未登记查询值按原字符串透传 `packageName` 以保持完全向后兼容。
+2. **客观焦点遥测（`ForegroundAppAware`）**：设备插件可选暴露只读工具 `get_foreground_app` 与单次调用 `adb_shell_info`（返回 `DeviceForegroundState`：`packageName` 及可选 `activity`、`appId`、`isKeyguardShowing`、`isSecureWindow`、`imeShown`），并支持 scrcpy `DeviceMessage` `get_clipboard` 读取剪贴板（传输层或系统版本不支持时统一返回 `errorCode: "CAPABILITY_UNSUPPORTED"` 及可选 `hint`）。
+3. **跨应用生命周期防拉回守卫（Anti-Yank-Back）**：执行引擎区分任务初始 `entry_package` 与运行期动态 `foreground_package`，并记录 `app_transitions` 序列。当 Agent 合法跳转至 OAuth 宿主或系统设置等跨应用界面时，自动拉起守卫以当前 `foreground_package` 为准，严禁把会话强行拉回 `entry_package`。
+4. **4 级动态焦点工具路由与提示词裁剪**：工具分发严格按以下优先级路由：
+   `explicit args.app/package > foreground_package > wildcard/RemoteHttpToolkit > entry_package`。
+   系统提示词组装同时依据 `involved_apps` 按需裁剪跨应用工具说明，避免无关工具描述膨胀上下文。
+
+### 3.5 旗舰开源基准快速开始
+
+两套官方基准均完全经由公开 CLI 与 OSP v1 工具驱动真实应用（官方真值零 LLM-as-a-Judge），完整参数与环境变量见 [benchmarks.md](benchmarks.md)。
+
+- **Web 旗舰 `WebSim`（`websim-admin`：`curated 25 / full 100`）**：
+  ```bash
+  git clone https://github.com/AnyScreenDive/WebSim.git ~/.cache/anyscreendive-benchmarks/WebSim
+  (cd ~/.cache/anyscreendive-benchmarks/WebSim && npm install && npm run build)
+  node --no-warnings=ExperimentalWarning ~/.cache/anyscreendive-benchmarks/WebSim/server/index.mjs \
+    --port 7890 --db :memory: --eval-mode &
+  node evals/run.mjs --suite websim-admin --preset curated \
+    --device chrome-cdp:<CHROME_DEVICE_ID> --check-env
+  ```
+- **Mobile 旗舰 `OmniLife-AppSim v2.2`（`appsim`：`curated 34 / full 106`）**：含 6 道确定性跨应用协同任务（`OL-MA-01`..`OL-MA-06`）、伴随 OAuth 宿主 `dev.omnilife.authsim`、`106/106` 八字段分层预算与 `appTransitions` / `distinctAppsVisited` 遥测。
+  ```bash
+  node evals/run.mjs --suite appsim --preset curated \
+    --device usb-android:<ANDROID_SERIAL> --check-env
+  node evals/run.mjs --suite appsim --preset curated \
+    --device usb-android:<ANDROID_SERIAL> --install-apks
+  ```
+
 ## 4. 仓库完整文件夹分布
 
 ```text
@@ -177,8 +209,8 @@ AnyScreenDive/
 │   ├── run.mjs                         # 统一评测 CLI（--suite / --preset / --check-env / --resume）
 │   ├── sdk/                            # 可被外部仓库直接 ESM import 复用的核心测试 SDK、HAR 录制与五维计分 v2
 │   ├── suites/
-│   │   ├── websim-admin/               # Web 主套件：AnyScreenDive/WebSim 双栈 SPA (curated 20 + Golden Sanity Gate)
-│   │   └── appsim/                     # Android/iOS 主套件：Acrab-Agentic-Labs/AppSim 黑名单清洗版 (18 / 100)
+│   │   ├── websim-admin/               # Web 主套件：AnyScreenDive/WebSim 双栈 SPA (curated 25 / full 100 + Golden Sanity Gate)
+│   │   └── appsim/                     # Android/iOS 主套件：OmniLife-AppSim v2.2.0 + dev.omnilife.authsim + 上游 Top-4 (curated 34 / full 106)
 │   └── tests/                          # 纯函数计分、多轮 CLI 状态机与回环 HAR 录制契约单测
 │
 ├── packages/
@@ -187,6 +219,7 @@ AnyScreenDive/
 │       ├── tsconfig.json
 │       └── src/
 │           ├── index.ts                # 统一导出入口
+│           ├── app-catalog.ts          # 厂商中立 AppDescriptor 与 resolveAppDescriptor
 │           ├── common.ts               # 整秒 ISO8601、错误码、pluginId 正则与渠道枚举
 │           ├── osp.ts                  # OSP v1: features, instanceConfigSchema, DeviceInputEvent, ToolSpec
 │           ├── framing.ts              # 12B/53-bit 帧头与 0x30 (REFRESH/BATCH_END) 编解码契约
@@ -266,7 +299,7 @@ AnyScreenDive/
 │   │   ├── src/
 │   │   │   ├── index.ts                # ADB 设备发现（含可选无线 ADB 实例登记）与 OSP v1 驱动入口
 │   │   │   ├── scrcpy-stream.ts        # scrcpy-server-v3.3.3 推送、12B/53-bit H.264 归一化与二进制触控
-│   │   │   └── tools.ts                # install_app, open_app, open_url, adb_shell_info 工具
+│   │   │   └── tools.ts                # install_app, open_app, open_url, list_installed_apps, adb_shell_info (含锁屏/安全窗/IME), get_foreground_app, get_clipboard (writeAction 区分)
 │   │   ├── skills/
 │   │   │   └── android-usb-control/SKILL.md
 │   │   └── tests/

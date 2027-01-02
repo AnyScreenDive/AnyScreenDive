@@ -8,6 +8,8 @@ import { didToolWriteAction, isOutcomeUnknownError, resolveToolWriteAction } fro
 
 export const BROWSER_ACTIONS: Readonly<Record<string, readonly string[]>> = {
   open_url: ["navigate", "open_url"],
+  open_app: ["open_app"],
+  stop_app: ["stop_app"],
   list_tabs: ["list_tabs"],
   new_tab: ["new_tab"],
   switch_tab: ["switch_tab"],

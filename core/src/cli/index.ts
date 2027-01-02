@@ -9,6 +9,7 @@ import { launchChromeApp } from "./chrome-app.ts";
 import {
   CliExitError,
   EXIT_ERROR,
+  EXIT_NEEDS_INPUT,
   EXIT_OK,
   EXIT_USAGE,
   cliBinName,
@@ -50,6 +51,7 @@ export const SUPPORTED_CLI_FLAGS = [
   "--prompt",
   "--prompt-file",
   "--url",
+  "--app",
   "--session-id",
   "--answer",
   "--answer-file",
@@ -295,15 +297,34 @@ export async function runCli(rawArgv: string[], overrides: Partial<CliContext> =
         return EXIT_USAGE;
     }
   } catch (err) {
+    const wantsJson = args.includes("--json");
+    const emitJsonError = (errorCode: string, error: string) => {
+      if (wantsJson) writeOut(ctx, JSON.stringify({ ok: false, errorCode, error }, null, 2));
+    };
     if (err instanceof CliExitError) {
-      if (err.message) writeErr(ctx, `Error: ${err.message}`);
+      if (err.message) {
+        const errorCode =
+          typeof err.payload?.errorCode === "string"
+            ? err.payload.errorCode
+            : err.exitCode === EXIT_USAGE
+              ? "INVALID_ARGS"
+              : err.exitCode === EXIT_NEEDS_INPUT
+                ? "NEEDS_INPUT"
+                : "ERROR";
+        emitJsonError(errorCode, err.message);
+        writeErr(ctx, `Error: ${err.message}`);
+      }
       return err.exitCode;
     }
     if (err && typeof err === "object" && "code" in err && String((err as { code?: unknown }).code).startsWith("ERR_PARSE_ARGS_")) {
-      writeErr(ctx, `Error: ${errorMessage(err)}`);
+      const msg = errorMessage(err);
+      emitJsonError("INVALID_ARGS", msg);
+      writeErr(ctx, `Error: ${msg}`);
       return EXIT_USAGE;
     }
-    writeErr(ctx, `Error: ${errorMessage(err)}`);
+    const msg = errorMessage(err);
+    emitJsonError("ERROR", msg);
+    writeErr(ctx, `Error: ${msg}`);
     return EXIT_ERROR;
   }
 }

@@ -1,4 +1,5 @@
 export * from "./common.ts";
+export * from "./app-catalog.ts";
 export * from "./osp.ts";
 export * from "./framing.ts";
 export * from "./capabilities.ts";

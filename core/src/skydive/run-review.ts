@@ -9,8 +9,23 @@ import { isContainedFile } from "../services/path-containment.ts";
 import { loadRunCardFromDirectory } from "./run-card-loader.ts";
 import { buildSkydiveEnv, resolveSkydiveDir, resolveSkydivePython, type SkydiveChildRegistryHook, type SkydiveRunRequest } from "./runner.ts";
 
-const reviews = new PQueue({ concurrency: 1 });
+const reviewsByDir = new Map<string, PQueue>();
 const reviewing = new Set<string>();
+
+function getReviewQueue(runDir: string): PQueue {
+  let queue = reviewsByDir.get(runDir);
+  if (!queue) {
+    const created = new PQueue({ concurrency: 1 });
+    created.on("idle", () => {
+      if (created.size === 0 && created.pending === 0 && reviewsByDir.get(runDir) === created) {
+        reviewsByDir.delete(runDir);
+      }
+    });
+    reviewsByDir.set(runDir, created);
+    queue = created;
+  }
+  return queue;
+}
 
 export function getReviewingRunDirs(): ReadonlySet<string> {
   return reviewing;
@@ -142,9 +157,9 @@ type ReviewOptions = Pick<SkydiveRunRequest, "runsDir" | "repoRoot" | "skydiveDi
 };
 
 export async function recordSkydiveReview(opts: ReviewOptions): Promise<Record<string, unknown>> {
-  return reviews.add(async () => {
-    const { runId, retryRunId, segmentRunId, ...input } = opts.input;
-    const dir = await resolveReviewRun(opts.runsDir, runId);
+  const { runId, retryRunId, segmentRunId, ...input } = opts.input;
+  const dir = await resolveReviewRun(opts.runsDir, runId);
+  return getReviewQueue(dir).add(async () => {
     const retryDir = retryRunId === undefined ? undefined : await resolveReviewRun(opts.runsDir, retryRunId);
     const segmentDir = segmentRunId === undefined ? undefined : await resolveReviewRun(opts.runsDir, segmentRunId);
     if (dir === retryDir || dir === segmentDir) throw new Error("A run cannot be merged into itself");

@@ -49,14 +49,15 @@ anyscreendive devices remove --plugin <PLUGIN_ID> --device <DEVICE_ID> --json
 
 ```bash
 anyscreendive task run --plugin <PLUGIN_ID> --device <DEVICE_ID> --prompt "Verify home page loads" --url https://example.com --timeout 900 --json
+anyscreendive task run --plugin <PLUGIN_ID> --device <DEVICE_ID> --app <APP_ID_OR_PACKAGE> --prompt "Verify main screen" --json
 anyscreendive task run --plugin <PLUGIN_ID> --device <DEVICE_ID> --prompt-file ./case.txt --new-session --force --async --json
 anyscreendive task run --plugin <PLUGIN_ID> --device <DEVICE_ID> --session-id <SESSION_ID> --answer "value" --json
 anyscreendive task status --plugin <PLUGIN_ID> --device <DEVICE_ID> --task-id <TASK_ID> --json
 anyscreendive task stop --plugin <PLUGIN_ID> --device <DEVICE_ID> --json
 ```
 
-- Always pass `--json` for structured automation output on `stdout` (progress logs stream to `stderr`).
-- `--timeout` is in **seconds** (default `900`), with a `+10s` client polling buffer before calling `task stop` and fetching the flushed snapshot. Pass `--url <URL>` to append a target URL when absent from the prompt, `--new-session` to start a fresh conversation, or `--force` to supersede an active run on the same device.
+- Always pass `--json` for structured automation output on `stdout` (progress logs stream to `stderr`); errors exit non-zero and still emit `{ ok: false, errorCode, error }` JSON on `stdout`.
+- `--timeout` is in **seconds** (default `900`), with a `+10s` client polling buffer before calling `task stop` and fetching the flushed snapshot. Pass `--url <URL>` to append a target URL when absent from the prompt, `--app <APP_ID_OR_PACKAGE>` to resolve an app identifier via the configured `appCatalog`, `--new-session` to start a fresh conversation, or `--force` to supersede an active run on the same device.
 - On exit code `3`, read `pendingQuestion` and resume with `--session-id <SESSION_ID> --answer <TEXT>` (or `--answer-file <PATH>`).
 - In Pi, use `run_skydive_case` with `goal` (or `prompt`) and optional `url` / `viewport` for web setup. Use `record_run_review` to persist a completed run review. The Skydive engine exposes this persistence through `python -m skydive_ext review <RUN_DIR> --payload-file <JSON_FILE>`, which returns `0` on success or `1` on a review failure.
 - Do not blindly retry tasks when `hasWriteAction` is `true` or after a `504` `outcomeUnknown: true` timeout.

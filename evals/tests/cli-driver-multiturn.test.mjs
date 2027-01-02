@@ -801,7 +801,7 @@ test("evals/run.mjs exposes and accepts --retry-failed", async () => {
   );
   const plan = JSON.parse(dry.stdout);
   assert.equal(plan.dryRun, true);
-  assert.equal(plan.total, 30);
+  assert.equal(plan.total, 34);
 });
 
 test("har-recorder auto-attaches child page targets and merges mutations without requestId collision", async (t) => {

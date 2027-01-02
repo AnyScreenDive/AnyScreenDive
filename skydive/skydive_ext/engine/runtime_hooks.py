@@ -57,6 +57,8 @@ _MOBILE_LOCAL_THRESHOLD = 0.002
 _FULL_CHANGE_THRESHOLD = 0.004
 _TEXT_BAND_HALF_HEIGHT = 48
 _IN_STAGE_IMAGE_KEEP_RECENT = 7
+_COMPACT_IMAGE_HIGH_WATERMARK = 24
+_COMPACT_PROMPT_TOKEN_HIGH_WATERMARK = 60_000
 _FAST_OUTPUT_HINT = 'Emit ONE command (or `done "<observed facts or ok>"` once done). No thinking, prose, or markdown.'
 
 
@@ -267,7 +269,7 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
         return pruned
 
     def _maybe_prune_images(self) -> int:
-        thresh = max(20, getattr(self.profile, "wan_prune_threshold", 20))
+        thresh = max(_COMPACT_IMAGE_HIGH_WATERMARK, getattr(self.profile, "wan_prune_threshold", _COMPACT_IMAGE_HIGH_WATERMARK))
         return self._prune_images_clean(3) if self._can_prune_images(thresh) else 0
 
     def prune_stage_images(self, keep_recent_frames: int = 3) -> int:
@@ -316,7 +318,7 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
         if self._finalized_turn_idx > cur_len:
             self._finalized_turn_idx = 0
         self._redact_memory_turns(start_idx=self._finalized_turn_idx)
-        pruned = 0 if getattr(self.llm, "_dedup_enabled", False) else self._prune_images_clean(0)
+        pruned = 0 if getattr(self.llm, "_dedup_enabled", False) else self._compact_in_stage_images(stage_start_turn=0)
         self._finalized_turn_idx = len(turns) if isinstance(turns, list) else 0
         return pruned
 
@@ -459,12 +461,23 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
         turns = getattr(self.memory, "_turns", None)
         if not isinstance(turns, list) or not turns:
             return 0
-        start = max(0, min(int(stage_start_turn), len(turns)))
-        img_indices = [
-            idx for idx in range(start, len(turns))
-            if (callable(af := getattr(turns[idx], "all_frames", None)) and af())
-            or getattr(turns[idx], "frame", None) is not None
+        all_img_indices = [
+            idx for idx, turn in enumerate(turns)
+            if (callable(af := getattr(turn, "all_frames", None)) and af())
+            or getattr(turn, "frame", None) is not None
         ]
+        stats = self.memory.stats() if callable(getattr(self.memory, "stats", None)) else {}
+        est_tokens = 0
+        if isinstance(stats, Mapping):
+            raw_tok = stats.get("estimated_tokens")
+            if raw_tok is None:
+                raw_tok = stats.get("prompt_tokens")
+            if isinstance(raw_tok, int | float) and not isinstance(raw_tok, bool):
+                est_tokens = int(raw_tok)
+        if len(all_img_indices) < _COMPACT_IMAGE_HIGH_WATERMARK and est_tokens <= _COMPACT_PROMPT_TOKEN_HIGH_WATERMARK:
+            return 0
+        start = max(0, min(int(stage_start_turn), len(turns)))
+        img_indices = [idx for idx in all_img_indices if idx >= start]
         keep, batch = max(1, int(keep_recent)), max(1, int(batch_size))
         if len(img_indices) < keep + 1 + batch:
             return 0
@@ -823,6 +836,8 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
                         summary += f" (red crosshair marks exact landing point {marker_pt[0]}, {marker_pt[1]})"
                     if (self.platform == "web" or is_readonly_tool) and (fb := str(getattr(self.executor, "last_action_feedback", "") or "").strip()):
                         summary += f" [{fb}]"
+                    if fg_note := str(getattr(self.executor, "last_foreground_change", "") or "").strip():
+                        summary += f" {fg_note}"
                     if gui_effect:
                         summary += f" | page_changed={'true' if page_changed else 'false'} unchanged_frame_count={unchanged_frame_count}"
                     pending_summary = summary

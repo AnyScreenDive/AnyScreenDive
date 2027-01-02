@@ -9,7 +9,7 @@
 export const APPSIM_REPO_URL = "https://github.com/Acrab-Agentic-Labs/AppSim";
 export const APPSIM_DEFAULT_DIR = "~/.cache/anyscreendive-benchmarks/AppSim";
 export const APPSIM_DEFAULT_APK_CACHE = "~/.cache/anyscreendive-benchmarks/appsim-apks";
-export const OMNILIFE_APK_VERSION = "2.1.0";
+export const OMNILIFE_APK_VERSION = "2.2.0";
 
 /** Ordered canonical slate of the nine audited domestic AppSim applications. */
 export const APPSIM_APP_ORDER = [
@@ -71,11 +71,27 @@ export const APPSIM_APPS = {
     26,
     "AnyScreenDive/OmniLife-AppSim",
     `v${OMNILIFE_APK_VERSION}`,
-    "ba15cf4943a2a5c6cf108133070bff7db214719d",
+    "e657cbe6c6b49b6d45f35059e3b4ecbd14c4f38b",
     "omnilife-debug.apk",
-    22.5,
-    "36def4859107b8136f12fbc62ced18edc85fe63bd37fb8edf3bbe1780b4b506f",
+    19.7,
+    "0c28613aff64824b294503a0b9f9394a8856fceceec50ae817b49f30efa774f8",
     "dev.omnilife.android.MainActivity",
+  ),
+  authsim: defineApp(
+    "authsim",
+    "AuthSim",
+    "授权中心",
+    "AuthSim",
+    "AUTHSIM",
+    "dev.omnilife.authsim",
+    26,
+    "AnyScreenDive/OmniLife-AppSim",
+    `v${OMNILIFE_APK_VERSION}`,
+    "e657cbe6c6b49b6d45f35059e3b4ecbd14c4f38b",
+    "authsim-debug.apk",
+    2.2,
+    "0fec1aedd4ad5cf1d0f23cb5840bf15f2e368f1bab0744bb3cadf07e6365f839",
+    "dev.omnilife.authsim.AuthSimActivity",
   ),
   wechat: defineApp("wechat", "WeChat", "微信", "Wechat", "WECHAT", "com.example.fakewechat", 33, "AppSim-Wechat-V2", "v1.0.2", "a5018e355d64843d8ae9fe78b4817091bd5d94bc", "wechat-v1.0.2.apk", 115.8, "0b8dfbc887003da5b9f820ee44c0f4b0364db3002e2f537a8ba32f94e51cc3fe"),
   ctrip: defineApp("ctrip", "Ctrip", "携程", "ctrip_sim", "CTRIP", "com.example.ctrip_sim", 24, "AppSim-Ctrip", "v1.0.1", "a6e50fbd80cedf82a8feb8ff4abeddd9d8157a57", "Ctrip-v1.0.1.apk", 21.8, "27a91b21a1c5f9d06ecf18b3e55c3c50d40f5346433512e272d1140f7bf448f4"),
@@ -92,13 +108,19 @@ export const APPSIM_APPS = {
 export const APPSIM_APP_ALIASES = {
   omnilife: "omnilife",
   万象生活: "omnilife",
+  authsim: "authsim",
+  auth_sim: "authsim",
+  授权中心: "authsim",
   wechat: "wechat",
   weixin: "wechat",
+  微信: "wechat",
   ctrip: "ctrip",
   ctrip_sim: "ctrip",
   jd: "jd",
   myjd: "jd",
+  京东: "jd",
   eleme: "eleme",
+  饿了么: "eleme",
   rednote: "rednote",
   red_note: "rednote",
   bilibili: "bilibili",
@@ -107,7 +129,59 @@ export const APPSIM_APP_ALIASES = {
   music: "music",
   tencentmeeting: "tencentmeeting",
   tencent_meeting: "tencentmeeting",
+  腾讯会议: "tencentmeeting",
+  settings: "settings",
+  androidsettings: "settings",
+  系统设置: "settings",
 };
+
+/** Vendor-neutral AppDescriptor catalog aligned with `@anyscreendive/protocol`. */
+export const APPSIM_APP_CATALOG = Object.freeze([
+  {
+    appId: "omnilife",
+    aliases: ["OmniLife", "万象生活", "万象钱包", "OmniPay"],
+    packages: { android: "dev.omnilife.app", ios: "dev.omnilife.app" },
+    schemes: ["omnilife"],
+    capabilities: ["loopback-eval", "oauth-callback", "clipboard-share", "notification-sync"],
+  },
+  {
+    appId: "authsim",
+    aliases: ["AuthSim", "授权中心", "外部授权中心"],
+    packages: { android: "dev.omnilife.authsim" },
+    schemes: ["authsim"],
+    capabilities: ["oauth-provider"],
+  },
+  {
+    appId: "wechat",
+    aliases: ["WeChat", "Weixin", "微信"],
+    packages: { android: "com.example.fakewechat" },
+    capabilities: ["messaging", "clipboard-paste"],
+  },
+  {
+    appId: "jd",
+    aliases: ["JD", "MyJD", "京东"],
+    packages: { android: "com.example.jd_sim" },
+    capabilities: ["ecommerce", "orders"],
+  },
+  {
+    appId: "eleme",
+    aliases: ["EleMe", "饿了么"],
+    packages: { android: "com.example.eleme_sim" },
+    capabilities: ["delivery", "order-copy"],
+  },
+  {
+    appId: "tencentmeeting",
+    aliases: ["TencentMeeting", "腾讯会议"],
+    packages: { android: "com.example.tencent_meeting_sim" },
+    capabilities: ["meetings", "link-copy"],
+  },
+  {
+    appId: "settings",
+    aliases: ["Settings", "Android Settings", "系统设置", "通知设置"],
+    packages: { android: "com.android.settings" },
+    capabilities: ["system-settings", "notification-permission"],
+  },
+]);
 
 export function normalizeAppSlug(raw) {
   const key = String(raw ?? "").trim().toLowerCase().replace(/[\s-]+/g, "");
@@ -115,8 +189,8 @@ export function normalizeAppSlug(raw) {
 }
 
 export const PRESET_APPS = {
-  curated: ["omnilife", "jd", "wechat", "eleme", "tencentmeeting"],
-  full: ["omnilife", "jd", "wechat", "eleme", "tencentmeeting"],
+  curated: ["omnilife", "authsim", "jd", "wechat", "eleme", "tencentmeeting"],
+  full: ["omnilife", "authsim", "jd", "wechat", "eleme", "tencentmeeting"],
   "upstream-557": [...APPSIM_APP_ORDER],
 };
 
@@ -338,11 +412,11 @@ export const BLACKLIST_A_INDEX = new Set(
 export const PRESETS = {
   curated: {
     description:
-      "30 tasks: 24 OmniLife flagship tasks (18 zh + 6 en; 10 official + 14 E2E mechanics) + 6 audited upstream AppSim tasks (16 official + 14 e2e_mechanics)",
+      "34 tasks: 24 OmniLife flagship + 4 curated Cross-App Collaboration (OL-MA-01/02/03/06) + 6 audited upstream AppSim tasks",
   },
   full: {
     description:
-      "100 tasks (curated 30 ⊂ full 100): 60 OmniLife flagship tasks (45 zh + 15 en) + 40 audited upstream AppSim Top-4 tasks (JD 14 + WeChat 9 + EleMe 10 + TencentMeeting 7)",
+      "106 tasks (curated 34 ⊂ full 106): 60 OmniLife flagship + 6 Cross-App Collaboration (OL-MA-01..06) + 40 audited upstream AppSim Top-4 tasks",
   },
   "upstream-557": {
     description:

@@ -837,12 +837,16 @@ def test_dom_feedback_preserves_tag_and_in_stage_image_compaction() -> None:
     rt.stateful_kv, rt.llm = False, type("L", (), {"stateful_kv": False})()
     rt.memory = _Mem(12)  # type: ignore[assignment]
     rt._finalized_turn_idx, rt._last_stage_goal = 0, "Goal line 1\nGoal line 2"
+    # Below high watermark (24 images / 60K est tokens), preserve KV prefix across turns and stages.
+    assert rt._compact_in_stage_images(stage_start_turn=0, keep_recent=7) == 0
+    assert rt.reset_stage_context() == 0
+    assert all(rt.memory._turns[i].frame is not None for i in range(12))
+    # Above high watermark (>= 24 images), trim oldest images while preserving turn 0 and recent 7.
+    rt.memory = _Mem(26)  # type: ignore[assignment]
     pruned = rt._compact_in_stage_images(stage_start_turn=0, keep_recent=7)
-    assert pruned == 4 and rt.memory._turns[0].frame is not None
-    assert all(rt.memory._turns[i].frame is None and rt.memory._turns[i].text == f"step {i}" for i in range(1, 5))
-    assert all(rt.memory._turns[i].frame is not None for i in range(5, 12))
-    rt.reset_stage_context()
-    assert all(rt.memory._turns[i].frame is None and rt.memory._turns[i].text == f"step {i}" for i in range(12))
+    assert pruned == 18 and rt.memory._turns[0].frame is not None
+    assert all(rt.memory._turns[i].frame is None and rt.memory._turns[i].text == f"step {i}" for i in range(1, 19))
+    assert all(rt.memory._turns[i].frame is not None for i in range(19, 26))
 
 
 def test_composite_executor_nav_dedup_reload_right_click_and_ro_skip_settle() -> None:

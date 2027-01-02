@@ -1,5 +1,5 @@
 import { parseArgs } from "node:util";
-import { EXIT_USAGE, CliExitError, emitResult, type CliContext } from "../cli-io.ts";
+import { EXIT_ERROR, EXIT_USAGE, CliExitError, emitResult, type CliContext } from "../cli-io.ts";
 import { syncSkillToAgentDirs } from "../skill-sync.ts";
 
 export async function runSkillsCommand(args: string[], ctx: CliContext): Promise<void> {
@@ -24,6 +24,9 @@ export async function runSkillsCommand(args: string[], ctx: CliContext): Promise
       ];
       return lines;
     });
+    if (result.missingSource) {
+      throw new CliExitError(EXIT_ERROR, "");
+    }
     return;
   }
 

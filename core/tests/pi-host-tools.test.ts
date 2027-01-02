@@ -7,7 +7,7 @@ import { OspPluginError, parseDeviceId, parsePluginId, type GenerationId, type T
 import { dispatchDeviceTool } from "../src/pi/device-host-tools.ts";
 import { createBridgedOspPluginTools, createHostTools, type HostToolsContext } from "../src/pi/host-tools.ts";
 import { createAskUserRuntimeState } from "../src/pi/pure-ask-user.ts";
-import { formatSkydiveResultSummary, MAX_SKYDIVE_SUMMARY_BYTES, serializedTextBlockBytes, SKYDIVE_SUMMARY_NOTE } from "../src/pi/pure-output-trim.ts";
+import { formatBridgedToolResultContent, formatSkydiveResultSummary, MAX_SKYDIVE_SUMMARY_BYTES, serializedTextBlockBytes, SKYDIVE_SUMMARY_NOTE } from "../src/pi/pure-output-trim.ts";
 import { didToolWriteAction, isOutcomeUnknownError, resolveToolWriteAction } from "../src/pi/pure-write-action.ts";
 import { ToolDispatcher } from "../src/plugins/tool-dispatcher.ts";
 import { PluginTimeoutError, type DeviceDriverPort } from "../src/plugins/types.ts";
@@ -355,4 +355,53 @@ test("host-tools enforce INVALID_ARGS, toolkit filtering, writeActionFrames, exe
     const loaded = await loader.loadRunCardFromDirectory(runDir);
     assert.deepEqual([loaded?.stages[0]?.execObservation, loaded?.stages[0]?.verificationState], ["Saw badge 7", "executed_unverified"]);
   } finally { await rm(runDir, { recursive: true, force: true }); }
+});
+
+test("appCatalog resolves open_app/stop_app/run_skydive_case args and forwards CAPABILITY_UNSUPPORTED hints", async () => {
+  const seenCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+  let seenRun: Record<string, unknown> | null = null;
+  const catalog = [{ appId: "notes", aliases: ["memo"], packages: { android: "com.example.notes" } }];
+  const tk: ToolkitSpec = {
+    toolkitId: "android",
+    tools: [
+      { name: "open_app", description: "open", params: {}, timeoutMs: 5000, readOnly: false, idempotent: true },
+      { name: "stop_app", description: "stop", params: {}, timeoutMs: 5000, readOnly: false, idempotent: true },
+    ],
+  };
+  const ctx = makeCtx(makeRunResult(createInitialRunCard({ runId: "r-app", title: "App", runDirectoryPath: "/tmp/r-app" })), {
+    platform: "android",
+    appCatalog: catalog,
+    toolkits: [tk],
+    port: {
+      listDevices: async () => [],
+      listTools: async () => [tk],
+      callTool: async (_d: string, _tk: string, name: string, req: { args: Record<string, unknown> }) => {
+        seenCalls.push({ name, args: req.args });
+        return { ok: true, summary: "ok" };
+      },
+    } as unknown as DeviceDriverPort,
+    runSkydive: async (req: Record<string, unknown>) => {
+      seenRun = req;
+      return makeRunResult(createInitialRunCard({ runId: "r-app", title: "App", runDirectoryPath: "/tmp/r-app" }));
+    },
+  });
+  const tools = createHostTools(ctx);
+  await tools.find((t) => t.name === "device_control")!.execute("c1", { action: "open_app", app: "memo" });
+  await tools.find((t) => t.name === "device_control")!.execute("c2", { action: "stop_app", appId: "notes" });
+  assert.deepEqual(seenCalls, [
+    { name: "open_app", args: { packageName: "com.example.notes" } },
+    { name: "stop_app", args: { packageName: "com.example.notes" } },
+  ]);
+  await tools.find((t) => t.name === "run_skydive_case")!.execute("c3", { prompt: "check", targetApp: "memo", involvedApps: ["notes", "com.example.raw"], preOpenApp: true });
+  assert.deepEqual([seenRun?.["targetPackage"], seenRun?.["involvedApps"], seenRun?.["preOpenApp"]], ["com.example.notes", ["com.example.notes", "com.example.raw"], true]);
+  await tools.find((t) => t.name === "run_skydive_case")!.execute("c4", { prompt: "whole", targetPackage: "" });
+  assert.equal(seenRun?.["targetPackage"], "");
+  const capReply = formatBridgedToolResultContent(
+    { ok: false, errorCode: "CAPABILITY_UNSUPPORTED", error: "no touch", hint: "use tap" },
+    { toolkitId: "tk", toolName: "op", readOnly: true, idempotent: true, timeoutMs: 1000 },
+  );
+  const text = capReply.content[0]?.type === "text" ? capReply.content[0].text : "";
+  assert.ok(text.includes("No write side effects occurred; visual fallback is safe."));
+  assert.ok(text.includes("hint: use tap"));
+  assert.equal(capReply.details.hint, "use tap");
 });

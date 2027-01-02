@@ -25,7 +25,30 @@ export function lookupCatalog(app, taskIndex) {
   return (FULL_TASK_CATALOG[app] ?? []).find((item) => item.taskIndex === taskIndex) ?? null;
 }
 
-export function upstreamBudgetFor({ humanSteps, hasWriteAction, timeoutSec }) {
+const LONG_TRAVERSAL_BUDGET_OVERRIDES = {
+  "jd:13": { tier: "endurance", minTimeoutSec: 360, skydiveTicks: 34, piTurns: 28 },
+  "tencentmeeting:18": {
+    tier: "endurance",
+    minTimeoutSec: 480,
+    skydiveTicks: 48,
+    piTurns: 36,
+    piEffectiveTokens: 320000,
+    skydiveTokens: 110000,
+    costUsd: 0.6,
+    maxToolCalls: 44,
+  },
+};
+
+export function upstreamBudgetFor({ app, taskIndex, humanSteps, hasWriteAction, timeoutSec }) {
+  const override = app && taskIndex ? LONG_TRAVERSAL_BUDGET_OVERRIDES[`${app}:${taskIndex}`] : null;
+  if (override) {
+    const { tier, minTimeoutSec, ...rest } = override;
+    return budgetFor(tier, {
+      wallSec: Math.max(timeoutSec, minTimeoutSec),
+      maxSkydiveCalls: hasWriteAction ? 1 : 3,
+      ...rest,
+    });
+  }
   const tier = Number(humanSteps) >= 14 ? "endurance" : hasWriteAction ? "complex_write" : "standard_ro";
   return budgetFor(tier, {
     wallSec: timeoutSec,
@@ -44,8 +67,10 @@ export function buildOfficialTask(app, taskIndex, { preset, curatedEntry } = {})
       : typeof curatedEntry?.hasWriteAction === "boolean"
         ? curatedEntry.hasWriteAction
         : Boolean(catalog.write);
-  const timeoutSec = timeoutFor(catalog.humanSteps);
-  const budgets = upstreamBudgetFor({ humanSteps: catalog.humanSteps, hasWriteAction, timeoutSec });
+  const override = LONG_TRAVERSAL_BUDGET_OVERRIDES[`${app}:${taskIndex}`];
+  const baseTimeoutSec = timeoutFor(catalog.humanSteps);
+  const timeoutSec = override ? Math.max(baseTimeoutSec, override.minTimeoutSec) : baseTimeoutSec;
+  const budgets = upstreamBudgetFor({ app, taskIndex, humanSteps: catalog.humanSteps, hasWriteAction, timeoutSec });
   return {
     id: officialTaskId(app, taskIndex),
     suiteId: SUITE_ID,
@@ -166,7 +191,9 @@ export async function listUpstream557(opts) {
     const known = APPSIM_APPS[slug];
     const catalog = lookupCatalog(slug, info.taskIndex);
     const hasWriteAction = typeof catalog?.write === "boolean" ? catalog.write : info.evaluation_type === "state";
-    const timeoutSec = timeoutFor(info.human_steps);
+    const override = LONG_TRAVERSAL_BUDGET_OVERRIDES[`${slug}:${info.taskIndex}`];
+    const baseTimeoutSec = timeoutFor(info.human_steps);
+    const timeoutSec = override ? Math.max(baseTimeoutSec, override.minTimeoutSec) : baseTimeoutSec;
     const blacklistKey = `${slug}:${info.taskIndex}`;
     const blacklisted = BLACKLIST_A_INDEX.has(blacklistKey);
     return {
@@ -183,7 +210,7 @@ export async function listUpstream557(opts) {
       expectedTools: [],
       forbiddenTools: [],
       requiredSummaryKeywords: [],
-      budgets: upstreamBudgetFor({ humanSteps: info.human_steps, hasWriteAction, timeoutSec }),
+      budgets: upstreamBudgetFor({ app: slug, taskIndex: info.taskIndex, humanSteps: info.human_steps, hasWriteAction, timeoutSec }),
       meta: {
         kind: "official",
         pluginId: "usb-android",

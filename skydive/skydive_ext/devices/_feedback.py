@@ -8,7 +8,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 from urllib.parse import quote, urlparse, urlunparse
 
-from skydive_ext.devices.protocol import DevicePlatform
+from skydive_ext.devices.protocol import DevicePlatform, normalize_foreground_state
 
 _VALID_PLATFORMS = frozenset({"android", "ios", "harmony", "macos", "desktop", "web"})
 _MAX_OPTIONS_IN_FEEDBACK = 12
@@ -261,4 +261,44 @@ async def wait_initial_web_ready(
                 blank_since = None
             last_sig = sig
         await asyncio.sleep(0.25)
+
+
+def fetch_foreground_sync(device: Any) -> dict[str, Any] | None:
+    """Best-effort sync fallback to OSP ``get_foreground_app`` outside a running event loop."""
+    import asyncio
+    import contextlib
+
+    import httpx
+
+    from skydive_ext.engine.credentials import resolve_http_proxy
+
+    try:
+        asyncio.get_running_loop()
+        return None
+    except RuntimeError:
+        pass
+    tk = getattr(device, "app_toolkit", None)
+    tools_map = getattr(tk, "_tools_by_name", None)
+    hit = tools_map.get("get_foreground_app") if isinstance(tools_map, Mapping) else None
+    if hit is None:
+        return None
+    toolkit_id = str(getattr(hit[0], "toolkit_id", "") or "").strip()
+    if not toolkit_id:
+        return None
+    url = build_device_http_url(
+        device.base_url,
+        device.plugin_id,
+        device.device_id,
+        f"/tools/{quote(toolkit_id, safe='')}/get_foreground_app",
+    )
+    with contextlib.suppress(Exception), httpx.Client(
+        trust_env=False,
+        proxy=resolve_http_proxy(device.base_url),
+        timeout=2.0,
+        verify=device._ssl_ctx if device._ssl_ctx is not None else True,
+    ) as client:
+        resp = client.post(url, headers=device._headers(), json={"args": {}})
+        if resp.status_code == 200 and isinstance(body := resp.json(), dict) and body.get("ok"):
+            return normalize_foreground_state(body.get("data"))
+    return None
 

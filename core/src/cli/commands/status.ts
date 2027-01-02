@@ -11,6 +11,7 @@ export async function runStatusCommand(args: string[], ctx: CliContext): Promise
   const discovered = await ctx.daemon.discoverRunningCore();
   if (!discovered) {
     const payload = {
+      ok: true,
       running: false,
       channel: ctx.channel,
       dataDir: ctx.dataDir,
@@ -34,6 +35,7 @@ export async function runStatusCommand(args: string[], ctx: CliContext): Promise
     .catch(() => ({ ok: false, plugins: [] as unknown[] }));
 
   const payload = {
+    ok: true,
     running: true,
     channel: health.channel,
     dataDir: ctx.dataDir,

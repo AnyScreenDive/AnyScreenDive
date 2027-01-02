@@ -9,6 +9,8 @@ import { zipSync } from "fflate";
 import { parsePluginId, SessionIdSchema } from "@anyscreendive/protocol";
 import { resolveSessionSkills } from "../src/pi/session-skills.ts";
 import { AuthCookieManager, sanitizeRedirectTarget } from "../src/server/auth-cookie.ts";
+import { ProfilePushTicketStore, renderProfilePushPowerShellScript } from "../src/server/profile-push.ts";
+import { isLinkLocalOrMetadataIp } from "../src/shared/utils.ts";
 import { bufferWsUntilReady } from "../src/server/ws-hub.ts";
 import { ChromeCookieImporter, extractSkillZipSafe, isBusyRetryError } from "@anyscreendive/core/services";
 
@@ -194,4 +196,29 @@ test("ChromeCookieImporter rejects profileDirectory traversal attempts", async (
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("isLinkLocalOrMetadataIp blocks IPv6 hex-mapped, metadata, and unspecified hosts; push tickets claim atomically", () => {
+  for (const h of [
+    new URL("http://[::ffff:169.254.169.254]/").hostname,
+    "::ffff:a9fe:a9fe",
+    "fd00:ec2::254",
+    "100.100.100.200",
+    "0.0.0.0",
+    "::",
+    "0:0:0:0:0:0:0:0",
+    "[fe80::1%25eth0]",
+  ]) {
+    assert.equal(isLinkLocalOrMetadataIp(h), true, `expected ${h} blocked`);
+  }
+  assert.equal(isLinkLocalOrMetadataIp("127.0.0.1"), false);
+  assert.equal(isLinkLocalOrMetadataIp("api.openai.com"), false);
+  const store = new ProfilePushTicketStore();
+  const { ticketId } = store.issue("chrome-cdp");
+  assert.ok(store.claim(ticketId, "chrome-cdp"));
+  assert.equal(store.claim(ticketId, "chrome-cdp"), null);
+  assert.equal(store.peek(ticketId, "chrome-cdp"), null);
+  assert.ok(store.consume(ticketId, { profiles: [], importedCount: 0, skippedCount: 0, sourceHost: "h" }));
+  const ps = renderProfilePushPowerShellScript({ host: "a'b.local", port: 443, protocol: "https", caPemSha256: "a".repeat(64) });
+  assert.ok(ps.includes("a''b.local"));
 });

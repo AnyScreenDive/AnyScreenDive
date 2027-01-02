@@ -575,6 +575,8 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         if not plan.steps and not plan.setup_tools:
             print("Error: resolved plan has no executable steps or setup tools", file=sys.stderr)
             return 2
+        from . import session_helpers as _sh
+
         cfg = SessionConfig(
             case_name=case_name,
             target_package=args.package or "",
@@ -593,6 +595,8 @@ async def _cmd_run(args: argparse.Namespace) -> int:
             save_video=bool(args.save_video),
             enable_audit=not args.no_audit,
             chunk_steps=not bool(getattr(args, "no_chunk_steps", False)),
+            pre_open_app=bool(getattr(args, "pre_open_app", True)),
+            involved_apps=_sh.parse_involved_apps(getattr(args, "involved_apps", None)),
             has_write_action=has_write,
             meta=({"splitter": split_meta} if split_meta else {}),
         )
@@ -684,7 +688,10 @@ async def _cmd_tool(args: argparse.Namespace) -> int:
             return 0
         parsed_args = json.loads(args.args_json) if args.args_json else {}
         res = await tk.call(args.name, parsed_args if isinstance(parsed_args, dict) else {})
-        print(json.dumps({"ok": res.ok, "summary": res.summary, "data": res.data, "error": res.error, "outcomeUnknown": res.outcome_unknown}, ensure_ascii=False))
+        out: dict[str, Any] = {"ok": res.ok, "summary": res.summary, "data": res.data, "error": res.error, "outcomeUnknown": res.outcome_unknown}
+        if res.hint:
+            out["hint"] = res.hint
+        print(json.dumps(out, ensure_ascii=False))
         return 0 if res.ok else 1
     finally:
         await tk.close()
@@ -709,6 +716,8 @@ def _build_parser(ext: SkydiveExtensionPack | None = None) -> argparse.ArgumentP
     r.add_argument("--serial", default="")
     r.add_argument("--platform", default="web")
     r.add_argument("--package", default="")
+    r.add_argument("--involved-apps", action="append", default=[], help="Comma-separated or repeated app packages/ids involved in a multi-app session")
+    r.add_argument("--pre-open-app", action=argparse.BooleanOptionalAction, default=True, help="Cold-launch --package before step 0 (default: true)")
     r.add_argument("--app-mode", default="auto")
     r.add_argument("--completed-setup-tool", action="append", default=[])
     r.add_argument("--retry-stage", action="append", type=int, default=[])

@@ -25,6 +25,9 @@
 ### 2.2 控制面安全与数据契约
 
 - `app.ts` 鉴权中间件采用**默认全拦截加显式白名单豁免**（仅豁免 `/health`、`/api/v1/health`、`/favicon.ico`、`/auth/bootstrap` 与前端静态文件），确保通过 `registerRoutes` 挂载的全部扩展路由自动受鉴权保护。
+- 非回环绑定默认启用 `--tls auto`，除非在 TLS 反向代理后显式设置 `allowInsecureHttp: true` 或 `ANYSCREENDIVE_ALLOW_INSECURE_HTTP=1`（兼容旧别名 `allowInsecureRemoteBind` / `ANYSCREENDIVE_ALLOW_REMOTE_BIND=1`），否则拒绝以明文 HTTP 暴露。
+- 浏览器配置推送脚本（`/profiles/push.sh`、`/profiles/push.ps1`）仅允许经 HTTPS 上传（`local-ca` 模式下先校验证书指纹 SHA-256）并使用一次性短期票据。
+- 出站地址守卫拦截链路本地与云元数据 SSRF 目标，包括 `169.254.*`、`fe80::/10`、`metadata.google.internal`、`metadata.goog`、IPv4 映射 IPv6 地址（`[::ffff:169.254.*]` / `[::ffff:a9fe:a9fe]`）、`fd00:ec2::254` 与 `100.100.100.200`。
 - 所有路由强制校验 `Host` 白名单（仅回环地址或显式配置的绑定主机）与 `Origin` 同源性。
 - 浏览器访问必须通过一次性短期票据 `GET /auth/bootstrap?ticket=<nonce>`（30 秒过期、单次消费）换取 `HttpOnly; SameSite=Strict` 会话 Cookie，严禁在 URL 中暴露持久 Bearer Token。
 - `POST /api/v1/plugins/register` 显式拒绝 `mode` 与 `command` 字段、强制校验 `ospVersion === "1"`，且默认仅放行回环 `baseUrl`。
@@ -78,7 +81,8 @@
 - **超时、`{ signal }` 与心跳**。进程内插件所有 I/O 方法须接收并检查 `{ signal?: AbortSignal }`，在派发底层动作前若已超时取消必须立即中止；`stop()` 必须幂等并在 `3s` 内完成；所有流服务必须响应 `15s` WebSocket `ping` 心跳。
 - **`spawn-provider` 安全约束**。仅从当前用户所有且非全局可写的可信目录加载清单；不开 `shell`（Windows 须为 `.exe`），使用最小环境变量白名单加 `envPassthrough` 及子进程专用回环 `ANYSCREENDIVE_OSP_TOKEN`（严禁传入 Core 管理 Token），持续消费 `stdout`/`stderr` 写入轮转日志，收到 `stdin` EOF 后 5 秒内自行退出。
 - **凭据安全**。手工编辑的配置文件严禁存明文密钥（一律用 `passwordEnv`、`tokenEnv`）；仅通过 `instanceConfigSchema` 表单提交的 `format: "secret"` 字段由插件写入自身 `0o600` 私有存储且绝不回显或打日志。
-- **按设备隔离 Skill**。插件 `skills/<skill-name>/SKILL.md` 仅注入操作该插件所属设备的会话，禁止跨设备全局注入。
+- **按设备隔离 Skill 与统一 `adb` 路径解析**。插件 `skills/<skill-name>/SKILL.md` 仅注入操作该插件所属设备的会话，禁止跨设备全局注入。Android `adb` 可执行路径在 Core、插件与评测脚手架间统一按 `ADB_PATH || ANYSCREENDIVE_ADB_PATH || ANDROID_ADB_BIN || ADB_BIN` 优先级解析（`evals/suites/appsim` 兼容旧版 `ANDROID_ADB` 回退）。
+- **工具提示与可选跨应用能力**。导航/拉起应用类工具必须显式标注 `writeAction: false` 以区分业务数据写入；`ToolCallResponse.hint` 用于返回非致命可操作提示；设备或传输层不支持可选能力（如 `get_clipboard` 或 `get_foreground_app`）时返回稳定错误码 `CAPABILITY_UNSUPPORTED`。`ForegroundAppAware` 设备通过 `get_foreground_app` 与单次调用 `adb_shell_info` 输出 `isKeyguardShowing`、`isSecureWindow` 与 `imeShown` 客观焦点遥测。
 
 ## 5. Python Skydive 引擎宪法
 
@@ -86,7 +90,7 @@
 - **单一 `stdin` 看门狗与单调时钟**。仅在环境变量 `ANYSCREENDIVE_PARENT_WATCHDOG=1` 显式开启时启用父进程看门狗，且全进程只允许保留**一个** `stdin` 读取线程（同时负责分发 NDJSON 指令与在读到 EOF 后 5 秒内刷写 `interrupted` 报告退出）；任务耗时预算统一使用 `time.monotonic` 计时，不受系统休眠墙钟跳变污染。
 - **决策完全交给模型（Model-First）**。严禁在 `skydive_ext/` 引入 OCR 规则门控、经验缓存状态机、业务关键词词表、加载占位词表或坐标禁区。
 - **动作与审计解耦及动态写操作锁存**。`splitter.py` 结合插件 `splitterHints`/`setupTools`（计入缓存哈希）拆分动作与断言；`SidecarAuditor` 后台独立输出 `pass`、`fail`、`inconclusive`（`inconclusive` 恒对应 `passed = false` 与退出码 `1`）。`has_write_action` 定义为「用例显式标记为真，或运行中实际执行了 `writeAction === true`（未声明 `writeAction` 时回退 `readOnly !== true`）的插件工具或写类 GUI 操作」；导航/拉起应用类工具（如 `navigate`、`open_app`）通过 `writeAction: false` 与业务数据写分离，一旦锁存为真严禁盲目自动重跑；`RemoteHttpToolkit` 按单工具 `timeoutMs + 5s` 独立设置请求超时。
-- **应用无关与上游字段透传**。`CompositeMobileExecutor` 对非 `SystemAlertAware` 设备自动透传弹窗工具给 `RemoteHttpToolkit`；`_wrap_mobile_frame` 完整透传 `display_bounds` 与 `display_id`；`ExtDualModeLLM._supports_template_kwargs` 仅在显式 `stateful_kv` 或 `qwen4` 时注入参数。
+- **应用无关、多应用协同与上游字段透传**。宿主通过 `CoreExtensionHooks.appCatalog` 注入厂商中立 `AppCatalog`（`AppDescriptor` + `resolveAppDescriptor`，开源默认 `[]`）；跨应用执行区分 `entry_package` 与动态 `foreground_package` 并记录 `app_transitions` 以防止自动拉回原应用；工具路由严格遵循 `explicit args.app/package > foreground_package > wildcard/RemoteHttpToolkit > entry_package`，并按 `involved_apps` 裁剪提示词。`CompositeMobileExecutor` 对非 `SystemAlertAware` 设备自动透传弹窗工具给 `RemoteHttpToolkit`；`_wrap_mobile_frame` 完整透传 `display_bounds` 与 `display_id`；`ExtDualModeLLM._supports_template_kwargs` 仅在显式 `stateful_kv` 或 `qwen4` 时注入参数。
 - **跨平台代码风格**。最低 Python 3.12，零 NumPy/OpenCV/OCR 依赖；临时目录用 `tempfile.gettempdir()`，路径分隔符用 `os.pathsep`；必须通过 `ruff check` 与 `pytest`。
 
 ## 6. Web Workbench 前端规范
@@ -128,7 +132,7 @@
 
 ### 7.4 端到端基准测评（`evals/`）四条设计准绳
 
-1. **真载体 + 新机零假设可复现**：不自建假 HTML 页面，不绑定闭源不可控托管站；所有容器、APK、venv 与环境变量按文档在新电脑从零可重建，零 `/tmp/*` 或宿主机路径残留。
+1. **真载体 + 新机零假设可复现**：不自建假 HTML 页面，不绑定闭源不可控托管站；旗舰双套件基线为 `websim-admin`（`curated 25 / full 100`，`server/index.mjs`）与 `appsim` v2.2（`OmniLife-AppSim v2.2.0` + 伴随 `dev.omnilife.authsim` + Top-4 上游：`curated 34 / full 106`，`106/106` 八字段预算，含 6 道跨应用协同题 `OL-MA-01`..`OL-MA-06` 及 `appTransitions`/`distinctAppsVisited` 遥测）；所有容器、APK、venv 与环境变量按文档在新电脑从零可重建，零 `/tmp/*` 或宿主机路径残留。
 2. **上游题库双准入（源码审计 + 真机实跑）**：先逐题审判分器源码、固化黑名单剔除坏题，再在真机/真容器跑通 `setup -> run -> verify -> reset` 闭环。
 3. **双轨隔离 + 过程反作弊取证**：官方 `SR` 原样走上游判分器，不与机制分混淆；机制题必须同时验证结果与过程证据（负向题须 `fail->fail` + 双值证据 + 有效帧；503 自愈须 HAR 先命中 503 再恢复 200；`exit 3` 确认题须验证确认前零写入并覆盖 `yes`/`no` 双分支）；官方失败或高危红线必须封顶健康分评级。
 4. **强隔离与非侵入执行**：读写题分离，写题必配确定性重置（`pm clear` / `WA_DB_RESET_CMD`），未配置重置时强告警不静默跳过；评测客户端严禁抢锁干扰运行中的 Core，并确保云设备租约用完即释。

@@ -11,6 +11,9 @@ import {
   DeviceInputCapabilitySchema,
   DeviceInputEventSchema,
   DeviceInputResponseSchema,
+  OSP_TOOL_ERROR_CODES,
+  AppDescriptorSchema,
+  resolveAppDescriptor,
   DeviceStateSchema,
   HostResumeEventSchema,
   InstanceConfigSchema,
@@ -565,15 +568,54 @@ test("RunCardSchema preserves V2/V3 review, failure, and terminal fields without
   assert.equal(card.segments?.[0]?.segmentLabel, "续段");
 });
 
-test("DeviceInputResponseSchema preserves scrollFeedback and scrollMoved fields", () => {
+test("DeviceInputResponseSchema preserves scrollFeedback, scrollMoved, and foreground state", () => {
   const parsed = DeviceInputResponseSchema.parse({
     ok: true,
     generation: 2,
     observedAlert: "none",
     scrollFeedback: "scrolled +240px inside #sub-frame",
     scrollMoved: true,
+    foreground: {
+      packageName: "dev.omnilife.app",
+      activity: "dev.omnilife.android.MainActivity",
+      appId: "omnilife",
+      isKeyguardShowing: false,
+      isSecureWindow: false,
+      imeShown: true,
+    },
   });
   assert.equal(parsed.scrollFeedback, "scrolled +240px inside #sub-frame");
   assert.equal(parsed.scrollMoved, true);
+  assert.equal(parsed.foreground?.packageName, "dev.omnilife.app");
+  assert.equal(parsed.foreground?.imeShown, true);
   assert.deepEqual(DeviceInputResponseSchema.parse({ ok: true }), { ok: true });
+});
+
+test("AppCatalog resolves appId, aliases, reverse package lookup, and passes through unknown packages", () => {
+  const catalog = [
+    AppDescriptorSchema.parse({
+      appId: "omnilife",
+      aliases: ["万象生活", "OmniLife"],
+      packages: { android: "dev.omnilife.app", ios: "dev.omnilife.ios" },
+      schemes: ["omnilife"],
+      capabilities: ["payments", "shopping"],
+    }),
+  ];
+  assert.equal(resolveAppDescriptor(catalog, "omnilife", "android").packageName, "dev.omnilife.app");
+  assert.equal(resolveAppDescriptor(catalog, "万象生活", "ios").packageName, "dev.omnilife.ios");
+  const rev = resolveAppDescriptor(catalog, "dev.omnilife.app", "android");
+  assert.equal(rev.matched, true);
+  assert.equal(rev.appId, "omnilife");
+  const raw = resolveAppDescriptor(catalog, "com.example.unknown", "android");
+  assert.equal(raw.matched, false);
+  assert.equal(raw.packageName, "com.example.unknown");
+
+  const toolErr = ToolCallResponseSchema.parse({
+    ok: false,
+    errorCode: OSP_TOOL_ERROR_CODES.CAPABILITY_UNSUPPORTED,
+    error: "clipboard unavailable",
+    hint: "No write occurred; continue with visual grounding.",
+  });
+  assert.equal(toolErr.errorCode, "CAPABILITY_UNSUPPORTED");
+  assert.equal(toolErr.hint, "No write occurred; continue with visual grounding.");
 });

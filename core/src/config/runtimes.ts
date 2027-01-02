@@ -195,6 +195,15 @@ export async function detectChromeBinaries(
   return found;
 }
 
+export function resolveAdbEnvCandidates(env: NodeJS.ProcessEnv): string[] {
+  return [
+    env.ADB_PATH?.trim(),
+    env.ANYSCREENDIVE_ADB_PATH?.trim(),
+    env.ANDROID_ADB_BIN?.trim(),
+    env.ADB_BIN?.trim(),
+  ].filter((value): value is string => Boolean(value));
+}
+
 export async function detectRuntimes(opts: {
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
@@ -221,8 +230,7 @@ export async function detectRuntimes(opts: {
     ], !isWin),
     findFirst([env.FFMPEG_BIN?.trim(), ...fromPath([exe("ffmpeg")], env, platform)], !isWin),
     findFirst([
-      env.ANDROID_ADB_BIN?.trim(),
-      env.ADB_BIN?.trim(),
+      ...resolveAdbEnvCandidates(env),
       sdk ? join(sdk, "platform-tools", exe("adb")) : null,
       platform === "darwin" ? join(homeDir, "Library", "Android", "sdk", "platform-tools", "adb") : null,
       ...fromPath([exe("adb")], env, platform),

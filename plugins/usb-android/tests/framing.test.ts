@@ -14,6 +14,8 @@ import {
 import { AndroidKeyCode, AndroidKeyEventMeta, ScrcpyControlMessageSerializer } from "@yume-chan/scrcpy";
 import {
   ANDROID_KEYCODE_APP_SWITCH,
+  SCRCPY_DEVICE_MSG_TYPE,
+  ScrcpyDeviceMessageParser,
   ScrcpyStreamNormalizer,
   buildScrcpyServerArgs,
   computeScrollSegment,
@@ -306,4 +308,34 @@ test("segmentAsciiTextInput splits ASCII newlines/tabs into injectText and key s
   ]);
   assert.equal(segmentAsciiTextInput("hello 中文\nline2"), null);
   assert.equal(segmentAsciiTextInput("lone\rcarriage"), null);
+});
+
+test("ScrcpyDeviceMessageParser handles fragmented UTF-8 clipboard, ack sequence, UHID skip, and bounds", () => {
+  const parser = new ScrcpyDeviceMessageParser({ maxClipboardBytes: 10, maxBufferBytes: 128 });
+  const textBytes = new TextEncoder().encode("你好世界A"); // 13 bytes: 4*3 + 1
+  const clip = new Uint8Array(5 + textBytes.byteLength);
+  clip[0] = SCRCPY_DEVICE_MSG_TYPE.CLIPBOARD;
+  new DataView(clip.buffer).setUint32(1, textBytes.byteLength, false);
+  clip.set(textBytes, 5);
+
+  const ack = new Uint8Array(9);
+  ack[0] = SCRCPY_DEVICE_MSG_TYPE.ACK_CLIPBOARD;
+  new DataView(ack.buffer).setBigUint64(1, 0x0102030405060708n, false);
+
+  const uhid = new Uint8Array([SCRCPY_DEVICE_MSG_TYPE.UHID_OUTPUT, 0, 1, 0, 2, 0xaa, 0xbb]);
+  const stream = new Uint8Array([...clip, ...ack, ...uhid]);
+
+  // Feed in 3-byte fragmented TCP chunks across headers, UTF-8 characters, and message boundaries.
+  const messages = [];
+  for (let i = 0; i < stream.byteLength; i += 3) {
+    messages.push(...parser.append(stream.subarray(i, i + 3)));
+  }
+  assert.deepEqual(messages, [
+    { type: "clipboard", text: "你好世", byteLength: 9, truncated: true },
+    { type: "ack_clipboard", sequence: 0x0102030405060708n },
+    { type: "uhid_output", id: 1, size: 2 },
+  ]);
+
+  assert.throws(() => parser.append(new Uint8Array(200)), RangeError);
+  assert.throws(() => parser.append(new Uint8Array([99, 0])), RangeError);
 });

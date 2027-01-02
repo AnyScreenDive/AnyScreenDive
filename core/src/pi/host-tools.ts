@@ -9,7 +9,9 @@ import path from "node:path";
 import {
   AskUserRequestSchema,
   DeviceInputEventSchema,
+  resolveAppDescriptor,
   toJsonSchema,
+  type AppPlatform,
   type GenerationId,
 } from "@anyscreendive/protocol";
 import { z } from "zod";
@@ -90,7 +92,10 @@ export const RunSkydiveCaseParamsSchema = z
     appendToRunId: RunId.optional().describe("Continue an existing run in the same turn across an external tool call."),
     segmentLabel: z.string().optional(),
     completedSetupTools: z.array(z.string().trim().min(1)).optional().describe("Setup tool names already completed or intentionally skipped."),
-    targetPackage: z.string().trim().min(1).optional().describe("Optional target package identifier."),
+    targetPackage: z.string().trim().optional().describe("Optional target package identifier (empty string for whole-device sessions)."),
+    targetApp: z.string().trim().optional().describe("Optional target app ID, alias, or package resolved via appCatalog."),
+    involvedApps: z.array(z.string().trim().min(1)).optional().describe("Optional app IDs, aliases, or packages involved in a multi-app workflow."),
+    preOpenApp: z.boolean().optional().describe("Whether to pre-open targetPackage before starting the run."),
     appMode: z.string().trim().min(1).optional().describe("Optional execution mode."),
   })
   .refine((input) => !(input.retryOfRunId && input.appendToRunId), "Choose retry or continuation");
@@ -128,6 +133,37 @@ const BROWSER_TAB_ACTIONS = new Set([
 function isWebDeviceContext(ctx: Pick<HostToolsContext, "platform">): boolean {
   const platform = ctx.platform.trim().toLowerCase();
   return platform === "web" || platform === "browser";
+}
+
+function toAppPlatform(raw: string): AppPlatform {
+  const p = raw.trim().toLowerCase();
+  if (p === "web" || p === "browser") return "web";
+  if (p === "ios") return "ios";
+  if (p === "harmony" || p === "harmonyos") return "harmony";
+  if (p === "desktop" || p === "linux" || p === "darwin" || p === "macos" || p === "win32" || p === "windows" || p === "vnc") {
+    return "desktop";
+  }
+  return "android";
+}
+
+function resolveAppArgs(
+  args: Record<string, unknown>,
+  ctx: Pick<HostToolsContext, "appCatalog" | "platform">,
+): Record<string, unknown> {
+  const rawQuery =
+    typeof args.packageName === "string" && args.packageName.trim()
+      ? args.packageName
+      : typeof args.package === "string" && args.package.trim()
+        ? args.package
+        : typeof args.appId === "string" && args.appId.trim()
+          ? args.appId
+          : typeof args.app === "string" && args.app.trim()
+            ? args.app
+            : null;
+  if (!rawQuery) return args;
+  const { app: _app, appId: _appId, package: _pkg, ...rest } = args;
+  const resolved = resolveAppDescriptor(ctx.appCatalog, rawQuery, toAppPlatform(ctx.platform));
+  return { ...rest, packageName: resolved.packageName };
 }
 
 function formatBoundedToolText(text: string, details: Record<string, unknown>): string {
@@ -298,12 +334,44 @@ export function createHostTools(
           cardTimer.unref?.();
         }
       };
+      const appPlatform = toAppPlatform(ctx.platform);
+      const {
+        targetPackage: rawTargetPackage,
+        targetApp: rawTargetApp,
+        involvedApps: rawInvolvedApps,
+        preOpenApp,
+        ...restRunOptions
+      } = runOptions;
+      const resolvedTargetPackage =
+        rawTargetPackage !== undefined
+          ? rawTargetPackage === ""
+            ? ""
+            : resolveAppDescriptor(ctx.appCatalog, rawTargetPackage, appPlatform).packageName
+          : rawTargetApp?.trim()
+            ? resolveAppDescriptor(ctx.appCatalog, rawTargetApp, appPlatform).packageName
+            : undefined;
+      const resolvedInvolvedApps = rawInvolvedApps?.length
+        ? [
+            ...new Set(
+              rawInvolvedApps
+                .map((item) => resolveAppDescriptor(ctx.appCatalog, item, appPlatform).packageName)
+                .filter(Boolean),
+            ),
+          ]
+        : undefined;
+      const resolvedRunOptions = {
+        ...restRunOptions,
+        ...(resolvedTargetPackage !== undefined ? { targetPackage: resolvedTargetPackage } : {}),
+        ...(rawTargetApp !== undefined ? { targetApp: rawTargetApp } : {}),
+        ...(resolvedInvolvedApps?.length ? { involvedApps: resolvedInvolvedApps } : {}),
+        ...(preOpenApp !== undefined ? { preOpenApp } : {}),
+      };
       let result: SkydiveRunResult;
       try {
         result = await ctx.runSkydive(
           {
             ...defaults,
-            ...runOptions,
+            ...resolvedRunOptions,
             prompt,
             ...(targetGeneration !== undefined ? { targetGeneration } : {}),
             ...(effectiveMaxWallSec !== undefined ? { maxWallSec: effectiveMaxWallSec } : {}),
@@ -533,7 +601,8 @@ export function createHostTools(
         if (reply) return reply;
       }
       if (parsed.success && Object.hasOwn(BROWSER_ACTIONS, parsed.data.action)) {
-        const { action, expectedGeneration, ...args } = parsed.data;
+        const { action, expectedGeneration, ...rawArgs } = parsed.data;
+        const args = action === "open_app" || action === "stop_app" ? resolveAppArgs(rawArgs, ctx) : rawArgs;
         let dispatched: Awaited<ReturnType<typeof dispatchDeviceToolWithMeta>>;
         try {
           dispatched = await dispatchDeviceToolWithMeta(ctx, BROWSER_ACTIONS[action]!, args, signal, expectedGeneration);

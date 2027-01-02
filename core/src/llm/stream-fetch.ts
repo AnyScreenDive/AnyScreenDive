@@ -16,35 +16,53 @@ export interface SessionFetchHandle {
   [Symbol.asyncDispose](): Promise<void>;
 }
 
+const sharedAgents = new Map<string, Agent>();
+
+function getSharedAgent(connectTimeout: number, headersTimeout: number, bodyTimeout: number): Agent {
+  const key = `${connectTimeout}:${headersTimeout}:${bodyTimeout}`;
+  let agent = sharedAgents.get(key);
+  if (!agent) {
+    agent = new Agent({
+      connectTimeout,
+      headersTimeout,
+      bodyTimeout,
+      keepAliveTimeout: 30_000,
+      keepAliveMaxTimeout: 60_000,
+    });
+    sharedAgents.set(key, agent);
+  }
+  return agent;
+}
+
 /**
- * Creates dedicated bounded-timeout `undici` dispatchers + bound `fetch`:
- * loopback targets bypass proxies via `directAgent`, remote targets honor
- * `HTTP(S)_PROXY`/`NO_PROXY` with bounded connect/headers/body timeouts.
+ * Creates bounded-timeout `undici` dispatchers + bound `fetch`, reusing shared keep-alive
+ * `Agent` pools for direct/non-proxied traffic while honoring `HTTP(S)_PROXY`/`NO_PROXY`.
  * Never mutates `globalThis.fetch`.
  */
 export function createSessionFetch(opts: SessionFetchOptions = {}): SessionFetchHandle {
   const env = opts.env ?? process.env;
-  const directAgent = new Agent({
-    connectTimeout: opts.connectTimeoutMs ?? 10_000,
-    headersTimeout: opts.headersTimeoutMs ?? 60_000,
-    bodyTimeout: opts.bodyTimeoutMs ?? 120_000,
-  });
+  const directAgent = getSharedAgent(
+    opts.connectTimeoutMs ?? 10_000,
+    opts.headersTimeoutMs ?? 60_000,
+    opts.bodyTimeoutMs ?? 120_000,
+  );
   const httpProxy = env.HTTP_PROXY ?? env.http_proxy ?? "";
   const httpsProxy = env.HTTPS_PROXY ?? env.https_proxy ?? "";
-  const remoteTimeouts = {
-    connectTimeout: opts.connectTimeoutMs ?? 15_000,
-    headersTimeout: opts.headersTimeoutMs ?? 60_000,
-    bodyTimeout: opts.bodyTimeoutMs ?? 60_000,
-  };
-  const remoteAgent: Dispatcher =
+  const remoteConnect = opts.connectTimeoutMs ?? 15_000;
+  const remoteHeaders = opts.headersTimeoutMs ?? 60_000;
+  const remoteBody = opts.bodyTimeoutMs ?? 60_000;
+  const ownedProxyAgent =
     httpProxy || httpsProxy
       ? new EnvHttpProxyAgent({
           ...(httpProxy ? { httpProxy } : {}),
           ...(httpsProxy ? { httpsProxy } : {}),
           noProxy: normalizeNoProxyForNode(env.NO_PROXY ?? env.no_proxy ?? ""),
-          ...remoteTimeouts,
+          connectTimeout: remoteConnect,
+          headersTimeout: remoteHeaders,
+          bodyTimeout: remoteBody,
         })
-      : new Agent(remoteTimeouts);
+      : null;
+  const remoteAgent: Dispatcher = ownedProxyAgent ?? getSharedAgent(remoteConnect, remoteHeaders, remoteBody);
 
   const boundFetch: typeof globalThis.fetch = async (input, init) => {
     const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -58,7 +76,7 @@ export function createSessionFetch(opts: SessionFetchOptions = {}): SessionFetch
   };
 
   const dispose = async () => {
-    await Promise.allSettled([directAgent.close(), remoteAgent.close()]);
+    if (ownedProxyAgent) await ownedProxyAgent.close().catch(() => {});
   };
   return {
     fetch: boundFetch,

@@ -195,6 +195,10 @@ test("SessionController hydrateProjection restores pendingQuestion and emitAgUiS
       updatedAtMs: Date.now(),
     });
     const reg = new SessionRegistry({ maxSessions: 2, idleTtlMs: 60_000 });
+    const fresh = reg.getOrCreate({ ...makeSessionOpts("s-resume"), sessionDir: dir, isNewSession: true });
+    await fresh.hydrateProjection({ isNewSession: true });
+    assert.equal(fresh.pendingQuestion, null);
+    await reg.remove("s-resume");
     const ctrl = reg.getOrCreate({ ...makeSessionOpts("s-resume"), sessionDir: dir });
     await ctrl.hydrateProjection();
     assert.equal(ctrl.pendingQuestion?.requestId, "req-1");

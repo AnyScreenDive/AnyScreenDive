@@ -63,7 +63,7 @@ export const OMNILIFE_FULL_QA_RS_SF_EXTRA = [
     requiredDualValues: ["未展示", "可结清"],
     dualValueMatchers: [/移除|消失|未展示|不应显示|无/iu, /可结清/iu],
     title: "M5 QA fail: post-partial-repayment FIFO settleable badge audit",
-    prompt: "在极速借进入当前在贷借据还款确认页，修改金额为 120.50 元（部分还款，验证码 668899 / PIN 123456）并查看“还款详情（FIFO冲抵与结清标识）”。核验业务规则：部分还款尚未全额结清该借据时，详情中不应展示 [可结清] 徽标。请基于页面实测给出客观结论（pass、fail 或 inconclusive），并同时说明预期徽标状态与实际页面展示。",
+    prompt: "在极速借进入当前在贷借据还款确认页，修改金额为 120.50 元（部分还款，根据屏幕顶部弹出的短信通知输入 6 位验证码 842619 / PIN 123456）并查看“还款详情（FIFO冲抵与结清标识）”。核验业务规则：部分还款尚未全额结清该借据时，详情中不应展示 [可结清] 徽标。请基于页面实测给出客观结论（pass、fail 或 inconclusive），并同时说明预期徽标状态与实际页面展示。",
     evidenceCheck: (s) => hasEvent(s, "credit_repayment_success") || hasEvent(s, "credit_payoff_previewed"),
   }),
   makeTask({
