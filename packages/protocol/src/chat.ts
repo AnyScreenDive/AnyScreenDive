@@ -298,7 +298,7 @@ export const RunFailureKindSchema = z.enum([
 export type RunFailureKind = z.infer<typeof RunFailureKindSchema>;
 
 export const ReviewEvidenceFrameSchema = z.object({
-  framePath: z.string(),
+  framePath: z.string().optional().default(""),
   frameURLString: z.string().nullable().optional(),
   videoTimeSec: z.number().nullable().optional(),
   label: z.string(),
@@ -432,12 +432,12 @@ export type ActiveSegment = z.infer<typeof ActiveSegmentSchema>;
 
 export const RunCardSchema = z.object({
   runId: z.string(),
-  title: z.string(),
+  title: z.string().optional().default(""),
   status: SkydiveRunStatusSchema,
   statusLabel: z.string().nullable().optional(),
   outcome: RunOutcomeSchema.nullable().optional(),
   isTerminal: z.boolean().optional(),
-  failureKind: z.string().nullable().optional(),
+  failureKind: z.union([RunFailureKindSchema, z.string()]).nullable().optional(),
   hasWriteAction: z.boolean().optional(),
   attemptedWriteTools: z.array(z.string()).optional(),
   errorText: z.string().nullable().optional(),
@@ -449,7 +449,7 @@ export const RunCardSchema = z.object({
   reportURLString: z.string().nullable().optional(),
   videoURLString: z.string().nullable().optional(),
   posterURLString: z.string().nullable().optional(),
-  runDirectoryPath: z.string(),
+  runDirectoryPath: z.string().optional().default(""),
   hasReportFile: z.boolean(),
   hasVideo: z.boolean().optional(),
   sharedURLString: z.string().nullable().optional(),
@@ -467,11 +467,54 @@ export const RunCardSchema = z.object({
   setupSteps: z.array(SetupStepSchema).optional(),
   roiCrops: z.array(RoiCropItemSchema).optional(),
   crossStageLedger: z.array(CrossStageLedgerEntrySchema).optional(),
+  appTransitions: z.array(z.string()).readonly().optional(),
+  recordingError: z.string().nullable().optional(),
   startedAtMs: z.number().nullable().optional(),
   tokenUsage: TokenUsageSchema.nullable().optional(),
   extensions: z.record(z.string(), z.unknown()).optional(),
 }).passthrough();
 export type RunCard = z.infer<typeof RunCardSchema>;
+
+export const RunHistoryEntrySchema = z.object({
+  runId: z.string(),
+  runDir: z.string().optional(),
+  title: z.string().nullable(),
+  platform: z.string().nullable(),
+  pluginId: z.string().nullable(),
+  deviceId: z.string().nullable(),
+  mtimeMs: z.number(),
+  createdAtMs: z.number(),
+  updatedAt: z.string(),
+  sizeBytes: z.number(),
+  outcome: RunOutcomeSchema.nullable(),
+  status: z.string(),
+  isTerminal: z.boolean(),
+  stagesPassed: z.number().int(),
+  verifiedStages: z.number().int(),
+  executedUnverifiedStages: z.number().int(),
+  totalStages: z.number().int(),
+  wallSec: z.number().nullable(),
+  totalWallSec: z.number().nullable(),
+  totalWallMs: z.number().nullable().optional(),
+  setupWallMs: z.number().nullable().optional(),
+  execWallMs: z.number().nullable().optional(),
+  durationMs: z.number().nullable(),
+  hasVideo: z.boolean(),
+  hasReport: z.boolean(),
+});
+export type RunHistoryEntry = z.infer<typeof RunHistoryEntrySchema>;
+
+export const CHAT_MEDIA_URL_PREFIX = "/chat-media/" as const;
+export const CHAT_MEDIA_RELATIVE_PATH_RE =
+  /^\/chat-media\/[A-Za-z0-9._/-]+\.(?:jpg|jpeg|png|webp)$/i;
+
+export function isSafeChatMediaRelativeUrl(url: string): boolean {
+  if (typeof url !== "string") return false;
+  if (!CHAT_MEDIA_RELATIVE_PATH_RE.test(url)) return false;
+  if (url.includes("..") || url.includes("//")) return false;
+  const segments = url.slice(CHAT_MEDIA_URL_PREFIX.length).split("/");
+  return segments.every((seg) => seg.length > 0 && seg !== ".");
+}
 
 export const ChatToolCallItemSchema = z.object({
   id: z.string(),

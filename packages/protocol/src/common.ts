@@ -145,7 +145,7 @@ export const DENIED_ENV_NAME_RE =
   /^(?:AWS_|GITHUB_|GH_|GITLAB_|NPM_|DOCKER_|KUBE|SSH_|GCP_|GOOGLE_APPLICATION_CREDENTIALS|AZURE_CLIENT_|STRIPE_|SLACK_|DATABASE_|PGPASSWORD|MYSQL_|REDIS_|HOME$|PATH$|USER$|SHELL$|TOKEN$)/;
 export const ALLOWED_ENV_NAME_PREFIX_RE =
   /^(?:ANYSCREENDIVE_|ASD_|OPENAI_|ANTHROPIC_|DEEPSEEK_|OLLAMA_|GEMINI_|GOOGLE_|OPENROUTER_|AZURE_OPENAI_|LLM_|VNC_)/;
-export const ALLOWED_ENV_NAME_SUFFIX_RE = /(?:_API_KEY|_VNC_PASSWORD|_PASSWORD)$/;
+export const ALLOWED_ENV_NAME_SUFFIX_RE = /(?:_API_KEY|_PASSWORD)$/;
 
 export function isSafeSecretEnvName(name: string): boolean {
   if (!SAFE_ENV_NAME_SYNTAX_RE.test(name)) return false;
@@ -157,7 +157,7 @@ export const SafeSecretEnvNameSchema = z
   .string()
   .refine(
     isSafeSecretEnvName,
-    "Environment variable name must match safe LLM/VNC/ASD naming rules and must not reference host credentials",
+    "Environment variable name must match safe secret naming rules (e.g. *_API_KEY, *_PASSWORD) and must not reference host credentials",
   );
 
 export const HttpUrlSchema = z
