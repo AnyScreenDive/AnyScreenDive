@@ -52,6 +52,7 @@ export {
 
 export interface SkydiveStageState extends StageItem {
   errorText: string | null;
+  execObservation?: string | null;
   finalReflection?: string | null;
 }
 
@@ -231,8 +232,14 @@ export function createEmptyStage(index: number, act = "", mode = "s1"): SkydiveS
     ckptTimeSec: null,
     tEndSec: null,
     errorText: null,
+    execObservation: null,
     finalReflection: null,
   };
+}
+
+function parseExecObservation(raw: Record<string, unknown>): string | null {
+  const value = raw.exec_observation ?? raw.execObservation;
+  return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
 function parseFinalReflection(raw: Record<string, unknown>): string | null {
@@ -506,6 +513,8 @@ export function applySkydiveSummarySnapshot(
       if (segmentIndex !== null) stage.segmentIndex = segmentIndex;
       const segmentLabel = asStr(rec.segment_label ?? rec.segmentLabel).trim();
       if (segmentLabel) stage.segmentLabel = segmentLabel;
+      const execObservation = parseExecObservation(rec);
+      if (execObservation) stage.execObservation = execObservation;
       const finalReflection = parseFinalReflection(rec);
       if (finalReflection) stage.finalReflection = finalReflection;
       if (rec.error) stage.errorText = asStr(rec.error).trim();
@@ -806,6 +815,8 @@ export function applySkydiveEvent(
       if (segmentIndex !== null) st.segmentIndex = segmentIndex;
       const segmentLabel = asStr(event.segment_label ?? event.segmentLabel).trim();
       if (segmentLabel) st.segmentLabel = segmentLabel;
+      const execObservation = parseExecObservation(event);
+      if (execObservation) st.execObservation = execObservation;
       const finalReflection = parseFinalReflection(event);
       if (finalReflection) st.finalReflection = finalReflection;
       if (event.error) st.errorText = asStr(event.error).trim();

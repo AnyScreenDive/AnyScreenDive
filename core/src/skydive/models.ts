@@ -228,6 +228,7 @@ function parseSummaryStages(raw: unknown, runDir: string): StageItem[] {
     const verificationState =
       parseVerificationState(rec.verification_state ?? rec.verificationState) ??
       deriveVerificationState({ auditPassed, auditVerdict, stageStatus });
+    const execObservation = asStr(rec.exec_observation ?? rec.execObservation);
     const finalReflection = asStr(
       rec.final_reflection ?? rec.finalReflection ?? rec.final_note ?? rec.finalNote,
     );
@@ -279,6 +280,7 @@ function parseSummaryStages(raw: unknown, runDir: string): StageItem[] {
       tStartSec: finiteNum(rec.video_start_ms) !== null ? finiteNum(rec.video_start_ms)! / 1000 : null,
       ckptTimeSec: finiteNum(rec.video_end_ms) !== null ? finiteNum(rec.video_end_ms)! / 1000 : null,
       tEndSec: finiteNum(rec.video_end_ms) !== null ? finiteNum(rec.video_end_ms)! / 1000 : null,
+      execObservation: execObservation ?? null,
       finalReflection: finalReflection ?? null,
     };
     return [stage];

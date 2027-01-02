@@ -5,6 +5,7 @@ import { resolveRuntimeIdentity } from "../src/config/identity.ts";
 import { resolveRepoRoot } from "../src/config/paths.ts";
 import { resolvePiModelConfig, resolveSkydiveModelConfig } from "../src/config/settings.ts";
 import { resolveLlmEndpoint } from "../src/llm/registry.ts";
+import { applyPiStreamRequestBounds, createBoundedAttemptFetch, resolvePiStreamRequestBounds } from "../src/llm/stream-fetch.ts";
 import { extractJsonObject } from "../src/llm/structured-llm.ts";
 import {
   captureNetworkInterfaceSnapshot,
@@ -168,4 +169,30 @@ test("Ollama normalizes bare origin to /v1 and endpoint overrides isolate secret
   const sky = resolveSkydiveModelConfig(settings);
   assert.equal(sky.apiKey, "sk-default-secret");
   assert.deepEqual(sky.headers, { "X-Tenant": "base", "X-Mode": "audit" });
+});
+
+test("Pi stream request bounds cap timeouts/retries by deadline and abort hanging attempts", async () => {
+  const now = 1_000_000;
+  assert.deepEqual(resolvePiStreamRequestBounds(null, now), { timeoutMs: 45_000, maxRetries: 1, maxRetryDelayMs: 3_000 });
+  assert.deepEqual(resolvePiStreamRequestBounds(now + 120_000, now), { timeoutMs: 45_000, maxRetries: 1, maxRetryDelayMs: 3_000 });
+  assert.deepEqual(resolvePiStreamRequestBounds(now + 25_000, now), { timeoutMs: 23_000, maxRetries: 1, maxRetryDelayMs: 2_500 });
+  assert.deepEqual(resolvePiStreamRequestBounds(now + 15_000, now), { timeoutMs: 13_000, maxRetries: 0, maxRetryDelayMs: 1_500 });
+  assert.deepEqual(resolvePiStreamRequestBounds(now + 5_000, now), { timeoutMs: 5_000, maxRetries: 0, maxRetryDelayMs: 500 });
+  assert.deepEqual(resolvePiStreamRequestBounds(now - 500, now), { timeoutMs: 1_000, maxRetries: 0, maxRetryDelayMs: 250 });
+
+  const baseFetch: typeof fetch = (_url, init) => new Promise((_res, rej) => {
+    const onAbort = () => rej(init?.signal?.reason ?? new Error("aborted"));
+    if (init?.signal?.aborted) onAbort();
+    else init?.signal?.addEventListener("abort", onAbort, { once: true });
+  });
+  const loose = applyPiStreamRequestBounds({ timeoutMs: 300_000, maxRetries: 3, maxRetryDelayMs: 60_000 }, baseFetch, now + 15_000, now);
+  assert.deepEqual({ timeoutMs: loose.timeoutMs, maxRetries: loose.maxRetries, maxRetryDelayMs: loose.maxRetryDelayMs }, { timeoutMs: 13_000, maxRetries: 0, maxRetryDelayMs: 1_500 });
+  const tight = applyPiStreamRequestBounds({ timeoutMs: 8_000.9, maxRetries: 0, maxRetryDelayMs: 0 }, baseFetch, now + 120_000, now);
+  assert.deepEqual({ timeoutMs: tight.timeoutMs, maxRetries: tight.maxRetries, maxRetryDelayMs: tight.maxRetryDelayMs }, { timeoutMs: 8_000, maxRetries: 0, maxRetryDelayMs: 3_000 });
+
+  await assert.rejects(() => createBoundedAttemptFetch(baseFetch, 25)("http://127.0.0.1/hang"), (err: unknown) => (err as Error)?.name === "TimeoutError");
+  const caller = new AbortController();
+  const pending = createBoundedAttemptFetch(baseFetch, 5_000)("http://127.0.0.1/cancel", { signal: caller.signal });
+  caller.abort(new Error("caller-cancelled"));
+  await assert.rejects(() => pending, /caller-cancelled/);
 });

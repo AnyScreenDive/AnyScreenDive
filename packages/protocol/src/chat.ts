@@ -243,6 +243,7 @@ export const StageItemSchema = z.object({
   auditObserved: z.string().nullable().optional(),
   auditNeedsReview: z.boolean().nullable().optional(),
   auditReviewReason: z.string().nullable().optional(),
+  execObservation: z.string().nullable().optional(),
   finalReflection: z.string().nullable().optional(),
   verificationState: z
     .enum(["audited_pass", "audited_fail", "audited_inconclusive", "executed_unverified"])

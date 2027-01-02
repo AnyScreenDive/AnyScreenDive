@@ -629,6 +629,7 @@ def build_canonical_run_card(run_dir: str | Path, *, status_override: str | None
         obs = str(am.get("observed") or out.get("audit_observed") or "").strip() or None
         stage_status = "skipped" if (is_sup and not has_aud) else (eff_cls if rev else _STAGE_STATUS_ALIASES.get(raw_st, raw_st or None))
         final_reflection = str(out.get("final_reflection") or out.get("finalReflection") or "").strip() or None
+        exec_observation = str(out.get("exec_observation") or out.get("execObservation") or "").strip() or None
         stage_doc: dict[str, Any] = {
             "index": si, "mode": str(ps.get("mode") or "vision"), "act": str(out.get("goal") or ps.get("action") or ps.get("goal") or f"Stage {si}"),
             "assertText": str(ps.get("assert") or ps.get("assert_spec") or "") or None, "execDone": bool(out) or bool(rev),
@@ -639,6 +640,7 @@ def build_canonical_run_card(run_dir: str | Path, *, status_override: str | None
             "auditObserved": obs,
             **({"verificationState": vs} if vs else {}),
             **({"finalReflection": final_reflection} if final_reflection else {}),
+            **({"execObservation": exec_observation} if exec_observation else {}),
             "auditNeedsReview": nr, "auditReviewReason": str(am.get("review_reason") or "") or None if nr else None,
             "frameRelativePath": ckpt, "frameURLString": ckpt, "framePaths": fps,
             "subActions": [str(s) for s in (ps.get("sub_actions") or ()) if str(s).strip()], "keyPoints": kps, "roiCrops": _norm_roi(aud.get("roi_crops"), si),

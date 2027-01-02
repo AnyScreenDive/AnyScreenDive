@@ -6,6 +6,16 @@ export const MAX_SKYDIVE_SUMMARY_BYTES = 12_000;
 const MAX_LEDGER_SUMMARY_ENTRIES = 256;
 const MAX_LEDGER_KEY_CHARS = 80;
 const MAX_LEDGER_VALUE_CHARS = 256;
+const FAILED_STAGE_TOKENS = new Set([
+  "fail",
+  "failed",
+  "error",
+  "impossible",
+  "inconclusive",
+  "max_steps",
+  "timeout",
+  "interrupted",
+]);
 export const SKYDIVE_SUMMARY_NOTE =
   "Verdicts, observed evidence, frames, and ledger are above and in the RunCard; use read (not bash) on extra frames or summary.json.";
 
@@ -64,10 +74,194 @@ function dedupeLedgerEntries(rawEntries: readonly unknown[]): unknown[] {
   return kept.map((entry) => entry.raw);
 }
 
-export function formatSkydiveResultSummary(
+function deriveRetryStageMetrics(
+  stages: readonly unknown[],
+  fallbackPassed: number,
+  fallbackTotal: number,
+  explicitPassed: number | null,
+  explicitTotal: number | null,
+  explicitVerified: number | null,
+  explicitUnverified: number | null,
+): { passed: number; total: number; verified: number | null; unverified: number | null } {
+  const active = stages
+    .map((raw) => asRec(raw))
+    .filter((st): st is Record<string, unknown> => st !== null && st.superseded !== true && st.status !== "pending");
+  const verified =
+    explicitVerified ??
+    (active.length > 0 ? active.filter((st) => st.verificationState === "audited_pass").length : null);
+  const unverified =
+    explicitUnverified ??
+    (active.length > 0 ? active.filter((st) => st.verificationState === "executed_unverified").length : null);
+  const derivedPassed = active.filter(
+    (st) => st.verificationState === "audited_pass" || (st.verificationState === "executed_unverified" && st.status === "pass"),
+  ).length;
+  return {
+    passed: explicitPassed ?? (active.length > 0 ? derivedPassed : fallbackPassed),
+    total: explicitTotal ?? (active.length > 0 ? active.length : fallbackTotal),
+    verified,
+    unverified,
+  };
+}
+
+export function summarizePiStageCounts(
+  stages: readonly Record<string, unknown>[],
+  rawPassed: number,
+  rawTotal: number,
+): { verifiedStages: number; executedUnverifiedStages: number; stagesPassed: number; totalStages: number } {
+  const active = stages.filter((st) => st.superseded !== true && st.status !== "pending");
+  const verifiedStages = active.filter((st) => st.verificationState === "audited_pass").length;
+  const executedUnverifiedStages = active.filter((st) => st.verificationState === "executed_unverified").length;
+  const effectivePassed = active.filter(
+    (st) => st.verificationState === "audited_pass" || (st.verificationState === "executed_unverified" && st.status === "pass"),
+  ).length;
+  return {
+    verifiedStages,
+    executedUnverifiedStages,
+    stagesPassed: active.length > 0 ? Math.max(verifiedStages, Math.min(rawPassed, effectivePassed)) : rawPassed,
+    totalStages: rawTotal || active.length,
+  };
+}
+
+export function deriveRunVerificationState(
+  outcome: string,
+  stages: readonly unknown[],
+  unverifiedCount: number | null = null,
+): string {
+  const active = stages
+    .map((raw) => asRec(raw))
+    .filter((st): st is Record<string, unknown> => st !== null && st.superseded !== true && st.status !== "pending");
+  if (outcome === "pass") {
+    const hasUnverified =
+      (unverifiedCount !== null && unverifiedCount > 0) ||
+      active.some((st) => st.verificationState === "executed_unverified");
+    return hasUnverified ? "executed_unverified" : "audited_pass";
+  }
+  if (outcome === "fail") {
+    return active.some((st) => st.verificationState === "audited_fail") ? "audited_fail" : "executed_unverified";
+  }
+  return active.some((st) => st.verificationState === "audited_inconclusive")
+    ? "audited_inconclusive"
+    : "executed_unverified";
+}
+
+export function buildRetrySummaryFields(
+  retry: {
+    readonly retryRunId: string;
+    readonly retryOutcome: string;
+    readonly retryStatus: string;
+    readonly retryFailureKind: string | null;
+    readonly retryStagesPassed: number;
+    readonly retryTotalStages: number;
+    readonly retryInconclusiveCount: number;
+    readonly retryWallSec: number;
+    readonly retryTotalWallSec: number | null;
+    readonly retryError: string | null;
+    readonly retryRunDirectoryPath: string;
+  },
+  retryStages: readonly Record<string, unknown>[],
+  paths: { readonly summaryJsonPath?: string; readonly framesDir?: string } = {},
+): Record<string, unknown> {
+  const counts = summarizePiStageCounts(retryStages, retry.retryStagesPassed, retry.retryTotalStages);
+  const retryDir = retry.retryRunDirectoryPath.trim();
+  const retryError = retry.retryError?.trim() ? capText(retry.retryError.trim(), 300) : null;
+  return {
+    retryRunId: retry.retryRunId,
+    retryOutcome: retry.retryOutcome,
+    retryStatus: retry.retryStatus,
+    ...(retry.retryFailureKind ? { retryFailureKind: retry.retryFailureKind } : {}),
+    retryStagesPassed: counts.stagesPassed,
+    retryTotalStages: counts.totalStages,
+    ...(counts.verifiedStages > 0 || counts.executedUnverifiedStages > 0
+      ? { retryVerifiedStages: counts.verifiedStages, retryExecutedUnverifiedStages: counts.executedUnverifiedStages }
+      : {}),
+    retryInconclusiveCount: retry.retryInconclusiveCount,
+    retryWallSec: retry.retryWallSec,
+    ...(retry.retryTotalWallSec !== null ? { retryTotalWallSec: retry.retryTotalWallSec } : {}),
+    ...(retryDir ? { retryRunDirectoryPath: retryDir } : {}),
+    ...(paths.summaryJsonPath ? { retrySummaryJsonPath: paths.summaryJsonPath } : {}),
+    ...(paths.framesDir ? { retryFramesDir: paths.framesDir } : {}),
+    ...(retryError ? { retryError } : {}),
+    ...(retryStages.length ? { retryStages } : {}),
+  };
+}
+
+/**
+ * Projects executed retry metadata onto a Skydive summary payload while preserving backwards-compatible
+ * `runId` and `retry*` fields. When the parent run had 0 stages and the retry executed real stages,
+ * promotes retry status/outcome/progress/paths/stages so Pi sees the real attempt instead of stale 0/0.
+ */
+export function projectSkydiveRetrySummaryPayload(
   payload: Record<string, unknown>,
+): Record<string, unknown> {
+  const retryRunId = nonEmpty(payload.retryRunId);
+  if (!retryRunId) return payload;
+  const parentRunId = nonEmpty(payload.parentRunId) ?? nonEmpty(payload.runId);
+  const parentTotal = typeof payload.totalStages === "number" ? payload.totalStages : 0;
+  const retryStagesArr = Array.isArray(payload.retryStages) ? payload.retryStages : [];
+  const metrics = deriveRetryStageMetrics(
+    retryStagesArr,
+    typeof payload.stagesPassed === "number" ? payload.stagesPassed : 0,
+    parentTotal,
+    typeof payload.retryStagesPassed === "number" ? payload.retryStagesPassed : null,
+    typeof payload.retryTotalStages === "number" ? payload.retryTotalStages : null,
+    typeof payload.retryVerifiedStages === "number" ? payload.retryVerifiedStages : null,
+    typeof payload.retryExecutedUnverifiedStages === "number" ? payload.retryExecutedUnverifiedStages : null,
+  );
+  const retryDir = nonEmpty(payload.retryRunDirectoryPath);
+  const retryDirTrimmed = retryDir ? retryDir.replace(/[\\/]+$/, "") : null;
+  const retrySummaryJsonPath =
+    nonEmpty(payload.retrySummaryJsonPath) ?? (retryDirTrimmed ? `${retryDirTrimmed}/summary.json` : null);
+  const retryFramesDir =
+    nonEmpty(payload.retryFramesDir) ?? (retryDirTrimmed ? `${retryDirTrimmed}/frames` : null);
+  const base: Record<string, unknown> = {
+    ...payload,
+    ...(parentRunId ? { parentRunId } : {}),
+    ...(retrySummaryJsonPath && payload.retrySummaryJsonPath === undefined ? { retrySummaryJsonPath } : {}),
+    ...(retryFramesDir && payload.retryFramesDir === undefined ? { retryFramesDir } : {}),
+  };
+  if (parentTotal !== 0 || metrics.total <= 0) return base;
+
+  const retryStatus = nonEmpty(payload.retryStatus) ?? nonEmpty(payload.retryOutcome) ?? String(payload.status ?? "unknown");
+  const retryOutcome = nonEmpty(payload.retryOutcome) ?? retryStatus;
+  const retryFailedStages = retryStagesArr
+    .filter((raw) => {
+      const st = asRec(raw);
+      return st !== null && FAILED_STAGE_TOKENS.has(String(st.outcome ?? st.status ?? ""));
+    })
+    .slice(0, 8);
+  const promoted: Record<string, unknown> = {
+    ...base,
+    ok: retryOutcome === "pass" || retryStatus === "passed",
+    status: retryStatus,
+    outcome: retryOutcome,
+    verificationState: deriveRunVerificationState(retryOutcome, retryStagesArr, metrics.unverified),
+    stagesPassed: metrics.passed,
+    totalStages: metrics.total,
+    ...(metrics.verified !== null ? { verifiedStages: metrics.verified } : {}),
+    ...(metrics.unverified !== null ? { executedUnverifiedStages: metrics.unverified } : {}),
+    ...(typeof payload.retryInconclusiveCount === "number" ? { inconclusiveCount: payload.retryInconclusiveCount } : {}),
+    ...(typeof payload.retryWallSec === "number" ? { wallSec: payload.retryWallSec } : {}),
+    ...(retryDir ? { runDirectoryPath: retryDir } : {}),
+    ...(retrySummaryJsonPath ? { summaryJsonPath: retrySummaryJsonPath } : {}),
+    ...(retryFramesDir ? { framesDir: retryFramesDir } : {}),
+    ...(retryStagesArr.length > 0 ? { stages: retryStagesArr } : {}),
+  };
+  if (typeof payload.retryTotalWallSec === "number") promoted.totalWallSec = payload.retryTotalWallSec;
+  else delete promoted.totalWallSec;
+  if (nonEmpty(payload.retryFailureKind)) promoted.failureKind = nonEmpty(payload.retryFailureKind);
+  else delete promoted.failureKind;
+  if (nonEmpty(payload.retryError)) promoted.error = payload.retryError;
+  else delete promoted.error;
+  if (retryFailedStages.length > 0) promoted.failedStages = retryFailedStages;
+  else delete promoted.failedStages;
+  return promoted;
+}
+
+export function formatSkydiveResultSummary(
+  rawPayload: Record<string, unknown>,
   opts?: SkydiveSummaryOptions,
 ): string {
+  const payload = projectSkydiveRetrySummaryPayload(rawPayload);
   const explicitMax = posInt(opts?.maxBytes);
   const maxBytes = explicitMax ?? MAX_SKYDIVE_SUMMARY_BYTES;
   const fitsBudget = (text: string): boolean => Buffer.byteLength(text, "utf8") <= maxBytes;
@@ -89,7 +283,32 @@ export function formatSkydiveResultSummary(
       ? `, verified=${rawVerified}, unverified=${rawUnverified}`
       : "";
   const writeDetail = payload.hasWriteAction === true ? ", writeAction=true" : "";
-  const header = `Skydive run ${String(payload.runId ?? "")}: ${status} (outcome=${outcome}, stages=${passed}/${total}${stageDetail}${writeDetail})`;
+  const retryRunId = nonEmpty(payload.retryRunId);
+  const header = (() => {
+    if (!retryRunId) {
+      return `Skydive run ${String(payload.runId ?? "")}: ${status} (outcome=${outcome}, stages=${passed}/${total}${stageDetail}${writeDetail})`;
+    }
+    const parentRunId = nonEmpty(payload.parentRunId) ?? String(payload.runId ?? "");
+    const retryStatus = nonEmpty(payload.retryStatus) ?? nonEmpty(payload.retryOutcome) ?? status;
+    const retryOutcome = nonEmpty(payload.retryOutcome) ?? retryStatus;
+    const retryMetrics = deriveRetryStageMetrics(
+      Array.isArray(payload.retryStages) ? payload.retryStages : [],
+      passed,
+      total,
+      typeof payload.retryStagesPassed === "number" ? payload.retryStagesPassed : null,
+      typeof payload.retryTotalStages === "number" ? payload.retryTotalStages : null,
+      typeof payload.retryVerifiedStages === "number" ? payload.retryVerifiedStages : null,
+      typeof payload.retryExecutedUnverifiedStages === "number" ? payload.retryExecutedUnverifiedStages : null,
+    );
+    const retryStageDetail =
+      retryMetrics.verified !== null && retryMetrics.unverified !== null && retryMetrics.unverified > 0
+        ? `, verified=${retryMetrics.verified}, unverified=${retryMetrics.unverified}`
+        : "";
+    const retryWallSec =
+      typeof payload.retryWallSec === "number" && Number.isFinite(payload.retryWallSec) ? payload.retryWallSec : null;
+    const retryWallDetail = retryWallSec !== null ? `, wallSec=${Math.round(retryWallSec * 10) / 10}s` : "";
+    return `Skydive retry ${retryRunId} (parent ${parentRunId}): ${retryStatus} (outcome=${retryOutcome}, stages=${retryMetrics.passed}/${retryMetrics.total}${retryStageDetail}${retryWallDetail}${writeDetail})`;
+  })();
   const runDirectoryPath = nonEmpty(payload.runDirectoryPath);
   const summaryJsonPath =
     nonEmpty(payload.summaryJsonPath) ??
@@ -152,29 +371,35 @@ export function formatSkydiveResultSummary(
   const compact = render(boundedPayload);
   if (fitsBudget(compact)) return compact;
 
+  const cloneStageRec = (raw: unknown): Record<string, unknown> | null => {
+    const rec = asRec(raw);
+    if (!rec) return null;
+    const copy: Record<string, unknown> = { ...rec };
+    if (asRec(rec.frames)) copy.frames = { ...asRec(rec.frames)! };
+    if (Array.isArray(rec.assertions)) {
+      copy.assertions = rec.assertions.map((a) => (asRec(a) ? { ...asRec(a)! } : a));
+    }
+    return copy;
+  };
   const workingStages = Array.isArray(boundedPayload.stages)
-    ? boundedPayload.stages.map((raw) => {
-        const rec = asRec(raw);
-        if (!rec) return null;
-        const copy: Record<string, unknown> = { ...rec };
-        if (Array.isArray(rec.assertions)) {
-          copy.assertions = rec.assertions.map((a) => (asRec(a) ? { ...asRec(a)! } : a));
-        }
-        return copy;
-      }).filter((x): x is Record<string, unknown> => x !== null)
+    ? boundedPayload.stages.map(cloneStageRec).filter((x): x is Record<string, unknown> => x !== null)
     : undefined;
   const workingRetryStages = Array.isArray(boundedPayload.retryStages)
-    ? boundedPayload.retryStages.slice(0, 8).map((raw) => {
-        const rec = asRec(raw);
-        return rec ? { ...rec } : null;
-      }).filter((x): x is Record<string, unknown> => x !== null)
+    ? boundedPayload.retryStages.slice(0, 8).map(cloneStageRec).filter((x): x is Record<string, unknown> => x !== null)
     : undefined;
+  const retryPromoted =
+    Boolean(retryRunId) &&
+    ((Array.isArray(payload.stages) && payload.stages === payload.retryStages) ||
+      (Boolean(nonEmpty(payload.retryRunDirectoryPath)) &&
+        nonEmpty(payload.runDirectoryPath) === nonEmpty(payload.retryRunDirectoryPath)));
 
   const body: Record<string, unknown> = {
     ok: Boolean(boundedPayload.ok),
     status,
     outcome,
+    ...(typeof boundedPayload.verificationState === "string" ? { verificationState: boundedPayload.verificationState } : {}),
     runId: boundedPayload.runId,
+    ...(typeof boundedPayload.parentRunId === "string" ? { parentRunId: boundedPayload.parentRunId } : {}),
     stagesPassed: passed,
     totalStages: total,
     ...(typeof boundedPayload.verifiedStages === "number" ? { verifiedStages: boundedPayload.verifiedStages } : {}),
@@ -202,9 +427,16 @@ export function formatSkydiveResultSummary(
     ...(typeof boundedPayload.retryFailureKind === "string" && boundedPayload.retryFailureKind ? { retryFailureKind: boundedPayload.retryFailureKind } : {}),
     ...(typeof boundedPayload.retryStagesPassed === "number" ? { retryStagesPassed: boundedPayload.retryStagesPassed } : {}),
     ...(typeof boundedPayload.retryTotalStages === "number" ? { retryTotalStages: boundedPayload.retryTotalStages } : {}),
+    ...(typeof boundedPayload.retryVerifiedStages === "number" ? { retryVerifiedStages: boundedPayload.retryVerifiedStages } : {}),
+    ...(typeof boundedPayload.retryExecutedUnverifiedStages === "number"
+      ? { retryExecutedUnverifiedStages: boundedPayload.retryExecutedUnverifiedStages }
+      : {}),
     ...(typeof boundedPayload.retryInconclusiveCount === "number" ? { retryInconclusiveCount: boundedPayload.retryInconclusiveCount } : {}),
     ...(typeof boundedPayload.retryWallSec === "number" ? { retryWallSec: boundedPayload.retryWallSec } : {}),
     ...(typeof boundedPayload.retryTotalWallSec === "number" ? { retryTotalWallSec: boundedPayload.retryTotalWallSec } : {}),
+    ...(typeof boundedPayload.retryRunDirectoryPath === "string" ? { retryRunDirectoryPath: boundedPayload.retryRunDirectoryPath } : {}),
+    ...(typeof boundedPayload.retrySummaryJsonPath === "string" ? { retrySummaryJsonPath: boundedPayload.retrySummaryJsonPath } : {}),
+    ...(typeof boundedPayload.retryFramesDir === "string" ? { retryFramesDir: boundedPayload.retryFramesDir } : {}),
     ...(typeof boundedPayload.retryError === "string" ? { retryError: cap(boundedPayload.retryError, 300, "retryError") } : {}),
     ...(workingRetryStages?.length ? { retryStages: workingRetryStages } : typeof boundedPayload.retryStages === "number" ? { retryStages: boundedPayload.retryStages } : {}),
     ...(boundedPayload.hasVideo !== undefined ? { hasVideo: Boolean(boundedPayload.hasVideo) } : {}),
@@ -226,6 +458,7 @@ export function formatSkydiveResultSummary(
         ...(typeof stage?.verificationState === "string" ? { verificationState: stage.verificationState } : {}),
         ...(typeof stage?.evidenceFrame === "string" ? { evidenceFrame: stage.evidenceFrame } : {}),
         ...(typeof stage?.observed === "string" ? { observed: cap(stage.observed, 240, "stage.observed") } : {}),
+        ...(typeof stage?.execObservation === "string" ? { execObservation: cap(stage.execObservation, 240, "stage.execObservation") } : {}),
       };
     }) } : {}),
     ...(Array.isArray(boundedPayload.reviewStages) && boundedPayload.reviewStages.length > 0 ? { reviewStages: boundedPayload.reviewStages.slice(0, 4) } : {}),
@@ -345,7 +578,7 @@ export function formatSkydiveResultSummary(
   }
   if (fitsBudget(out)) return out;
   for (let i = 0; i < 200 && !fitsBudget(out); i++) {
-    if (!shrinkLongestStageField(["observed"], {
+    if (!shrinkLongestStageField(["observed", "execObservation"], {
       allowDelete: false,
       minLen: 120,
       label: "observed text",
@@ -480,6 +713,9 @@ export function formatSkydiveResultSummary(
       }
       if (typeof st.name === "string" && st.name) compactStage.name = capText(st.name, 80);
       if (typeof st.observed === "string" && st.observed) compactStage.observed = capText(st.observed, 240);
+      if (typeof st.execObservation === "string" && st.execObservation) {
+        compactStage.execObservation = capText(st.execObservation, 240);
+      }
       if (typeof st.finalReflection === "string" && st.finalReflection) {
         compactStage.finalReflection = capText(st.finalReflection, 200);
       }
@@ -507,7 +743,7 @@ export function formatSkydiveResultSummary(
   if (fitsBudget(out)) return out;
 
   for (let i = 0; i < 200 && !fitsBudget(out); i++) {
-    if (!shrinkLongestStageField(["observed", "finalReflection", "name"], {
+    if (!shrinkLongestStageField(["observed", "execObservation", "finalReflection", "name"], {
       allowDelete: false,
       minLen: 40,
       label: "stage core text",
@@ -539,25 +775,24 @@ export function formatSkydiveResultSummary(
   }
   if (fitsBudget(out)) return out;
 
-  if (Array.isArray(body.stages) && body.stages.length > 0) {
-    const stagesArr = body.stages as unknown[];
-    while (!fitsBudget(out) && stagesArr.length > 0) {
-      stagesArr.pop();
-      omissions.add("some stages");
-      if (stagesArr.length === 0) delete body.stages;
+  const popStageList = (key: "stages" | "retryStages", label: string): void => {
+    if (!Array.isArray(body[key]) || body[key].length === 0) return;
+    const arr = body[key] as unknown[];
+    while (!fitsBudget(out) && arr.length > 0) {
+      arr.pop();
+      omissions.add(label);
+      if (arr.length === 0) delete body[key];
       out = render(body);
     }
-  }
-  if (fitsBudget(out)) return out;
-
-  if (Array.isArray(body.retryStages) && body.retryStages.length > 0) {
-    const retryArr = body.retryStages as unknown[];
-    while (!fitsBudget(out) && retryArr.length > 0) {
-      retryArr.pop();
-      omissions.add("some retry stages");
-      if (retryArr.length === 0) delete body.retryStages;
-      out = render(body);
-    }
+  };
+  if (retryPromoted) {
+    popStageList("retryStages", "some retry stages");
+    if (fitsBudget(out)) return out;
+    popStageList("stages", "some stages");
+  } else {
+    popStageList("stages", "some stages");
+    if (fitsBudget(out)) return out;
+    popStageList("retryStages", "some retry stages");
   }
   if (fitsBudget(out)) return out;
 

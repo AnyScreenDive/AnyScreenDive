@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from skydive_agent.types import ActionCommand, EngineEvent, ScreenFrame
@@ -26,9 +26,78 @@ from .roi_review import capture_native_checkpoint
 from .session_helpers import DEFAULT_RECOVERY_STAGE_MAX_STEPS, STATUS_MAP, _enrich_tool_args
 from .splitter import SplitStep
 
+EXEC_OBSERVATION_MAX_CHARS = 800
+_TRIVIAL_EXEC_OBSERVATIONS = frozenset({
+    "ok", "okay", "done", "completed", "complete", "success", "succeeded", "finished", "pass", "passed",
+    "完成", "已完成", "成功", "已成功", "好的", "好了",
+})
+_OBS_STRIP_PUNCT = ".,!?;:。，！？；：'\"`()（）[]【】"
+
+
+def _unquote_raw_arg(raw_arg: str) -> str:
+    t = raw_arg.strip()
+    if len(t) >= 2 and t[0] == t[-1] and t[0] in ('"', "'"):
+        t = t[1:-1].replace('\\"', '"').replace("\\'", "'").replace("\\n", "\n").replace("\\t", "\t").replace("\\\\", "\\")
+    return t
+
+
+def _is_trivial_exec_observation(text: str) -> bool:
+    norm = " ".join(text.strip().strip(_OBS_STRIP_PUNCT).split()).lower()
+    return not norm or norm in _TRIVIAL_EXEC_OBSERVATIONS
+
+
+def extract_exec_observation(ev_data: Mapping[str, Any], *, secrets: Sequence[str] = ()) -> str:
+    """Extract a masked, non-trivial objective observation from a `done` or `say` action result."""
+    if str(ev_data.get("verb") or "").strip().lower() not in ("done", "say") or not bool(ev_data.get("ok", True)):
+        return ""
+    cand = ""
+    if isinstance(args := ev_data.get("args"), Mapping):
+        for key in ("text", "reason", "message"):
+            if isinstance(val := args.get(key), str) and val.strip():
+                cand = val
+                break
+    if not cand and isinstance(raw := ev_data.get("raw"), str):
+        parts = raw.strip().split(None, 1)
+        if len(parts) == 2:
+            cand = _unquote_raw_arg(parts[1])
+    cleaned = " ".join(cand.split()).strip()
+    if not cleaned or _is_trivial_exec_observation(cleaned):
+        return ""
+    sec = tuple(s for s in secrets if s)
+    return mask_secrets(cleaned, sec) if sec else mask_secrets(cleaned)
+
+
+def format_exec_observations(
+    items: Sequence[str], *, max_chars: int = EXEC_OBSERVATION_MAX_CHARS, secrets: Sequence[str] = ()
+) -> str | None:
+    """Mask, deduplicate, and bound stage executor observations without blurring audit fields."""
+    sec = tuple(s for s in secrets if s)
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for raw in items:
+        cleaned = " ".join(str(raw or "").split()).strip()
+        if not cleaned or _is_trivial_exec_observation(cleaned):
+            continue
+        masked = mask_secrets(cleaned, sec) if sec else mask_secrets(cleaned)
+        if masked and masked not in seen:
+            seen.add(masked)
+            deduped.append(masked)
+    if not deduped:
+        return None
+    joined = " | ".join(deduped)
+    return joined if len(joined) <= max_chars else joined[: max(1, max_chars - 1)].rstrip() + "…"
+
 
 class SessionStageMixin:
     """Mixin implementing per-stage execution, setup tools, and event/timeline recording."""
+
+    def _exec_obs_secrets(self: Any) -> tuple[str, ...]:
+        found: list[str] = []
+        for holder in (getattr(self, "runtime", None), getattr(self, "active_reporter", None)):
+            for sec in getattr(holder, "_secrets", ()) or ():
+                if isinstance(sec, str) and sec and sec not in found:
+                    found.append(sec)
+        return tuple(found)
 
     async def _emit_progress_hook(self: Any, phase: str, **fields: Any) -> None:
         from skydive_ext.extensions import get_active_extension, maybe_await
@@ -253,6 +322,15 @@ class SessionStageMixin:
             if res_vid is not None:
                 meta["result_video_time_ms"] = res_vid
             verb = str(ev.data.get("verb") or "")
+            if verb.strip().lower() in ("done", "say") and (
+                obs_txt := extract_exec_observation(ev.data, secrets=self._exec_obs_secrets())
+            ):
+                obs_list = getattr(self, "_stage_exec_observations", None)
+                if not isinstance(obs_list, list):
+                    obs_list = []
+                    self._stage_exec_observations = obs_list
+                if obs_txt not in obs_list:
+                    obs_list.append(obs_txt)
             if verb not in ("say", "noop", "escalate"):
                 act_lbl = " ".join(str(ev.data.get("raw") or verb).split())[:48]
                 self._record_timeline_frame(ready_cur, fp, res_vid, action=act_lbl)
@@ -410,6 +488,7 @@ class SessionStageMixin:
         assert self.executor is not None
         self.forensics.notify_stage_mutation()
         self._stage_last_reflection = None
+        self._stage_exec_observations: list[str] = []
         stage_t0, stage_start_ms, video_start_ms = time.perf_counter(), _sh._now_ms(), self._video_offset_ms()
         self.executor.reset_stage_state()
         self._stage_action_log: list[str] = []
@@ -625,6 +704,10 @@ class SessionStageMixin:
             status=stage_status, steps=steps_taken, elapsed_ms=round((time.perf_counter() - stage_t0) * 1000.0, 1),
             video_start_ms=video_start_ms, video_end_ms=self._video_offset_ms(), error=stage_error,
             final_reflection=getattr(self, "_stage_last_reflection", None) or None,
+            exec_observation=format_exec_observations(
+                getattr(self, "_stage_exec_observations", ()) or (),
+                secrets=self._exec_obs_secrets(),
+            ),
             checkpoints=checkpoints, tick_frames=tick_frames,
             meta=({"outcome_unknown": True} if is_outcome_unknown else {}),
         )

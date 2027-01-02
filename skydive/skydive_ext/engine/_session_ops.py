@@ -11,6 +11,7 @@ from skydive_ext.report import verdict as _vd
 
 from . import replan_policy as _rp
 from . import session_helpers as _sh
+from .splitter import DEFAULT_SPLITTER_TIMEOUT_S
 
 MIN_REPLAN_BUDGET_S = 20.0
 
@@ -53,7 +54,11 @@ def build_replan_kwargs(coord: Any, step: Any, outcome: _rs.StageOutcome, replan
         if coord.cfg.thinking_level:
             rkw["thinking_level"] = coord.cfg.thinking_level
         if rem is not None:
-            rkw.update({"timeout_s": max(1.0, min(45.0, rem)), "wall_timeout_s": max(0.5, rem), "deadline_monotonic": deadline})
+            rkw.update({
+                "timeout_s": max(1.0, min(DEFAULT_SPLITTER_TIMEOUT_S, rem)),
+                "wall_timeout_s": max(0.5, rem),
+                "deadline_monotonic": deadline,
+            })
     return rkw, deadline
 
 

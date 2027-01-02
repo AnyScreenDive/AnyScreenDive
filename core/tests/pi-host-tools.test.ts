@@ -961,3 +961,37 @@ test("host-tools enforce INVALID_ARGS, toolkit filtering, declared spec metadata
     await rm(runDir, { recursive: true, force: true });
   }
 });
+
+test("execObservation plumbing and 0/0-parent retry promotion preserve executed_unverified and retry headline", async () => {
+  const [{ mkdtemp, rm, writeFile }, os, path, loader] = await Promise.all([
+    import("node:fs/promises"), import("node:os"), import("node:path"), import("../src/skydive/run-card-loader.ts"),
+  ]);
+  const parentCard = { ...createInitialRunCard({ runId: "p0", title: "Retry 0/0", runDirectoryPath: "/tmp/runs/p0" }), status: "interrupted" as const, outcome: "fail" as const };
+  let retryCard = reduceSkydiveEvent(createInitialRunCard({ runId: "r2", title: "Retry 0/0", runDirectoryPath: "/tmp/runs/p0/retries/r2" }), {
+    event_type: "run_plan", stages: [{ index: 1, action: "Open" }, { index: 2, action: "Filter" }, { index: 3, action: "Check" }, { index: 4, action: "Submit" }],
+  });
+  retryCard = reduceSkydiveEvent(retryCard, { event_type: "stage_outcome", stage_index: 1, status: "pass", audit: { verdict: "pass", ok: true, frame_paths: ["frames/s1.jpg"], meta: { observed: "opened" } } });
+  retryCard = reduceSkydiveEvent(retryCard, { event_type: "stage_outcome", stage_index: 2, status: "pass", exec_observation: "Filter applied; 2 rows shown", frame_paths: ["frames/s2.jpg"] });
+  assert.deepEqual([retryCard.stages[1]?.execObservation, retryCard.stages[1]?.auditObserved, retryCard.stages[1]?.verificationState], ["Filter applied; 2 rows shown", null, "executed_unverified"]);
+  const runTool = createHostTools(makeCtx({
+    ok: false, runId: "p0", status: "interrupted", outcome: "fail", failureKind: "timeout", inconclusiveCount: 0, hasWriteAction: false, attemptedWriteTools: [], stagesPassed: 0, totalStages: 0, wallSec: 45.9, totalWallSec: 46.5, exitCode: 0, error: "Splitter timeout", runDirectoryPath: "/tmp/runs/p0", hasVideo: false, card: parentCard,
+    retry: { retryRunId: "r2", retryOutcome: "fail", retryStatus: "failed", retryFailureKind: "assertion_failed", retryStagesPassed: 2, retryTotalStages: 4, retryInconclusiveCount: 0, retryWallSec: 78.9, retryTotalWallSec: 82.1, retryError: "Stage 3 mismatch", retryRunDirectoryPath: "/tmp/runs/p0/retries/r2", retryStages: retryCard.stages },
+  })).find((t) => t.name === "run_skydive_case")!;
+  const reply = await runTool.execute("c-r0", { prompt: "Retry" });
+  const [headline, bodyJson] = (reply.content[0]?.type === "text" ? reply.content[0].text : "").split("\n");
+  assert.equal(headline, "Skydive retry r2 (parent p0): failed (outcome=fail, stages=2/4, verified=1, unverified=1, wallSec=78.9s)");
+  const parsed = JSON.parse(bodyJson!) as Record<string, unknown>;
+  assert.deepEqual([parsed.runId, parsed.parentRunId, parsed.retryRunId, parsed.status, parsed.stagesPassed, parsed.totalStages, parsed.wallSec], ["p0", "p0", "r2", "failed", 2, 4, 78.9]);
+  assert.deepEqual([parsed.runDirectoryPath, parsed.summaryJsonPath, parsed.framesDir, parsed.retrySummaryJsonPath], ["/tmp/runs/p0/retries/r2", "/tmp/runs/p0/retries/r2/summary.json", "/tmp/runs/p0/retries/r2/frames", "/tmp/runs/p0/retries/r2/summary.json"]);
+  const st2 = (parsed.stages as Array<Record<string, unknown>>)[1]!;
+  assert.deepEqual([st2.verificationState, st2.outcome, st2.execObservation, (st2.frames as Record<string, string>).F1], ["executed_unverified", "executed_unverified", "Filter applied; 2 rows shown", "/tmp/runs/p0/retries/r2/frames/s2.jpg"]);
+  assert.deepEqual([(reply.details.runCard as { runId: string; totalStages: number }).runId, (reply.details.runCard as { totalStages: number }).totalStages], ["p0", 0]);
+  assert.ok(formatSkydiveResultSummary({ ...parsed, stages: [{ ...st2, evidence: "E".repeat(2500), execObservation: "Exec fact kept" }] }, { maxBytes: 1800 }).includes("Exec fact kept"));
+  const dir = await mkdtemp(path.join(os.tmpdir(), "asd-execobs-"));
+  try {
+    await writeFile(path.join(dir, "summary.json"), JSON.stringify({ run_id: "r-obs", outcome: "pass", stages: [{ stage_index: 1, goal: "Check", status: "pass", exec_observation: "Saw badge 7" }] }));
+    const loaded = await loader.loadRunCardFromDirectory(dir);
+    assert.deepEqual([loaded?.stages[0]?.execObservation, loaded?.stages[0]?.verificationState], ["Saw badge 7", "executed_unverified"]);
+    assert.equal(loader.mergeCanonicalRunCardInto(createInitialRunCard({ runId: "r-obs", title: "T", runDirectoryPath: dir }), loaded!).stages[0]?.execObservation, "Saw badge 7");
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});

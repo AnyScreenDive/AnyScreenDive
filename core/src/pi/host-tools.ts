@@ -40,6 +40,12 @@ import {
   type AskUserRuntimeState,
 } from "./pure-ask-user.ts";
 import { formatBridgedToolResultContent, formatSkydiveResultSummary, truncateForTextBlock } from "./pure-output-trim.ts";
+import {
+  buildRetrySummaryFields,
+  deriveRunVerificationState,
+  projectSkydiveRetrySummaryPayload,
+  summarizePiStageCounts,
+} from "./pure-skydive-summary.ts";
 import { didToolWriteAction, isOutcomeUnknownError, resolveToolWriteAction } from "./pure-write-action.ts";
 
 export interface HostToolDefinition {
@@ -266,6 +272,10 @@ interface PiStageSummaryOptions {
   readonly ticks?: readonly TickItem[];
 }
 
+function cappedStr(value: unknown, max: number): string | null {
+  return typeof value === "string" && value.trim() ? slicePrefixSafe(value.trim(), max) : null;
+}
+
 function buildPiStageSummaries(
   cardStages: readonly SkydiveStageState[],
   runDir: string,
@@ -289,12 +299,11 @@ function buildPiStageSummaries(
     const rawEvidence = st.auditReason ?? st.errorText ?? st.keyPoints?.[0]?.observed ?? st.keyPoints?.[0]?.evidence;
     const observed = st.auditObserved ?? st.keyPoints?.find((kp) => kp.observed)?.observed ?? null;
     const stageRec = st as unknown as Record<string, unknown>;
-    const finalReflectionRaw =
-      stageRec.finalReflection ?? stageRec.final_reflection ?? stageRec.finalNote ?? stageRec.final_note;
-    const finalReflection =
-      typeof finalReflectionRaw === "string" && finalReflectionRaw.trim()
-        ? slicePrefixSafe(finalReflectionRaw.trim(), 600)
-        : null;
+    const execObservation = cappedStr(st.execObservation ?? stageRec.exec_observation, 600);
+    const finalReflection = cappedStr(
+      stageRec.finalReflection ?? stageRec.final_reflection ?? stageRec.finalNote ?? stageRec.final_note,
+      600,
+    );
     const isUnauditedOrCancelled =
       verificationState === "executed_unverified" || verificationState === "audited_inconclusive";
     const explicitFrames = collectRawStageFrames(stageRec);
@@ -337,6 +346,7 @@ function buildPiStageSummaries(
       ...(st.isSuperseded ? { superseded: true } : {}),
       ...(rawEvidence ? { evidence: slicePrefixSafe(rawEvidence, evidenceLimit) } : {}),
       ...(observed ? { observed: slicePrefixSafe(observed, observedLimit) } : {}),
+      ...(execObservation ? { execObservation } : {}),
       ...(evidenceFrame ? { evidenceFrame } : {}),
       ...(finalReflection ? { finalReflection } : {}),
       ...(frames && Object.keys(frames).length ? { frames } : {}),
@@ -545,25 +555,11 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
       const runDir = result.runDirectoryPath;
       const cardStages = result.card?.stages ?? [];
       const stages = buildPiStageSummaries(cardStages, runDir, { ticks: result.card?.ticks });
-      const activeCardStages = cardStages.filter((st) => {
-        const status = st.stageStatus ?? (st.execDone ? "done" : "pending");
-        return !st.isSuperseded && status !== "pending";
-      });
-      const verifiedStages = activeCardStages.filter(
-        (st) => (st.verificationState ?? deriveVerificationState(st)) === "audited_pass",
-      ).length;
-      const executedUnverifiedStages = activeCardStages.filter(
-        (st) => (st.verificationState ?? deriveVerificationState(st)) === "executed_unverified",
-      ).length;
-      const effectivePassedStages = activeCardStages.filter((st) => {
-        const vs = st.verificationState ?? deriveVerificationState(st);
-        return vs === "audited_pass" || (vs === "executed_unverified" && st.stageStatus === "pass");
-      }).length;
-      const stagesPassed =
-        activeCardStages.length > 0
-          ? Math.max(verifiedStages, Math.min(result.stagesPassed, effectivePassedStages))
-          : result.stagesPassed;
-      const totalStages = result.totalStages || activeCardStages.length;
+      const { verifiedStages, executedUnverifiedStages, stagesPassed, totalStages } = summarizePiStageCounts(
+        stages,
+        result.stagesPassed,
+        result.totalStages,
+      );
       const ledger = result.card?.crossStageLedger?.length
         ? result.card.crossStageLedger.map((entry) => {
             const framePath = entry.framePath ? toLocalFramePath(runDir, entry.framePath) : null;
@@ -620,45 +616,27 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
       const retry = result.retry;
       const retryStages = retry
         ? buildPiStageSummaries(retry.retryStages, retry.retryRunDirectoryPath, {
-            includeFrames: false,
-            includeAssertions: false,
+            includeFrames: true,
+            includeAssertions: totalStages === 0,
+            frameLimit: 4,
             evidenceLimit: 300,
             observedLimit: 400,
             nameLimit: 120,
           })
         : [];
+      const retryDir = retry?.retryRunDirectoryPath?.trim() || "";
       const retryFields = retry
-        ? {
-            retryRunId: retry.retryRunId,
-            retryOutcome: retry.retryOutcome,
-            retryStatus: retry.retryStatus,
-            ...(retry.retryFailureKind ? { retryFailureKind: retry.retryFailureKind } : {}),
-            retryStagesPassed: retry.retryStagesPassed,
-            retryTotalStages: retry.retryTotalStages,
-            retryInconclusiveCount: retry.retryInconclusiveCount,
-            retryWallSec: retry.retryWallSec,
-            ...(retry.retryTotalWallSec !== null ? { retryTotalWallSec: retry.retryTotalWallSec } : {}),
-            ...(retry.retryError ? { retryError: slicePrefixSafe(retry.retryError, 300) } : {}),
-            ...(retryStages.length ? { retryStages } : {}),
-          }
+        ? buildRetrySummaryFields(retry, retryStages, retryDir ? {
+            summaryJsonPath: path.resolve(retryDir, "summary.json"),
+            framesDir: path.join(retryDir, "frames"),
+          } : {})
         : null;
       const effectiveHasWriteAction = result.hasWriteAction || result.card?.hasWriteAction === true;
       const writeFacts =
         runDir && effectiveHasWriteAction ? await readExecutedWriteFacts(runDir).catch(() => null) : null;
-      const runVerificationState =
-        result.outcome === "pass"
-          ? activeCardStages.length > 0 && executedUnverifiedStages > 0
-            ? "executed_unverified"
-            : "audited_pass"
-          : result.outcome === "fail"
-            ? activeCardStages.some((st) => (st.verificationState ?? deriveVerificationState(st)) === "audited_fail")
-              ? "audited_fail"
-              : "executed_unverified"
-            : activeCardStages.some((st) => (st.verificationState ?? deriveVerificationState(st)) === "audited_inconclusive")
-              ? "audited_inconclusive"
-              : "executed_unverified";
+      const runVerificationState = deriveRunVerificationState(result.outcome, stages, executedUnverifiedStages);
       const summaryJsonPath = runDir ? path.resolve(runDir, "summary.json") : undefined;
-      const summary = formatSkydiveResultSummary({
+      const summaryPayload = projectSkydiveRetrySummaryPayload({
         ok: result.ok,
         ...(result.errorCode ? { errorCode: result.errorCode } : {}),
         runId: result.runId,
@@ -690,20 +668,22 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
         ...(forensics?.length ? { forensics } : {}),
         ...(ledger ? { ledger } : {}),
       });
+      const summary = formatSkydiveResultSummary(summaryPayload);
       return makeTextReply(summary, {
-        ok: result.ok,
+        ok: Boolean(summaryPayload.ok),
         runId: result.runId,
-        status: result.status,
-        outcome: result.outcome,
-        verificationState: runVerificationState,
-        ...(failureKind ? { failureKind } : {}),
+        ...(typeof summaryPayload.parentRunId === "string" ? { parentRunId: summaryPayload.parentRunId } : {}),
+        status: summaryPayload.status,
+        outcome: summaryPayload.outcome,
+        verificationState: summaryPayload.verificationState,
+        ...(typeof summaryPayload.failureKind === "string" ? { failureKind: summaryPayload.failureKind } : {}),
         hasWriteAction: effectiveHasWriteAction,
         ...(attemptedWriteTools ? { attemptedWriteTools } : {}),
         ...(writeFacts?.frames.length ? { writeActionFrames: writeFacts.frames } : {}),
-        ...(totalWallSec !== null ? { totalWallSec } : {}),
+        ...(typeof summaryPayload.totalWallSec === "number" ? { totalWallSec: summaryPayload.totalWallSec } : {}),
         ...(effectiveMaxWallSec !== undefined ? { effectiveMaxWallSec } : {}),
         ...(taskRemainingSec !== null ? { taskRemainingSec: Math.round(taskRemainingSec * 10) / 10 } : {}),
-        ...(summaryJsonPath ? { summaryJsonPath } : {}),
+        ...(typeof summaryPayload.summaryJsonPath === "string" ? { summaryJsonPath: summaryPayload.summaryJsonPath } : {}),
         ...(retryFields ?? {}),
         runCard: result.card,
       });

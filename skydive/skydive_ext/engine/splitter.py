@@ -26,6 +26,8 @@ from .plan_validation import validate_plan_structure
 
 DEFAULT_SPLIT_CACHE_DIR = Path(tempfile.gettempdir()) / "anyscreendive-skydive-cache"
 DEFAULT_MAX_REPAIR_ROUNDS = _sllm.DEFAULT_BATCH_MAX_REPAIR_ROUNDS
+DEFAULT_SPLITTER_TIMEOUT_S = 25.0
+DEFAULT_SPLITTER_HTTP_TRANSIENT_RETRIES = 1
 
 _MULTI_STEP_MARKER_RE = re.compile(r"(?:^|\n)\s*(?:\d+\s*[.、)）]|step\s*\d+)", re.IGNORECASE)
 _PROD_ENV_TOKENS = frozenset({"prod", "product", "production", "online", "线上", "生产", "线上环境", "生产环境"})
@@ -534,7 +536,8 @@ async def _emit_split_progress(
 async def _call_splitter_with_repair(
     *, sys_prompt: str, user_content: str, raw_goal: str, default_meta: SplitMeta | None,
     platform: str, resolved_base: str, resolved_key: str, resolved_model: str, dialect: str, slot_id: int | None,
-    initial_reasoning: str, initial_max_tokens: int, client: httpx.AsyncClient | None, timeout_s: float,
+    initial_reasoning: str, initial_max_tokens: int, client: httpx.AsyncClient | None,
+    timeout_s: float = DEFAULT_SPLITTER_TIMEOUT_S,
     max_repair_rounds: int, error_prefix: str, package_name: str = "", app_mode: str = "auto",
     stateful_kv: bool = False, allowed_setup_tools: frozenset[str] | None = None,
     declared_tools: frozenset[str] | None = None, provider: str = "",
@@ -542,6 +545,7 @@ async def _call_splitter_with_repair(
     post_normalize_plan: Callable[[SplitPlan], SplitPlan] | None = None,
     on_progress: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
     on_prompt: Callable[[str, str], None] | None = None,
+    http_transient_retries: int = DEFAULT_SPLITTER_HTTP_TRANSIENT_RETRIES,
     wall_timeout_s: float | None = None, deadline_monotonic: float | None = None,
 ) -> SplitPlan:
     is_replan = error_prefix.strip().lower() == "replan"
@@ -584,7 +588,8 @@ async def _call_splitter_with_repair(
         initial_reasoning=initial_reasoning, initial_max_tokens=initial_max_tokens, stateful_kv=stateful_kv,
         max_repair_rounds=max_repair_rounds,
         client=client, timeout_s=timeout_s, error_prefix=error_prefix,
-        provider=provider, wall_timeout_s=wall_timeout_s, deadline_monotonic=deadline_monotonic,
+        provider=provider, http_transient_retries=http_transient_retries,
+        wall_timeout_s=wall_timeout_s, deadline_monotonic=deadline_monotonic,
         english_feedback=bool(raw_goal and not any("\u4e00" <= ch <= "\u9fff" for ch in raw_goal)),
         extra_repair_hint=(
             'Ensure all string fields are non-null (use "" when absent) and every item in `sub_actions` is a non-empty string.'
@@ -608,13 +613,14 @@ async def split_case_intent(
     raw_goal: str, *, default_meta: SplitMeta | None = None, base_url: str | None = None, api_key: str | None = None,
     model: str | None = None, dialect: str = "", provider: str = "", platform: str = "", package_name: str = "", app_mode: str = "auto",
     slot_id: int | None = None, cache_dir: Path | None = None, use_cache: bool = True,
-    client: httpx.AsyncClient | None = None, timeout_s: float = 45.0, chunk_steps: bool = False,
+    client: httpx.AsyncClient | None = None, timeout_s: float = DEFAULT_SPLITTER_TIMEOUT_S, chunk_steps: bool = False,
     max_repair_rounds: int = DEFAULT_MAX_REPAIR_ROUNDS, thinking_level: str | None = None,
     stateful_kv: bool = False, splitter_hints: Sequence[str] = (), setup_tools: Sequence[ToolSpec] = (),
     declared_tools: Sequence[ToolSpec] = (),
     post_normalize_plan: Callable[[SplitPlan], SplitPlan] | None = None,
     on_progress: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
     on_prompt: Callable[[str, str], None] | None = None,
+    http_transient_retries: int = DEFAULT_SPLITTER_HTTP_TRANSIENT_RETRIES,
     wall_timeout_s: float | None = None, deadline_monotonic: float | None = None,
 ) -> SplitPlan:
     t0, text = time.perf_counter(), raw_goal.strip()
@@ -671,7 +677,8 @@ async def split_case_intent(
         initial_reasoning=init_reason, initial_max_tokens=init_tokens, client=client, timeout_s=timeout_s,
         max_repair_rounds=max_repair_rounds, error_prefix="Splitter", stateful_kv=stateful_kv,
         allowed_setup_tools=allowed, declared_tools=declared, provider=provider, on_progress=on_progress,
-        on_prompt=on_prompt, wall_timeout_s=wall_timeout_s, deadline_monotonic=deadline_monotonic,
+        on_prompt=on_prompt, http_transient_retries=http_transient_retries,
+        wall_timeout_s=wall_timeout_s, deadline_monotonic=deadline_monotonic,
         setup_tool_specs=setup_tools, declared_tool_specs=declared_tools,
     )
     if use_cache:
@@ -685,13 +692,14 @@ async def replan_case_intent(
     raw_goal: str, *, replan_reason: str, execution_context: str = "", default_meta: SplitMeta | None = None,
     base_url: str | None = None, api_key: str | None = None, model: str | None = None,
     dialect: str = "", provider: str = "", platform: str = "", package_name: str = "", app_mode: str = "auto", slot_id: int | None = None,
-    client: httpx.AsyncClient | None = None, timeout_s: float = 45.0, chunk_steps: bool = False,
+    client: httpx.AsyncClient | None = None, timeout_s: float = DEFAULT_SPLITTER_TIMEOUT_S, chunk_steps: bool = False,
     max_repair_rounds: int = DEFAULT_MAX_REPAIR_ROUNDS, thinking_level: str | None = None,
     stateful_kv: bool = False, splitter_hints: Sequence[str] = (), setup_tools: Sequence[ToolSpec] = (),
     declared_tools: Sequence[ToolSpec] = (),
     post_normalize_plan: Callable[[SplitPlan], SplitPlan] | None = None,
     on_progress: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
     on_prompt: Callable[[str, str], None] | None = None,
+    http_transient_retries: int = DEFAULT_SPLITTER_HTTP_TRANSIENT_RETRIES,
     wall_timeout_s: float | None = None, deadline_monotonic: float | None = None,
 ) -> SplitPlan:
     if not (text := raw_goal.strip()):
@@ -728,5 +736,6 @@ async def replan_case_intent(
         stateful_kv=stateful_kv, allowed_setup_tools=allowed, declared_tools=declared, provider=provider,
         setup_tool_specs=setup_tools, declared_tool_specs=declared_tools,
         post_normalize_plan=post_normalize_plan, on_progress=on_progress, on_prompt=on_prompt,
+        http_transient_retries=http_transient_retries,
         wall_timeout_s=wall_timeout_s, deadline_monotonic=deadline_monotonic,
     )
