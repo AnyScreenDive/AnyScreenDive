@@ -518,12 +518,25 @@ export function registerSystemRoutes(app: Hono, deps: SystemRoutesDeps): void {
     return c.json({ ok: true, logs });
   });
 
+  const omitPublicRunCardPaths = (raw: unknown): unknown => {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
+    const {
+      runDirectoryPath: _runDirectoryPath,
+      retryRunDirectoryPath: _retryRunDirectoryPath,
+      ...publicCard
+    } = raw as Record<string, unknown>;
+    return publicCard;
+  };
+
   app.get("/api/v1/reports", async (c) => {
     const rawLimit = c.req.query("limit");
     const parsedLimit = rawLimit ? Number.parseInt(rawLimit, 10) : 200;
     const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(500, parsedLimit) : 200;
     const reports = await listRunHistory(deps.paths.runsDir, limit, { activeRunIds: deps.getActiveRunIds?.() });
-    return c.json({ ok: true, reports });
+    return c.json({
+      ok: true,
+      reports: reports.map(({ runDir: _runDir, ...publicEntry }) => publicEntry),
+    });
   });
 
   app.get("/api/v1/reports/:runId", async (c) => {
@@ -561,7 +574,7 @@ export function registerSystemRoutes(app: Hono, deps: SystemRoutesDeps): void {
       ok: true,
       runId,
       summary,
-      runCard,
+      runCard: omitPublicRunCardPaths(runCard),
       resolved,
       events,
       eventsTotal: allEvents.length,

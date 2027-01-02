@@ -901,7 +901,7 @@ test("screenshot route forwards bounded maxEdge/quality through resilience and h
   }
 });
 
-test("GET /api/v1/reports/:runId returns same-source resolved summary without runDir and aligns retry/custom video", async () => {
+test("GET /api/v1/reports and /:runId strip host directory paths and keep resolved summary aligned", async () => {
   const rescueRunId = "run-detail-rescued";
   const rescueDir = path.join(handle.paths.runsDir, rescueRunId);
   const retryDir = path.join(rescueDir, "retries", "rt-pass-1");
@@ -910,6 +910,12 @@ test("GET /api/v1/reports/:runId returns same-source resolved summary without ru
   await writeFile(path.join(rescueDir, "recording.mp4"), Buffer.alloc(0));
   await writeFile(path.join(rescueDir, "summary.json"), JSON.stringify({
     run_id: rescueRunId, outcome: "fail", status: "timeout", total_stages: 0, passed_stages: 0, stages: [],
+  }), "utf8");
+  await writeFile(path.join(rescueDir, "run-card.json"), JSON.stringify({
+    runId: rescueRunId,
+    status: "passed",
+    runDirectoryPath: rescueDir,
+    retryRunDirectoryPath: retryDir,
   }), "utf8");
   await writeFile(path.join(rescueDir, "pi-review.json"), JSON.stringify({
     verdict: "retry_passed", overall_passed: true,
@@ -921,24 +927,37 @@ test("GET /api/v1/reports/:runId returns same-source resolved summary without ru
   }), "utf8");
   await writeFile(path.join(retryDir, "recording.mp4"), Buffer.from("retry-mp4-bytes"));
 
-  const listJson = (await (
+  const listRaw = await (
     await fetch(`${handle.baseUrl}/api/v1/reports`, { headers: { Authorization: `Bearer ${handle.token}` } })
-  ).json()) as { reports: Array<Record<string, unknown>> };
+  ).text();
+  const listJson = JSON.parse(listRaw) as { reports: Array<Record<string, unknown>> };
   const listMatch = listJson.reports.find((r) => r.runId === rescueRunId);
   assert.ok(listMatch);
-  const { runDir: _listRunDir, ...expectedResolved } = listMatch;
+  assert.equal("runDir" in listMatch, false);
+  const runsDirNeedle = JSON.stringify(handle.paths.runsDir).slice(1, -1);
+  assert.equal(listRaw.includes('"runDir"'), false);
+  assert.equal(listRaw.includes(runsDirNeedle), false);
 
   const detailResp = await fetch(`${handle.baseUrl}/api/v1/reports/${rescueRunId}`, {
     headers: { Authorization: `Bearer ${handle.token}` },
   });
   assert.equal(detailResp.status, 200);
-  const detail = (await detailResp.json()) as {
+  const detailRaw = await detailResp.text();
+  const detail = JSON.parse(detailRaw) as {
+    runCard: Record<string, unknown>;
     resolved: Record<string, unknown>;
     hasVideo: boolean;
     videoUrl: string | null;
   };
   assert.equal("runDir" in detail.resolved, false);
-  assert.deepEqual(detail.resolved, expectedResolved);
+  assert.equal("runDirectoryPath" in detail.runCard, false);
+  assert.equal("retryRunDirectoryPath" in detail.runCard, false);
+  assert.equal(detail.runCard.status, "passed");
+  assert.equal(detailRaw.includes('"runDir"'), false);
+  assert.equal(detailRaw.includes('"runDirectoryPath"'), false);
+  assert.equal(detailRaw.includes('"retryRunDirectoryPath"'), false);
+  assert.equal(detailRaw.includes(runsDirNeedle), false);
+  assert.deepEqual(detail.resolved, listMatch);
   assert.equal(detail.resolved.outcome, "pass");
   assert.equal(detail.resolved.status, "passed");
   assert.equal(detail.resolved.totalStages, 1);
@@ -953,10 +972,12 @@ test("GET /api/v1/reports/:runId returns same-source resolved summary without ru
     run_id: customRunId, outcome: "pass", total_stages: 1, passed_stages: 1, recording_path: "media/cap.mp4",
   }), "utf8");
   await writeFile(path.join(customDir, "media", "cap.mp4"), Buffer.from("custom-mp4-bytes"));
-  const customDetail = (await (
+  const customRaw = await (
     await fetch(`${handle.baseUrl}/api/v1/reports/${customRunId}`, { headers: { Authorization: `Bearer ${handle.token}` } })
-  ).json()) as { resolved: Record<string, unknown>; hasVideo: boolean; videoUrl: string | null };
+  ).text();
+  const customDetail = JSON.parse(customRaw) as { resolved: Record<string, unknown>; hasVideo: boolean; videoUrl: string | null };
   assert.equal("runDir" in customDetail.resolved, false);
+  assert.equal(customRaw.includes(runsDirNeedle), false);
   assert.equal(customDetail.hasVideo, true);
   assert.equal(customDetail.videoUrl, `/api/v1/reports/${customRunId}/artifacts/media/cap.mp4`);
 });
