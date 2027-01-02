@@ -143,8 +143,6 @@ export function renderProfilePushShellScript(opts: ProfilePushScriptOptions): st
   const uploadBase = formatBaseUrl(opts.protocol, opts.host, opts.port);
   const caUrl = `http://${opts.host.trim()}:${opts.port}/tls/ca.crt`;
   const uploadUrl = `${uploadBase}/api/v1/plugins/${encodeURIComponent(pluginId)}/profiles/push`;
-  const psCaUrl = caUrl.replaceAll("'", "''");
-  const psUploadUrl = uploadUrl.replaceAll("'", "''");
 
   return `#!/usr/bin/env bash
 set -euo pipefail
