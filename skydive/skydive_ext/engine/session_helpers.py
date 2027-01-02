@@ -251,7 +251,9 @@ def splitter_budget_cap_s(max_wall_sec: float, remaining_s: float) -> float:
     rem = max(0.5, float(remaining_s))
     if max_wall_sec <= 0:
         return rem
-    share_cap = max(1.0, min(SPLITTER_MAX_WALL_CAP_S, float(max_wall_sec) * SPLITTER_MAX_WALL_SHARE))
+    wall = float(max_wall_sec)
+    floor_s = 20.0 if wall >= 28.0 else 1.0
+    share_cap = min(SPLITTER_MAX_WALL_CAP_S, max(floor_s, wall * SPLITTER_MAX_WALL_SHARE))
     return min(rem, share_cap)
 
 

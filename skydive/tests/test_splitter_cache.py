@@ -598,6 +598,7 @@ def test_splitter_22s_default_and_bounded_timeout_retry_with_deadline_clipping()
 
     assert DEFAULT_SPLITTER_TIMEOUT_S == 22.0 and DEFAULT_SPLITTER_HTTP_TRANSIENT_RETRIES == 2
     assert _sh.SPLITTER_MAX_WALL_CAP_S == 78.0 and _sh.splitter_budget_cap_s(240.0, 240.0) == 78.0 and _sh.splitter_budget_cap_s(120.0, 120.0) == 42.0
+    assert _sh.splitter_budget_cap_s(35.0, 35.0) == 20.0 and _sh.splitter_budget_cap_s(35.0, 14.0) == 14.0 and _sh.splitter_budget_cap_s(20.0, 20.0) == 7.0
     for fn in (split_case_intent, replan_case_intent, _call_splitter_with_repair):
         sig = inspect.signature(fn)
         assert sig.parameters["timeout_s"].default == 22.0
@@ -661,14 +662,14 @@ def test_splitter_22s_default_and_bounded_timeout_retry_with_deadline_clipping()
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{srv.server_address[1]}/v1"
     try:
-        # Non-thinking split/replan tighten max_tokens to 2048 (3072 chunked); HTTP 503 emits transient_retry event.
+        # Non-thinking split/replan tighten max_tokens to 2560 (4096 chunked); HTTP 503 emits transient_retry event.
         progress_503: list[tuple[int, dict[str, Any]]] = []
         state.update({"hits": 0, "hang_hits": set(), "http503_hits": {1}, "sleep": 0.0, "bodies": [], "raw_content": None})
         asyncio.run(split_case_intent(
             "Open home", base_url=base, api_key="k", model="m", use_cache=False,
             on_progress=lambda ev: progress_503.append((1, ev)),
         ))
-        assert state["bodies"][0]["max_tokens"] == 2048 and state["hits"] == 2
+        assert state["bodies"][0]["max_tokens"] == 2560 and state["hits"] == 2
         tr_503 = [ev for _, ev in progress_503 if ev["kind"] == "transient_retry"]
         assert len(tr_503) == 1 and tr_503[0]["attempt"] == 1 and "503" in tr_503[0]["error"]
         assert _sh.summarize_split_progress(progress_503)["transient_retries"] == 1
@@ -677,7 +678,7 @@ def test_splitter_22s_default_and_bounded_timeout_retry_with_deadline_clipping()
         asyncio.run(replan_case_intent(
             "Open home", replan_reason="stuck", base_url=base, api_key="k", model="m", chunk_steps=True,
         ))
-        assert state["bodies"][0]["max_tokens"] == 3072
+        assert state["bodies"][0]["max_tokens"] == 4096
 
         # Attempt 1 times out at timeout_s=0.18 with high reasoning; retry #2 downgrades to low, emits transient_retry, and recovers.
         progress_to_ok: list[dict[str, Any]] = []

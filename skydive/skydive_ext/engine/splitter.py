@@ -372,7 +372,7 @@ def _sanitize_raw_meta_urls(raw_meta: Any) -> Any:
 
 def _initial_splitter_max_tokens(chunk_steps: bool, init_reason: str) -> int:
     if (init_reason or "").strip().lower() in ("none", "off", ""):
-        return 3072 if chunk_steps else 2048
+        return 4096 if chunk_steps else 2560
     return _sllm.recommended_max_tokens(6144 if chunk_steps else 4096, init_reason)
 
 

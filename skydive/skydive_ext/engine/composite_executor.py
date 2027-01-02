@@ -313,8 +313,13 @@ class CompositeMobileExecutor:
                 t0, tk_id = time.perf_counter(), tk.app_id
                 eff_frame = frame or self.observation_frame
                 try:
-                    if isinstance(tk, RemoteHttpToolkit) and eff_frame is not None and eff_frame.width > 0 and eff_frame.height > 0:
-                        call = tk.call(tool_name, args, self.device, screen_size=(eff_frame.width, eff_frame.height))
+                    if isinstance(tk, RemoteHttpToolkit):
+                        if self.coord_space == "normalized":
+                            call = tk.call(tool_name, args, self.device, screen_size=(1000, 1000))
+                        elif eff_frame is not None and eff_frame.width > 0 and eff_frame.height > 0:
+                            call = tk.call(tool_name, args, self.device, screen_size=(eff_frame.width, eff_frame.height))
+                        else:
+                            call = tk.call(tool_name, args, self.device)
                     else:
                         call = tk.call(tool_name, args, self.device)
                     res = await asyncio.wait_for(call, timeout=eff_timeout)
