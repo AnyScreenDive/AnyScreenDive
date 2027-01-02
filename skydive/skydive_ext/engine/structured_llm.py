@@ -314,7 +314,8 @@ async def run_structured_repair_loop[T](
         try:
             raw_content, reasoning_content, usage = await invoke(attempt_msgs, attempt)
         except Exception as exc:
-            await _emit("failed", attempt + 1, attempt, last_effort, last_max_tokens, str(exc))
+            err_att = exc.attempts if (attempt == 0 and isinstance(exc, StructuredLLMError) and exc.attempts > 0) else (attempt + 1)
+            await _emit("failed", err_att, attempt, last_effort, last_max_tokens, str(exc))
             raise
         try:
             val = validator(extract_json_object(raw_content))
@@ -337,6 +338,7 @@ async def post_chat_completion_with_retry(
     provider: str = "", wall_timeout_s: float | None = None, model: str = "",
     deadline_monotonic: float | None = None, attempt_timeout_s: float | None = None,
     downgrade_on_timeout_retry: bool = True,
+    on_transient_retry: Callable[[int, int, float, str], Awaitable[None] | None] | None = None,
 ) -> tuple[str, str, dict[str, Any], float]:
     is_anth = _cr.resolve_llm_provider(provider) == "anthropic"
     t0, total_attempts, attempt, resp = time.perf_counter(), max(0, max_retries) + 1, 0, None
@@ -385,6 +387,14 @@ async def post_chat_completion_with_retry(
             )
         return _err(message, code="LLM_TIMEOUT", retryable=True, cause=cause)
 
+    async def _notify_transient_retry(reason: str) -> None:
+        if on_transient_retry is None:
+            return
+        with contextlib.suppress(Exception):
+            res = on_transient_retry(attempt + 1, total_attempts, (time.perf_counter() - t0) * 1000.0, reason)
+            if inspect.isawaitable(res):
+                await res
+
     downgrade_reasoning = False
     while attempt < total_attempts:
         if _shared_exhausted():
@@ -402,6 +412,7 @@ async def post_chat_completion_with_retry(
         except (TimeoutError, httpx.TimeoutException) as exc:
             if attempt + 1 < total_attempts and not _stop_retrying():
                 downgrade_reasoning = True
+                await _notify_transient_retry(type(exc).__name__)
                 if (wait_s := _retry_sleep_s()) > 0.0:
                     await asyncio.sleep(wait_s)
                 attempt += 1
@@ -412,6 +423,7 @@ async def post_chat_completion_with_retry(
         except Exception as exc:
             if is_transient_httpx_exc(exc):
                 if attempt + 1 < total_attempts and not _stop_retrying():
+                    await _notify_transient_retry(type(exc).__name__)
                     if (wait_s := _retry_sleep_s()) > 0.0:
                         await asyncio.sleep(wait_s)
                     attempt += 1
@@ -427,6 +439,7 @@ async def post_chat_completion_with_retry(
                 ) from exc
             raise
         if is_transient_http_status(resp.status_code) and attempt + 1 < total_attempts and not _stop_retrying():
+            await _notify_transient_retry(f"HTTP {resp.status_code}")
             if (wait_s := _retry_sleep_s()) > 0.0:
                 await asyncio.sleep(wait_s)
             attempt += 1
@@ -525,7 +538,7 @@ async def call_structured_json_with_repair[T](
 
     call_t0_perf, call_start_mono = time.perf_counter(), time.monotonic()
     retries = max(0, int(http_transient_retries))
-    default_wall = max(float(timeout_s), min(90.0, float(timeout_s) * (1.0 + min(retries, 1) * 1.1)))
+    default_wall = max(float(timeout_s), min(90.0, float(timeout_s) * (1.0 + min(retries, 2) * 1.1)))
     eff_wall_timeout = float(wall_timeout_s) if wall_timeout_s is not None else default_wall
     run_deadline = float(deadline_monotonic) if deadline_monotonic is not None else None
     shared_deadline = run_deadline if run_deadline is not None else (call_start_mono + eff_wall_timeout)
@@ -567,6 +580,16 @@ async def call_structured_json_with_repair[T](
                 )
             outer_wall_timeout = max(rem_shared, 0.05)
             attempt_timeout = min(float(timeout_s), outer_wall_timeout)
+        async def _on_http_retry(failed_att: int, total_http: int, http_elapsed_ms: float, reason: str) -> None:
+            if on_attempt is None:
+                return
+            eff, tok = attempt_reasoning_config(attempt, initial_reasoning=initial_reasoning, initial_max_tokens=initial_max_tokens)
+            ev = StructuredAttemptEvent(
+                "transient_retry", failed_att, total_http, attempt, max(0, int(max_repair_rounds)), eff, tok, http_elapsed_ms, reason,
+            )
+            if inspect.isawaitable(res := on_attempt(ev)):
+                await res
+
         try:
             raw_content, reasoning, usage, _ = await post_chat_completion_with_retry(
                 http, endpoint, headers_fn=lambda: headers,
@@ -575,6 +598,7 @@ async def call_structured_json_with_repair[T](
                 error_prefix=error_prefix, provider=eff_provider,
                 attempt_timeout_s=attempt_timeout, wall_timeout_s=outer_wall_timeout,
                 deadline_monotonic=run_deadline, model=active_model,
+                on_transient_retry=_on_http_retry if on_attempt is not None else None,
             )
         except StructuredLLMError as exc:
             if not exc.phase or exc.phase == "structured_llm":
