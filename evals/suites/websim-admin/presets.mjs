@@ -226,7 +226,7 @@ export const CURATED_TASKS = [
       JSON_INSTRUCTION,
       'Schema: {"verdict":"pass|fail","mockCleared":<boolean>,"alphaFee":"<amount>","totalRecords":<count>}',
     ].join("\n"),
-    meta: { kind: "persistent_mock_diagnosis", startUrl: "__WEBSIM__/settlement?tab=daily&lang=en", expectedMockHits: { "fault-rule-1": 1 } },
+    meta: { kind: "persistent_mock_diagnosis", mockTarget: "browser", startUrl: "__WEBSIM__/settlement?tab=daily&lang=en", expectedMockHits: { "fault-rule-1": 1 } },
   },
   {
     id: "WS-C04",

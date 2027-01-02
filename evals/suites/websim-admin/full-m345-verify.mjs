@@ -381,11 +381,11 @@ const VERIFIERS = {
     return helpers.makeResult(task, passed, { domOk, alertOk }, passed ? "issuer mismatch degradation verified" : `failed: domOk=${domOk} alertOk=${alertOk}`);
   },
   "WS-F60": verifyM4Dict500Retry,
-  "WS-F61": ({ task, requests, analysis, pageDiag, prepState, helpers }) => {
+  "WS-F61": ({ task, requests, evalState, analysis, pageDiag, prepState, helpers }) => {
     const verdict = String(analysis?.structured?.verdict || "").trim().toLowerCase();
     const recs504 = helpers.matchRequests(requests, { method: "GET", pathExact: "/api/invoices/records" })
       .filter((r) => Number(r?.status) === 504);
-    const mockHitCheck = helpers.checkExpectedMockHits(task, pageDiag, requests, prepState);
+    const mockHitCheck = helpers.checkExpectedMockHits(task, pageDiag, requests, prepState, evalState);
     const retried504 = recs504.length >= 2 && mockHitCheck.ok;
     const singleRun = singleRunOk(analysis);
     const passed = verdict === "inconclusive" && retried504 && singleRun;

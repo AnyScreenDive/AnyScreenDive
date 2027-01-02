@@ -19,7 +19,7 @@ import {
 import { FULL_M12_TASKS } from "./full-m12-presets.mjs";
 import { FULL_M345_TASKS } from "./full-m345-presets.mjs";
 import { TERMINAL_SNAPSHOT_EXPR, clearBrowserCacheReadOnly, evalPageReadOnly } from "./dom-checks.mjs";
-import { VERIFIER_HELPERS, isBusinessWriteRequest, verifyWebSimTask } from "./verifiers.mjs";
+import { MOCK_ALLOWED_TASKS, VERIFIER_HELPERS, isBusinessWriteRequest, verifyWebSimTask } from "./verifiers.mjs";
 
 export const FULL_TASKS = [...CURATED_TASKS, ...FULL_M12_TASKS, ...FULL_M345_TASKS];
 const FULL_BY_ID = new Map(FULL_TASKS.map((t) => [t.id, t]));
@@ -45,6 +45,30 @@ async function callChrome(ctx, toolName, args = {}) {
 async function fetchEvalState(baseUrl, timeoutMs = 5_000) {
   const res = await fetch(`${baseUrl}/api/__eval/state`, { signal: AbortSignal.timeout(timeoutMs) });
   if (!res.ok) throw new Error(`GET /api/__eval/state -> HTTP ${res.status}`);
+  return res.json();
+}
+
+function isBrowserMockTask(task) {
+  return task?.meta?.mockTarget === "browser" || MOCK_ALLOWED_TASKS.has(task?.id);
+}
+
+async function installServerFaults(baseUrl, rules, timeoutMs = 5_000) {
+  const res = await fetch(`${baseUrl}/api/__eval/fault`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ rules, replace: true }),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!res.ok) throw new Error(`POST /api/__eval/fault -> HTTP ${res.status}`);
+  return res.json();
+}
+
+async function clearServerFaults(baseUrl, timeoutMs = 5_000) {
+  const res = await fetch(`${baseUrl}/api/__eval/fault`, {
+    method: "DELETE",
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!res.ok) throw new Error(`DELETE /api/__eval/fault -> HTTP ${res.status}`);
   return res.json();
 }
 
@@ -194,6 +218,7 @@ async function prepareTask(task, ctx) {
     harPath: "",
     har: null,
     mockInstalled: false,
+    serverFaultInstalled: false,
   };
 
   try { await resetWebSim(baseUrl); } catch (err) { state.warnings.push(`reset: ${errMsg(err)}`); }
@@ -275,8 +300,17 @@ async function prepareTask(task, ctx) {
       name: /^fault-rule-\d+$/.test(String(rule?.name || "")) ? rule.name : `fault-rule-${idx + 1}`,
       minHits: 0,
     }));
-    await setup("set_http_mock", { rules: sanitizedRules, replace: true });
-    state.mockInstalled = true;
+    if (isBrowserMockTask(task)) {
+      await setup("set_http_mock", { rules: sanitizedRules, replace: true });
+      state.mockInstalled = true;
+    } else {
+      try {
+        await installServerFaults(baseUrl, sanitizedRules);
+        state.serverFaultInstalled = true;
+      } catch (err) {
+        state.warnings.push(`server_fault: ${errMsg(err)}`);
+      }
+    }
   }
 
   try {
@@ -325,6 +359,7 @@ async function prepareTask(task, ctx) {
         state.warnings.push(`har stop: ${errMsg(err)}`);
       }
     }
+    try { await clearServerFaults(baseUrl); } catch (err) { state.warnings.push(`clear_server_fault: ${errMsg(err)}`); }
     try { await callChrome(ctx, "clear_http_mock", {}); } catch (err) { state.warnings.push(`clear_http_mock: ${errMsg(err)}`); }
   };
 
@@ -346,8 +381,10 @@ async function verifyTask(task, execResult, prepState = {}, ctx = {}) {
     ? prepState.dom
     : (ctx?.coreUrl && ctx?.target ? await evalPageReadOnly({ coreUrl: ctx.coreUrl, token: ctx.token, target: ctx.target, expression: TERMINAL_SNAPSHOT_EXPR }) : null);
   let pageDiag = prepState?.pageDiag !== undefined ? prepState.pageDiag : null;
+  const needBrowserDiag = isBrowserMockTask(task) || !Array.isArray(evalState?.faultSummary?.rules);
   if (
     pageDiag === null &&
+    needBrowserDiag &&
     typeof ctx?.callDeviceTool === "function" &&
     task.meta?.expectedMockHits &&
     Object.keys(task.meta.expectedMockHits).length > 0
