@@ -27,6 +27,8 @@ import { resolveScrcpyServer } from "./scrcpy-server.ts";
 import {
   ENCODER_FAIL_RE,
   computePreFrameBackoffMs,
+  encodeRawScreencapToJpeg,
+  parseRawScreencapHeader,
   summarizeScrcpyFailure,
 } from "./scrcpy-utils.ts";
 import {
@@ -77,9 +79,12 @@ export {
 } from "./scrcpy-server.ts";
 export {
   computePreFrameBackoffMs,
+  encodeRawScreencapToJpeg,
   isValidScrcpyJar,
+  parseRawScreencapHeader,
   summarizeScrcpyFailure,
   truncateUtf8,
+  type RawScreencapHeader,
 } from "./scrcpy-utils.ts";
 
 type DisconnectMeta = { readonly errorCode: string; readonly recoverable: boolean };
@@ -191,7 +196,7 @@ export class ScrcpyDeviceSession {
   private latestSession: OspVideoPacket | null = null;
   private latestConfig: OspVideoPacket | null = null;
   private latestKeyframe: OspVideoPacket | null = null;
-  private hasDeltaSinceKeyframe = false;
+  private _hasDeltaSinceKeyframe = false;
   private consecutivePreFrameFailures = 0;
   private nextRetryAtMs = 0;
   private lastPreFrameError: string | null = null;
@@ -253,15 +258,19 @@ export class ScrcpyDeviceSession {
     };
   }
 
+  get hasDeltaSinceKeyframe(): boolean {
+    return this._hasDeltaSinceKeyframe;
+  }
+
   get needsKeyframeForSync(): boolean {
-    return this.hasDeltaSinceKeyframe;
+    return this._hasDeltaSinceKeyframe;
   }
 
   getInitialSyncPackets(): OspVideoPacket[] {
     const out: OspVideoPacket[] = [];
     if (this.latestSession) out.push(this.latestSession);
     if (this.latestConfig) out.push(this.latestConfig);
-    if (this.latestKeyframe && !this.hasDeltaSinceKeyframe) out.push(this.latestKeyframe);
+    if (this.latestKeyframe && !this._hasDeltaSinceKeyframe) out.push(this.latestKeyframe);
     return out;
   }
 
@@ -396,21 +405,41 @@ export class ScrcpyDeviceSession {
     });
   }
 
-  async captureScreenshot(signal?: AbortSignal): Promise<{ mimeType: "image/png"; width: number; height: number; dataBase64: string; generation: number }> {
+  async captureScreenshot(signal?: AbortSignal): Promise<{ mimeType: "image/jpeg" | "image/png"; width: number; height: number; dataBase64: string; generation: number }> {
     throwIfAborted(signal);
-    const res = await this.opts.adb.execBuffer(["-s", this.serial, "exec-out", "screencap", "-p"], {
+    const rawRes = await this.opts.adb.execRawScreenCap(this.serial, {
       timeoutMs: OSP_TIMEOUTS_MS.SCREENSHOT,
       signal,
     });
     throwIfAborted(signal);
-    const captureErr = classifyScreencapOutput(this.serial, res);
+    if (rawRes.exitCode !== 0 || rawRes.stdout.byteLength === 0) {
+      throw classifyScreencapOutput(this.serial, rawRes)!;
+    }
+    const header = parseRawScreencapHeader(rawRes.stdout);
+    if (header) {
+      const encoded = await encodeRawScreencapToJpeg(rawRes.stdout, header);
+      throwIfAborted(signal);
+      return {
+        mimeType: "image/jpeg",
+        width: encoded.width,
+        height: encoded.height,
+        dataBase64: encoded.dataBase64,
+        generation: this.targetGeneration,
+      };
+    }
+    const pngRes = await this.opts.adb.execBuffer(["-s", this.serial, "exec-out", "screencap", "-p"], {
+      timeoutMs: OSP_TIMEOUTS_MS.SCREENSHOT,
+      signal,
+    });
+    throwIfAborted(signal);
+    const captureErr = classifyScreencapOutput(this.serial, pngRes);
     if (captureErr) throw captureErr;
-    const dims = parsePngDimensions(res.stdout);
+    const dims = parsePngDimensions(pngRes.stdout);
     return {
       mimeType: "image/png",
       width: dims?.width ?? this.width,
       height: dims?.height ?? this.height,
-      dataBase64: Buffer.from(res.stdout).toString("base64"),
+      dataBase64: Buffer.from(pngRes.stdout).toString("base64"),
       generation: this.targetGeneration,
     };
   }
@@ -423,7 +452,7 @@ export class ScrcpyDeviceSession {
     this.clearPendingClipboardAcks();
     this.deviceClipboard = null;
     this.latestSession = this.latestConfig = this.latestKeyframe = null;
-    this.hasDeltaSinceKeyframe = false;
+    this._hasDeltaSinceKeyframe = false;
     this.contact = { phase: "idle", generation: this.contact.generation + 1 };
 
     const stack = new AsyncDisposableStack();
@@ -461,17 +490,10 @@ export class ScrcpyDeviceSession {
       const options = createScrcpyOptions(scid, this.opts.quality ?? "sharp");
       const serializer = new ScrcpyControlMessageSerializer(options);
 
-      const fwd = await this.opts.adb.execDevice(this.serial, ["forward", "tcp:0", `localabstract:scrcpy_${scid}`], {
+      const port = await this.opts.adb.forwardTcp(this.serial, "tcp:0", `localabstract:scrcpy_${scid}`, {
         timeoutMs: 5_000,
         signal: combinedSignal,
       });
-      if (fwd.exitCode !== 0) {
-        throw new OspPluginError({ status: 500, errorCode: CORE_ERROR_CODES.INTERNAL_ERROR, message: fwd.stderr.trim() || "adb forward failed" });
-      }
-      const port = Number.parseInt(fwd.stdout.trim(), 10);
-      if (!Number.isInteger(port) || port < 1 || port > 65535) {
-        throw new OspPluginError({ status: 500, errorCode: CORE_ERROR_CODES.INTERNAL_ERROR, message: `Invalid forwarded port: ${fwd.stdout.trim()}` });
-      }
       await this.opts.adb.trackForward(this.serial, port);
       let forwardRemoved = false;
       const removeForward = async () => {
@@ -770,9 +792,9 @@ export class ScrcpyDeviceSession {
         this.latestConfig = pkt;
       } else if (pkt.kind === "keyframe") {
         this.latestKeyframe = pkt;
-        this.hasDeltaSinceKeyframe = false;
+        this._hasDeltaSinceKeyframe = false;
       } else if (pkt.kind === "delta") {
-        this.hasDeltaSinceKeyframe = true;
+        this._hasDeltaSinceKeyframe = true;
       }
       for (const listener of this.packetListeners) listener(pkt);
     }

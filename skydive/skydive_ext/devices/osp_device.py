@@ -37,6 +37,7 @@ from skydive_ext.devices._feedback import (
 from skydive_ext.devices.h264_decoder import (
     FrameRingBuffer,
     H264StreamDecoder,
+    compute_decoder_stream_size,
     parse_h264_sps_dimensions,
     parse_jpeg_dimensions,
 )
@@ -74,6 +75,7 @@ from skydive_ext.devices.protocol import (
     DeviceCapabilities,
     DeviceFrame,
     DevicePlatform,
+    ScreenCaptureEmptyError,
     normalize_foreground_state,
 )
 from skydive_ext.engine.credentials import is_loopback_url, resolve_http_proxy, sanitize_no_proxy
@@ -106,6 +108,7 @@ __all__ = [
     "OspDeviceBackend",
     "OspFrame",
     "OspMockTracker",
+    "ScreenCaptureEmptyError",
     "build_core_ssl_context",
     "build_device_http_url",
     "build_device_ws_url",
@@ -185,6 +188,7 @@ class OspDeviceBackend:
         self._stream_size: tuple[int, int] = (0, 0)
         self._has_ffmpeg = shutil.which("ffmpeg") is not None
         self._prefer_jpeg_tier = not self._has_ffmpeg
+        self.last_screenshot_error: str | None = None
         self._decoder: H264StreamDecoder | None = None
         self._stream_task: asyncio.Task[None] | None = None
         self._poll_task: asyncio.Task[None] | None = None
@@ -279,20 +283,18 @@ class OspDeviceBackend:
     def _apply_meta(self, meta: Any, generation: Any = None) -> None:
         if isinstance(generation, int) and not isinstance(generation, bool) and generation >= 0:
             self._generation = generation
-        if isinstance(meta, dict):
-            target_id = meta.get("activeTargetId") or meta.get("targetId")
-            if isinstance(target_id, str) and target_id:
-                self._target_id = target_id
-            url = str(meta.get("currentUrl") or meta.get("current_url") or "").strip()
-            if url:
-                self._current_url = url
-            if "observedAlert" in meta:
-                self._record_observed_alert(meta.get("observedAlert"))
-            if "foreground" in meta:
-                self._record_foreground(meta.get("foreground"))
-            if self.on_device_meta is not None:
-                gen = generation if isinstance(generation, int) and not isinstance(generation, bool) else None
-                self.on_device_meta(meta, gen)
+        if not isinstance(meta, dict):
+            return
+        if isinstance(tid := meta.get("activeTargetId") or meta.get("targetId"), str) and tid:
+            self._target_id = tid
+        if url := str(meta.get("currentUrl") or meta.get("current_url") or "").strip():
+            self._current_url = url
+        if "observedAlert" in meta:
+            self._record_observed_alert(meta.get("observedAlert"))
+        if "foreground" in meta:
+            self._record_foreground(meta.get("foreground"))
+        if self.on_device_meta is not None:
+            self.on_device_meta(meta, generation if isinstance(generation, int) and not isinstance(generation, bool) else None)
 
     async def _probe_device_meta(self) -> None:
         list_url = f"{self.base_url}/api/v1/devices?pluginId={quote(self.plugin_id, safe='')}"
@@ -454,23 +456,23 @@ class OspDeviceBackend:
             self._h264_config = fr.payload
             if dims := parse_h264_sps_dimensions(fr.payload):
                 self._stream_size = dims
+                out_w, out_h = compute_decoder_stream_size(*dims, max_edge=self.max_edge)
+                if self._decoder is not None:
+                    self._decoder.reconfigure(out_w, out_h, config_annexb=fr.payload) if (self._decoder.width, self._decoder.height) != (out_w, out_h) else self._decoder.feed_config(fr.payload)
             return
-        if fr.kind in (FRAME_H264_KEY, FRAME_H264_DELTA) and fr.payload:
-            if self._prefer_jpeg_tier:
+        if fr.kind not in (FRAME_H264_KEY, FRAME_H264_DELTA) or not fr.payload or self._prefer_jpeg_tier:
+            return
+        if self._decoder is None and self._stream_size[0] > 0 and self._stream_size[1] > 0:
+            dec = H264StreamDecoder(*compute_decoder_stream_size(*self._stream_size, max_edge=self.max_edge), on_frame=self._on_decoded_rgb)
+            if self._h264_config:
+                dec.feed_config(self._h264_config)
+            if not dec.start():
+                self._prefer_jpeg_tier = True
+                self._ensure_screenshot_poll()
                 return
-            if self._decoder is None and self._stream_size[0] > 0 and self._stream_size[1] > 0:
-                dec = H264StreamDecoder(
-                    self._stream_size[0], self._stream_size[1], on_frame=self._on_decoded_rgb
-                )
-                if dec.start():
-                    self._decoder = dec
-                else:
-                    self._prefer_jpeg_tier = True
-                    self._ensure_screenshot_poll()
-                    return
-            if self._decoder is not None:
-                chunk = (self._h264_config + fr.payload) if (fr.kind == FRAME_H264_KEY and self._h264_config) else fr.payload
-                self._decoder.feed(chunk)
+            self._decoder = dec
+        if self._decoder is not None:
+            self._decoder.feed_video(fr.payload, is_keyframe=(fr.kind == FRAME_H264_KEY))
 
     def _handle_text_message(self, text: str) -> None:
         with contextlib.suppress(ValueError):
@@ -543,13 +545,29 @@ class OspDeviceBackend:
             if rem > 0.0:
                 eff_timeout = max(0.5, min(eff_timeout, rem))
         resp = await self._client.get(url, headers=self._headers(), params=params or None, timeout=eff_timeout)
+        def _empty(msg: str) -> ScreenCaptureEmptyError:
+            self.last_screenshot_error = "SCREEN_CAPTURE_EMPTY"
+            return ScreenCaptureEmptyError(msg)
+
+        if resp.status_code >= 400:
+            err_body: Any = None
+            with contextlib.suppress(ValueError):
+                err_body = resp.json()
+            err_d = err_body if isinstance(err_body, dict) else {}
+            if resp.status_code == 422 or err_d.get("errorCode") == "SCREEN_CAPTURE_EMPTY":
+                raise _empty(str(err_d.get("message") or err_d.get("error") or "SCREEN_CAPTURE_EMPTY"))
         resp.raise_for_status()
         payload = resp.json()
+        if isinstance(payload, dict) and payload.get("errorCode") == "SCREEN_CAPTURE_EMPTY":
+            raise _empty(str(payload.get("message") or payload.get("error") or "SCREEN_CAPTURE_EMPTY"))
         raw_b64 = str(payload.get("dataBase64") or "")
         img_bytes = base64.b64decode(raw_b64) if raw_b64 else b""
-        dims = parse_jpeg_dimensions(img_bytes) if img_bytes else None
-        if not img_bytes or dims is None or (img_bytes[:2] == b"\xff\xd8" and img_bytes[-2:] != b"\xff\xd9"):
+        if not img_bytes:
+            raise _empty("empty screenshot payload")
+        dims = parse_jpeg_dimensions(img_bytes)
+        if dims is None or (img_bytes[:2] == b"\xff\xd8" and img_bytes[-2:] != b"\xff\xd9"):
             raise ValueError("OSP screenshot returned empty or corrupt image frame")
+        self.last_screenshot_error = None
         w = int(payload.get("width") or dims[0])
         h = int(payload.get("height") or dims[1])
         self._apply_meta(payload.get("meta"), payload.get("generation"))
@@ -886,6 +904,8 @@ class OspDeviceBackend:
             return latest if frame_strictly_after_mono(latest, since_mono, wall_since) else None
 
         fi, pi, last_sig = await _probe()
+        if fi == 0 and pi == 0 and (fresh := _reuse_fresh()) is not None:
+            return fresh
         if fi == 0 and pi == 0 and (time.monotonic() - since_mono) < 0.25:
             await asyncio.sleep(0.06)
             fi, pi, last_sig = await _probe()

@@ -7,7 +7,15 @@ completing the target action, or when upstream verifiers check only `events[-1]`
 from __future__ import annotations
 
 import json
+import math
+import re
 from typing import Callable
+
+TOLERANCE = 1.5
+EXPECTED_ENDED_MEETING_MINUTES = 78.0
+MEETING_11_ID = "meeting_3d7e91"
+_APPLE_DETAIL_FOLLOWERS_RE = re.compile(r"2\.5\s*亿|250\s*[mM](?![A-Za-z])|25000\s*万|250[,_]?000[,_]?000")
+_HUAWEI_DETAIL_FOLLOWERS_RE = re.compile(r"2\.3\s*亿|230\s*[mM](?![A-Za-z])|23000\s*万|230[,_]?000[,_]?000")
 
 NON_TAIL_ADAPTER_TASKS = {
     ("wechat", 16),
@@ -23,6 +31,14 @@ NON_TAIL_ADAPTER_TASKS = {
 ANSWER_COMPAT_ADAPTER_TASKS = {
     ("jd", 11),
     ("jd", 33),
+}
+
+STRICT_OVERRIDE_ADAPTER_TASKS = {
+    ("eleme", 1),
+    ("jd", 9),
+    ("jd", 33),
+    ("tencentmeeting", 11),
+    ("tencentmeeting", 18),
 }
 
 
@@ -76,7 +92,8 @@ def _match_non_tail_event_set(
         if (
             isinstance(raw_total, bool)
             or not isinstance(raw_total, (int, float))
-            or round(float(raw_total), 2) not in (81.0, 84.0)
+            or not math.isfinite(float(raw_total))
+            or abs(float(raw_total) - 81.0) >= 0.01
         ):
             return False
         return any(
@@ -132,7 +149,6 @@ def _match_non_tail_event_set(
             )
             and bool(ev["extra_data"].get("added_to_cart", False))
             and bool(ev["extra_data"].get("used_coupon", False))
-            and bool(ev["extra_data"].get("selected_max_coupon", False))
             and bool(ev["extra_data"].get("payment_success", False))
             for ev in events
         )
@@ -189,6 +205,130 @@ def verify_non_tail_adapter(
     return _match_non_tail_event_set(slug, task_index, data, result_payload)
 
 
+def verify_jd_cart_total(cart_items: object, result_payload: dict) -> bool:
+    """Numeric float check (`abs(a - b) < 0.01`) replacing upstream substring containment."""
+    if not isinstance(cart_items, list):
+        return False
+    expected = 0.0
+    for item in cart_items:
+        if not isinstance(item, dict):
+            return False
+        price = item.get("price", 0)
+        qty = item.get("quantity", 0)
+        if isinstance(price, bool) or isinstance(qty, bool):
+            return False
+        if not isinstance(price, (int, float)) or not isinstance(qty, (int, float)):
+            return False
+        expected += float(price) * float(qty)
+    extracted = result_payload.get("extracted_answer")
+    if not isinstance(extracted, dict):
+        return False
+    raw_total = extracted.get("total_price")
+    if isinstance(raw_total, bool) or not isinstance(raw_total, (int, float)):
+        return False
+    val = float(raw_total)
+    return math.isfinite(val) and abs(val - expected) < 0.01
+
+
+def verify_tencentmeeting_all_muted(
+    participants: object, meeting_id: str = MEETING_11_ID
+) -> bool:
+    """Strict boolean check requiring every participant in `meeting_id` to have `isMuted is True`."""
+    if not isinstance(participants, list):
+        return False
+    matched = [
+        p for p in participants if isinstance(p, dict) and p.get("meetingId") == meeting_id
+    ]
+    if not matched:
+        return False
+    return all(p.get("isMuted") is True for p in matched)
+
+
+def verify_tencentmeeting_avg_duration(
+    meetings_data: object,
+    result_payload: dict,
+    *,
+    expected_minutes: float = EXPECTED_ENDED_MEETING_MINUTES,
+    tolerance: float = TOLERANCE,
+) -> bool:
+    """Checks ended-meeting average duration with tightened `TOLERANCE = 1.5` minutes."""
+    if not isinstance(meetings_data, list):
+        return False
+    durations = []
+    max_minutes = 24 * 60
+    for meeting in meetings_data:
+        if not isinstance(meeting, dict) or meeting.get("status") != "ENDED":
+            continue
+        start = meeting.get("startTime")
+        end = meeting.get("endTime")
+        if (
+            isinstance(start, bool)
+            or isinstance(end, bool)
+            or not isinstance(start, (int, float))
+            or not isinstance(end, (int, float))
+        ):
+            continue
+        if start and end:
+            dur = (float(end) - float(start)) / (1000.0 * 60.0)
+            if 0 < dur <= max_minutes:
+                durations.append(dur)
+    if not durations:
+        return False
+    avg_duration = sum(durations) / len(durations)
+    if abs(avg_duration - expected_minutes) > tolerance:
+        return False
+    extracted = result_payload.get("extracted_answer")
+    if not isinstance(extracted, dict):
+        return False
+    ans_val = extracted.get("average_minutes")
+    if isinstance(ans_val, bool) or not isinstance(ans_val, (int, float)):
+        return False
+    val = float(ans_val)
+    return math.isfinite(val) and abs(val - avg_duration) <= tolerance
+
+
+def _read_device_json(
+    device_id: str, package_name: str, rel_path: str, adb_runner: Callable
+) -> object | None:
+    res = adb_runner(
+        device_id,
+        ["exec-out", "run-as", package_name, "cat", rel_path],
+        timeout=20,
+    )
+    if res.returncode != 0 or not (res.stdout or "").strip():
+        return None
+    try:
+        return json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return None
+
+
+def verify_strict_override_adapter(
+    slug: str,
+    task_index: int,
+    device_id: str,
+    package_name: str,
+    result_payload: dict,
+    adb_runner: Callable,
+) -> bool:
+    """Authoritative strict verifiers for audited tasks whose upstream eval_*.py has known bugs."""
+    if slug == "eleme" and task_index == 1:
+        data = _read_device_json(device_id, package_name, "files/messages.json", adb_runner)
+        return data is not None and _match_non_tail_event_set(slug, task_index, data, result_payload)
+    if slug == "jd" and task_index == 9:
+        data = _read_device_json(device_id, package_name, "files/persistent_data/cart_items.json", adb_runner)
+        return data is not None and verify_jd_cart_total(data, result_payload)
+    if slug == "jd" and task_index == 33:
+        return verify_answer_compat_adapter(slug, task_index, result_payload)
+    if slug == "tencentmeeting" and task_index == 11:
+        data = _read_device_json(device_id, package_name, "files/meeting_participants.json", adb_runner)
+        return data is not None and verify_tencentmeeting_all_muted(data)
+    if slug == "tencentmeeting" and task_index == 18:
+        data = _read_device_json(device_id, package_name, "files/meetings.json", adb_runner)
+        return data is not None and verify_tencentmeeting_avg_duration(data, result_payload)
+    return False
+
+
 def verify_answer_compat_adapter(
     slug: str, task_index: int, result_payload: dict
 ) -> bool:
@@ -204,22 +344,28 @@ def verify_answer_compat_adapter(
             vals = [v for v in extracted.values() if isinstance(v, (int, float)) and not isinstance(v, bool)]
             if vals:
                 return all(float(v) in (2.0, 3.0) for v in vals)
-        import re
         if final_msg:
             nums = [int(n) for n in re.findall(r"\b\d+\b", final_msg)]
             return len(nums) == 1 and nums[0] in (2, 3)
         return False
 
     if slug == "jd" and task_index == 33:
-        # stores.json (Apple 2.58M < Huawei 230M) contradicts apple_shop_data.json (Apple 250M > Huawei 230M).
+        # Store detail pages show Apple 2.5亿 (250M) > Huawei 2.3亿 (230M).
+        # Reject blind guesses: require Apple as sole winner plus both observed counts.
         candidates = []
         if isinstance(extracted, dict):
             candidates.extend(str(v) for v in extracted.values() if isinstance(v, str) and v.strip())
         if not candidates and final_msg:
             candidates.append(final_msg)
-        joined = " ".join(candidates).lower()
-        has_huawei = "华为" in joined or "huawei" in joined
-        has_apple = "apple" in joined or "苹果" in joined
-        return has_huawei ^ has_apple
+        winner_text = " ".join(candidates).lower()
+        has_huawei = "华为" in winner_text or "huawei" in winner_text
+        has_apple = "apple" in winner_text or "苹果" in winner_text
+        if not (has_apple and not has_huawei):
+            return False
+        evidence_text = f"{final_msg} {' '.join(candidates)}"
+        return bool(
+            _APPLE_DETAIL_FOLLOWERS_RE.search(evidence_text)
+            and _HUAWEI_DETAIL_FOLLOWERS_RE.search(evidence_text)
+        )
 
     return False

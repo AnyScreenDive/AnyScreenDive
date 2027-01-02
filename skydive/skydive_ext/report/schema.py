@@ -221,6 +221,16 @@ class RunSummary(BaseModel):
             fk = self.meta["failure_kind"]
             if fk in FAILURE_KINDS:
                 self.failure_kind = fk  # type: ignore[assignment]
+        if self.outcome in ("pass", "inconclusive"):
+            prior_fk = self.failure_kind or (
+                str(self.meta["failure_kind"]).strip()
+                if isinstance(self.meta.get("failure_kind"), str) and str(self.meta["failure_kind"]).strip()
+                else None
+            )
+            if prior_fk:
+                self.meta.setdefault("initial_failure_kind", prior_fk)
+            self.failure_kind = None
+            self.meta.pop("failure_kind", None)
         if self.total_wall_sec is None and isinstance(self.meta.get("total_wall_sec"), int | float):
             self.total_wall_sec = float(self.meta["total_wall_sec"])
         if not self.cross_stage_ledger:
@@ -269,6 +279,8 @@ class CanonicalRunModel(BaseModel):
     setupSteps: list[dict[str, Any]] = Field(default_factory=list)
     roiCrops: list[dict[str, Any]] = Field(default_factory=list)
     crossStageLedger: list[dict[str, Any]] = Field(default_factory=list)
+    appTransitions: list[str] = Field(default_factory=list)
+    recordingError: str | None = None
     startedAtMs: int | None = None
     tokenUsage: dict[str, Any] | None = None
 

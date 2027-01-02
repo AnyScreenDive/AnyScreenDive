@@ -36,8 +36,37 @@ RUN_CARD_FILENAME = "run-card.json"
 MERGED_INTO_MARKER = ".merged_into.json"
 _STATUS_LABELS = {
     "compiling": "正在拆解任务…", "running": "执行中…", "passed": "已完成",
-    "failed": "未通过", "inconclusive": "无法判定", "stopped": "已停止", "interrupted": "已手动接管",
+    "failed": "未通过", "inconclusive": "无法判定", "stopped": "已停止", "interrupted": "已中断",
 }
+_TIMEOUT_ERROR_TOKENS = ("llm_timeout", "budget_exhausted", "wall_budget_exceeded", "timed out", "timeout")
+_MANUAL_REASON_TOKENS = (
+    "manual", "takeover", "user_cancel", "user cancel", "user_abort", "user abort",
+    "user_stop", "user stop", "user_interrupt", "user interrupt", "手动", "接管",
+)
+
+
+def _is_timeout_or_budget_failure(failure_kind: str | None, fatal_error: str, meta: Mapping[str, Any]) -> bool:
+    if str(failure_kind or "").strip().lower() in ("timeout", "wall_budget_exceeded"):
+        return True
+    if str(meta.get("failure_kind") or "").strip().lower() in ("timeout", "wall_budget_exceeded"):
+        return True
+    if str(meta.get("error_code") or "").strip().upper() in ("LLM_TIMEOUT", "BUDGET_EXHAUSTED"):
+        return True
+    blob = " ".join(
+        str(x or "") for x in (fatal_error, meta.get("interrupt_reason"), meta.get("fatal_error"), meta.get("error"))
+    ).lower()
+    return any(tok in blob for tok in _TIMEOUT_ERROR_TOKENS)
+
+
+def _is_manual_takeover(meta: Mapping[str, Any], fatal_error: str, *, failure_kind: str | None = None) -> bool:
+    if meta.get("interrupted") is not True or _is_timeout_or_budget_failure(failure_kind, fatal_error, meta):
+        return False
+    if meta.get("manual_takeover") is True:
+        return True
+    if str(meta.get("interrupt_source") or "").strip().lower() in ("user", "manual"):
+        return True
+    reason = str(meta.get("interrupt_reason") or "").strip().lower()
+    return any(tok in reason for tok in _MANUAL_REASON_TOKENS)
 _V_ALIASES = {
     "impossible": "inconclusive", "inconclusive": "inconclusive", "pass": "pass", "passed": "pass",
     "fail": "fail", "failed": "fail", "timeout": "fail", "max_steps": "fail", "error": "fail", "skipped": "skipped",
@@ -502,18 +531,21 @@ def resolve_run_metrics(
     raw_tools = meta.get("attempted_write_tools") if isinstance(meta.get("attempted_write_tools"), list) else (eff_sum or {}).get("attempted_write_tools")
     attempted_tools = [str(x) for x in raw_tools if str(x).strip()] if isinstance(raw_tools, list) else []
     fk_raw = meta.get("failure_kind") if isinstance(meta.get("failure_kind"), str) else (eff_sum or {}).get("failure_kind")
+    is_timeout_meta = _is_timeout_or_budget_failure(str(fk_raw) if fk_raw in FAILURE_KINDS else None, fatal, meta)
     derived_fk = None if incomplete else resolve_failure_kind(
-        outcome=outcome, fatal_error=fatal, interrupted=bool(meta.get("interrupted")),
+        outcome=outcome, fatal_error=fatal, interrupted=bool(meta.get("interrupted")) and not is_timeout_meta,
         stages=[
             {"status": outcomes.get(i, {}).get("status"), "error": outcomes.get(i, {}).get("error"), "audit": audits.get(i)}
             for i in (active or st_ids)
         ],
     )
-    if fk_raw in FAILURE_KINDS:
-        failure_kind: str | None = str(fk_raw)
-        if failure_kind in ("assertion_failed", "timeout") and derived_fk in ("max_steps", "wall_budget_exceeded", "interrupted"):
+    if outcome in ("pass", "inconclusive"):
+        failure_kind: str | None = None
+    elif fk_raw in FAILURE_KINDS:
+        failure_kind = str(fk_raw)
+        if failure_kind in ("assertion_failed", "timeout") and derived_fk in ("max_steps", "wall_budget_exceeded"):
             failure_kind = derived_fk
-        elif failure_kind == "assertion_failed" and bool(meta.get("interrupted")):
+        elif failure_kind == "assertion_failed" and (derived_fk == "interrupted" or (bool(meta.get("interrupted")) and not is_timeout_meta)):
             failure_kind = "interrupted"
     elif incomplete:
         failure_kind = None
@@ -553,13 +585,22 @@ def build_canonical_run_card(run_dir: str | Path, *, status_override: str | None
     ticks_m, ckpts_m, seg_st = state["ticks_by_stage"], state["ckpts_by_stage"], state["segment_by_stage"]
     pi_map, is_term = pi_review_stage_map(pi_raw), eff_sum is not None or isinstance(pi_raw, Mapping)
     eff_meta = (eff_sum or {}).get("meta") if isinstance((eff_sum or {}).get("meta"), Mapping) else {}
+    is_timeout = _is_timeout_or_budget_failure(m.failure_kind, m.fatal_error, eff_meta)
     if status_override is not None and status_override in _STATUS_LABELS:
         status = status_override
         is_term = status in ("passed", "failed", "inconclusive", "stopped", "interrupted")
-    elif eff_meta.get("interrupted") is True:
+    elif is_timeout and is_term and m.outcome == "fail":
+        status = "failed"
+    elif eff_meta.get("interrupted") is True and not is_timeout:
         status = "interrupted"
     else:
         status = ("passed" if m.outcome == "pass" else ("inconclusive" if m.outcome == "inconclusive" else "failed")) if is_term else "running"
+    if status in ("failed", "interrupted") and is_timeout:
+        status_label = "执行超时"
+    elif status == "interrupted":
+        status_label = "已手动接管" if _is_manual_takeover(eff_meta, m.fatal_error, failure_kind=m.failure_kind) else "已中断"
+    else:
+        status_label = _STATUS_LABELS[status]
 
     def _norm_roi(items: Sequence[Any] | None, stage_idx: int | None = None) -> list[dict[str, Any]]:
         out = []
@@ -669,11 +710,12 @@ def build_canonical_run_card(run_dir: str | Path, *, status_override: str | None
     setup_tools_events = [t for t in state["tools"] if int(t.get("stage_index") or 0) <= 0]
     setup_p = [{"id": f"tool_{i}", "tool": str(t.get("tool_name") or ""), "label": str(t.get("tool_name") or ""), "status": "done" if t.get("ok", True) else "error", "detail": compact_text(t.get("summary") or t.get("error") or "", 160) or None, "durationMs": float(t.get("elapsed_ms") or 0.0)} for i, t in enumerate(setup_tools_events, start=1)]
     vid_rel, rep_rel = rp((eff_sum or {}).get("recording_path") or "recording.mp4"), rp((eff_sum or {}).get("report_path") or "report.html")
-    has_vid = bool(vid_rel and (out_dir / vid_rel).is_file() and (out_dir / vid_rel).stat().st_size > 0)
+    vid_file_exists = bool(vid_rel and (out_dir / vid_rel).is_file() and (out_dir / vid_rel).stat().st_size > 0)
+    vid_dur = probe_video_duration_ms(out_dir / vid_rel) if (vid_file_exists and vid_rel) else None
+    has_vid = bool(vid_dur is not None and vid_dur > 0)
     has_rep = bool(rep_rel and (out_dir / rep_rel).is_file())
     poster = next((c for c in ("frames/ckpt_S01_settled.jpg", "frames/ckpt_S01.jpg", *(s["frameRelativePath"] for s in stages_p if s["frameRelativePath"]), *(t["frameRelativePath"] for t in ticks_p if t["frameRelativePath"]), "frames/tick_001.jpg") if c and (out_dir / c).is_file()), None)
     max_ev_ms = max((float(ev[k]) for ev in events for k in ("video_time_ms", "video_end_ms") if isinstance(ev.get(k), int | float)), default=0.0)
-    vid_dur = probe_video_duration_ms(out_dir / vid_rel) if has_vid and vid_rel else None
     tl_ms = max(max_ev_ms, float(vid_dur or 0.0)) + sum(float(s.get("video_duration_ms") or s.get("wall_ms") or 0.0) for s in segs_raw)
     tu = ((eff_sum or {}).get("meta") or {}).get("token_usage") if isinstance((eff_sum or {}).get("meta"), Mapping) else None
     tu_dict = {k: int(tu[k]) for k in ("input", "output", "cached") if isinstance(tu.get(k), int | float)} if isinstance(tu, Mapping) else {}
@@ -694,8 +736,12 @@ def build_canonical_run_card(run_dir: str | Path, *, status_override: str | None
     )
     pi_err = (str(pi_err_src or "").strip() or None) if pi_fail else None
     err_text = (("" if (m.fatal_error == _MISSING_SUMMARY_FATAL and pi_err) else m.fatal_error) or pi_err or None) if is_term else None
+    raw_transitions = eff_meta.get("app_transitions") if isinstance(eff_meta.get("app_transitions"), list) else (eff_sum or {}).get("app_transitions")
+    app_transitions = [t for x in (raw_transitions if isinstance(raw_transitions, list) else ()) if (t := str(x or "").strip())]
+    raw_rec_err = eff_meta.get("recording_error") if eff_meta.get("recording_error") is not None else (eff_sum or {}).get("recording_error")
+    recording_error = (str(raw_rec_err).strip() or None) if raw_rec_err is not None else None
     return CanonicalRunModel(
-        runId=m.run_id, status=status, statusLabel=_STATUS_LABELS[status], outcome=m.outcome if is_term else None,
+        runId=m.run_id, status=status, statusLabel=status_label, outcome=m.outcome if is_term else None,
         failureKind=m.failure_kind if is_term else None,
         inconclusiveCount=m.inconclusive_count, hasWriteAction=m.has_write_action,
         attemptedWriteTools=list(m.attempted_write_tools), isTerminal=is_term, stages=stages_p,
@@ -706,7 +752,8 @@ def build_canonical_run_card(run_dir: str | Path, *, status_override: str | None
         reportURLString=rep_rel if has_rep else None, videoURLString=vid_rel if has_vid else None, posterURLString=poster,
         runDirectoryPath=str(out_dir), hasReportFile=has_rep, totalTimelineSec=round(tl_ms / 1000.0, 3) if tl_ms > 0 else (round(m.exec_sec, 3) if m.exec_sec > 0 else None),
         strongReview=strong_raw, piReview=pi_card, segments=segs_card, setupSteps=setup_p, roiCrops=_norm_roi(collect_roi_crops(eff_sum, auds)),
-        crossStageLedger=ledger_p, startedAtMs=int(plan.get("started_at_ms") or (eff_sum or {}).get("started_at_ms") or 0) or None, tokenUsage=tu_dict or None,
+        crossStageLedger=ledger_p, appTransitions=app_transitions, recordingError=recording_error,
+        startedAtMs=int(plan.get("started_at_ms") or (eff_sum or {}).get("started_at_ms") or 0) or None, tokenUsage=tu_dict or None,
     )
 
 

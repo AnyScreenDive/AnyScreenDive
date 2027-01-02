@@ -21,6 +21,7 @@ from skydive_agent.types import ActionCommand, ActionResult, ScreenFrame, format
 from skydive_ext.devices.protocol import extract_frame_target_meta
 
 from ._runtime_alerts import (
+    VisualOscillationDetector,
     assess_page_change,
     chrome_bar_diff_ratio,
     consume_pending_alert_note,
@@ -169,6 +170,7 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
         self._last_visual_target_gen: int | None = None
         self._last_stage_observation_note = ""
         self._stage_last_action_point: tuple[int, int] | None = None
+        self._oscillation_detector = VisualOscillationDetector()
 
     def _store_captured_frame(self, frame: ScreenFrame, label: str) -> ScreenFrame:
         self._frame_seq += 1
@@ -309,6 +311,7 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
         turns = getattr(self.memory, "_turns", None)
         cur_len = len(turns) if isinstance(turns, list) else 0
         if clear_turns:
+            self._oscillation_detector.reset()
             dropped = int(self.memory.stats().get("kept_turns", 0))
             if dropped > 0:
                 self.memory.clear()
@@ -548,7 +551,7 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
     async def _build_loop_note(
         self, *, premature: bool, web_zero_later: bool, gui_actions_count: int, stage_sub_count: int,
         hit_wait_cap: bool, consecutive_waits: int, cycle_len: int, recent_sigs: list[str], has_real: bool,
-        page_changed: bool | None = None, unchanged_frame_count: int = 0,
+        page_changed: bool | None = None, unchanged_frame_count: int = 0, oscillation_alert: str = "",
     ) -> str:
         if premature:
             note = (
@@ -588,6 +591,8 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
             note = f"{note}\n{g}\n{health_note}" if note else f"{g}\n{health_note}"
         if alert_note := self._consume_pending_alert_note():
             note = f"{note}\n{alert_note}" if note else alert_note
+        if oscillation_alert:
+            note = f"{note}\n{oscillation_alert}" if note else oscillation_alert
         return note
 
     @staticmethod
@@ -632,6 +637,9 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
         final_status, pending_frame, last_dims = "max_steps", None, None
         last_clean_jpg = initial_frame.jpeg_bytes if (initial_frame and initial_frame.jpeg_bytes) else None
         self._stage_last_action_point = None
+        self._oscillation_detector.reset()
+        if initial_frame is not None:
+            self._oscillation_detector.observe(initial_frame)
         stage_start_turn = len(self._memory_turns(0))
         stage_min_gui, stage_sub_count, override_max_steps, stage_deadline = self._next_stage_bounds
         self._next_stage_bounds = (0, 0, None, None)
@@ -827,9 +835,10 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
                     recent_verbs = [*recent_verbs, frozenset(r.command.verb.lower() for r in step_results)][-12:]
                     recent_trans = [*recent_trans, page_changed][-12:]
                 cycle_len = _detect_mobile_cycle(recent_sigs, recent_verbs, recent_trans) if (had_gui and not is_wait and not stale_gen) else 0
+                osc_alert = (self._oscillation_detector.observe(raw_post) or "") if (had_gui and not is_wait and not stale_gen and raw_post is not None) else ""
                 hit_step_cap = ((action_steps >= max_steps) or (wait_steps >= max_wait_steps)) and not fast_done
                 hit_burst_cap, hit_wait_cap = (burst_steps >= burst_cap) and not fast_done, consecutive_waits >= wait_reflect_thresh
-                if not ((not step_results) or fast_done or fast_esc or (not had_gui and not is_readonly_tool) or cycle_len > 0 or hit_burst_cap or hit_wait_cap or hit_step_cap):
+                if not ((not step_results) or fast_done or fast_esc or (not had_gui and not is_readonly_tool) or cycle_len > 0 or bool(osc_alert) or hit_burst_cap or hit_wait_cap or hit_step_cap):
                     pending_frame, from_reflect = (None if is_readonly_tool else post_frame), False
                     summary = "; ".join(f"{r.command.raw} -> {'OK' if r.ok else f'ERR({r.error})'}" for r in step_results)
                     if marker_pt is not None:
@@ -851,7 +860,7 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
                 )
                 premature = (fast_done and stage_min_gui >= 2 and gui_actions_count < stage_min_gui and not premature_reflected) or web_zero_later
                 trouble = (
-                    any(not r.ok and r.error not in ("STALE_TARGET_GENERATION", "stale_target_generation") for r in burst_results) or cycle_len > 0 or fast_esc or not has_real
+                    any(not r.ok and r.error not in ("STALE_TARGET_GENERATION", "stale_target_generation") for r in burst_results) or cycle_len > 0 or bool(osc_alert) or fast_esc or not has_real
                     or not step_results or hit_burst_cap or hit_wait_cap or premature
                 )
                 mode_low = self.cfg.agent.reflect_mode.lower()
@@ -866,7 +875,7 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
                     stage_sub_count=stage_sub_count, hit_wait_cap=hit_wait_cap, consecutive_waits=consecutive_waits,
                     cycle_len=cycle_len, recent_sigs=recent_sigs, has_real=has_real,
                     page_changed=bool(page_changed) if (had_gui and not is_wait) else None,
-                    unchanged_frame_count=unchanged_frame_count,
+                    unchanged_frame_count=unchanged_frame_count, oscillation_alert=osc_alert,
                 )
                 await self._emit("reflection.started", step=step)
                 report = await self.reflector.evaluate(

@@ -70,7 +70,7 @@ class SidecarAuditor:
 
     def __init__(
         self, *, run_id: str = "run", base_url: str | None = None, api_key: str | None = None,
-        model: str | None = None, dialect: str = "", provider: str = "", slot_id: int | None = None, concurrency: int = 4,
+        model: str | None = None, dialect: str = "", provider: str = "", slot_id: int | None = None, concurrency: int = 3,
         enabled: bool = True, max_edge: int = 1470, quality: int = 65, defer_until_drain: bool = False,
         client: httpx.AsyncClient | None = None, timeout_s: float = DEFAULT_AUDIT_TIMEOUT_S, on_result: Any | None = None,
         raw_goal: str = "", run_context: dict[str, Any] | None = None,

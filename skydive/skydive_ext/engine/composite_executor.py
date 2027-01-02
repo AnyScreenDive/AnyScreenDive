@@ -27,7 +27,7 @@ from .credentials import DEFAULT_TOOL_TIMEOUT_S, mask_secret_args, redact_text_s
 from .parser_ext import _URL_PLACEHOLDER_RE, resolve_url_placeholder
 from .replan_policy import should_block_implicit_relaunch
 
-_INTER_TAP_SPACING_S = 0.180
+_INTER_TAP_SPACING_S = 0.040
 _OPEN_URL_DWELL_S = 0.850
 DEFAULT_OPEN_URL_DEDUP_WINDOW_S = 6.0
 DEFAULT_OPEN_URL_DEDUP_SETTLE_S = 0.8
@@ -646,7 +646,10 @@ class CompositeMobileExecutor:
                     nx1, ny1 = _to_norm(float(args["x1"]), float(args["y1"]), frame, self.coord_space)
                     nx2, ny2 = _to_norm(float(args["x2"]), float(args["y2"]), frame, self.coord_space)
                     dur = int(args.get("duration_ms", 220)) if verb == "swipe" else max(120, min(2000, int(args.get("duration_ms", 300))))
-                ctrl = await self.device.swipe(nx1, ny1, nx2, ny2, duration_ms=dur)
+                if verb == "drag" and callable(drag_fn := getattr(self.device, "drag", None)):
+                    ctrl = await drag_fn(nx1, ny1, nx2, ny2, duration_ms=dur)
+                else:
+                    ctrl = await self.device.swipe(nx1, ny1, nx2, ny2, duration_ms=dur)
                 return await self._finish(cmd, t0, verb, pre_ref, is_video, ctrl.ok, ctrl.error, control=ctrl)
 
             if verb == "clear_text":

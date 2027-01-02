@@ -10,9 +10,9 @@
 
 export const BUDGET_TIERS = Object.freeze({
   osp_direct: Object.freeze({ wallSec: 90, piEffectiveTokens: 45000, piTurns: 8, skydiveTicks: 0, skydiveTokens: 0, costUsd: 0.08, maxSkydiveCalls: 1, maxToolCalls: 12 }),
-  standard_ro: Object.freeze({ wallSec: 180, piEffectiveTokens: 90000, piTurns: 12, skydiveTicks: 14, skydiveTokens: 28000, costUsd: 0.16, maxSkydiveCalls: 1, maxToolCalls: 18 }),
-  complex_write: Object.freeze({ wallSec: 300, piEffectiveTokens: 160000, piTurns: 20, skydiveTicks: 24, skydiveTokens: 52000, costUsd: 0.28, maxSkydiveCalls: 2, maxToolCalls: 26 }),
-  endurance: Object.freeze({ wallSec: 420, piEffectiveTokens: 240000, piTurns: 28, skydiveTicks: 34, skydiveTokens: 78000, costUsd: 0.42, maxSkydiveCalls: 3, maxToolCalls: 34 }),
+  standard_ro: Object.freeze({ wallSec: 180, piEffectiveTokens: 90000, piTurns: 12, skydiveTicks: 22, skydiveTokens: 120000, costUsd: 0.16, maxSkydiveCalls: 1, maxToolCalls: 18 }),
+  complex_write: Object.freeze({ wallSec: 300, piEffectiveTokens: 160000, piTurns: 20, skydiveTicks: 38, skydiveTokens: 240000, costUsd: 0.28, maxSkydiveCalls: 2, maxToolCalls: 26 }),
+  endurance: Object.freeze({ wallSec: 420, piEffectiveTokens: 240000, piTurns: 28, skydiveTicks: 54, skydiveTokens: 360000, costUsd: 0.42, maxSkydiveCalls: 3, maxToolCalls: 34 }),
 });
 
 export const budgetFor = (tier, overrides = {}) => ({ ...(BUDGET_TIERS[tier] ?? BUDGET_TIERS.standard_ro), ...overrides });

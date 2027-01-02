@@ -1,8 +1,214 @@
 /**
  * Shared Android target, timeout, device-file, pure-OSP, and bridge helpers for `appsim`.
  */
+import fs from "node:fs";
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
 import { callBridge, runAdb } from "./adb-bridge.mjs";
 import { extractAssistantText } from "./omnilife-verifiers.mjs";
+
+const HOME_INTENT_ARGS = Object.freeze([
+  "shell", "am", "start", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.HOME",
+]);
+const HOME_INTENT_CMD = "am start -a android.intent.action.MAIN -c android.intent.category.HOME";
+const APP_CONTROL_TOKEN_HEADER = "X-AnyScreenDive-Token";
+
+function createAbortError(message = "aborted") {
+  const err = new Error(message);
+  err.name = "AbortError";
+  err.code = "ABORT_ERR";
+  return err;
+}
+
+function postOspHomeKey(deviceId, ctx, signal) {
+  const rawBase = ctx?.coreUrl ?? ctx?.coreControl?.baseUrl ?? ctx?.target?.baseUrl ?? ctx?.core?.baseUrl ?? ctx?.core?.url;
+  if (typeof rawBase !== "string" || !rawBase.trim()) return Promise.resolve({ ok: false, reason: "no_core_url" });
+  const pluginId = String(ctx?.target?.pluginId || "usb-android");
+  const token = String(ctx?.token ?? ctx?.coreControl?.token ?? ctx?.core?.token ?? "").trim();
+  const caCertPath = ctx?.caCertPath ?? ctx?.coreControl?.caCertPath ?? null;
+  const endpoint = `${rawBase.trim().replace(/\/+$/, "")}/api/v1/devices/${encodeURIComponent(pluginId)}/${encodeURIComponent(String(deviceId))}/input`;
+  const payload = JSON.stringify({ events: [{ type: "system_key", key: "home" }] });
+  return new Promise((resolve, reject) => {
+    let target;
+    try {
+      target = new URL(endpoint);
+    } catch (err) {
+      resolve({ ok: false, reason: err instanceof Error ? err.message : String(err) });
+      return;
+    }
+    const transport = target.protocol === "https:" ? https : http;
+    let ca;
+    if (target.protocol === "https:" && typeof caCertPath === "string" && caCertPath) {
+      try {
+        ca = fs.readFileSync(caCertPath);
+      } catch {
+        ca = undefined;
+      }
+    }
+    const headers = {
+      accept: "application/json",
+      "content-type": "application/json; charset=utf-8",
+      "content-length": String(Buffer.byteLength(payload)),
+      ...(token ? { authorization: `Bearer ${token}`, [APP_CONTROL_TOKEN_HEADER]: token } : {}),
+    };
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (signal) signal.removeEventListener("abort", onAbort);
+      fn(value);
+    };
+    const onAbort = () => {
+      req.destroy();
+      finish(reject, createAbortError("OSP home key aborted"));
+    };
+    const req = transport.request(target, { method: "POST", headers, ...(ca ? { ca } : {}) }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => {
+        const text = Buffer.concat(chunks).toString("utf8");
+        let parsed = null;
+        if (text.trim()) {
+          try {
+            parsed = JSON.parse(text);
+          } catch {
+            parsed = null;
+          }
+        }
+        const ok = (res.statusCode ?? 0) >= 200 && (res.statusCode ?? 0) < 300 && parsed?.ok !== false;
+        finish(resolve, ok ? { ok: true, via: "osp" } : { ok: false, status: res.statusCode ?? 0, reason: text.slice(0, 200) });
+      });
+      res.on("error", (err) => finish(resolve, { ok: false, reason: err.message }));
+    });
+    const timer = setTimeout(() => {
+      req.destroy();
+      finish(resolve, { ok: false, reason: "osp_input_timeout" });
+    }, 3_000);
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    req.on("error", (err) => finish(resolve, { ok: false, reason: err.message }));
+    req.write(payload);
+    req.end();
+  });
+}
+
+export function adbSmartsocketShell(deviceId, shellCmd, { host = "127.0.0.1", port, timeoutMs = 5_000, signal } = {}) {
+  const envPort = Number.parseInt(String(process.env.ANDROID_ADB_SERVER_PORT ?? "").trim(), 10);
+  const serverPort = Number.isInteger(port) && port > 0 ? port : Number.isInteger(envPort) && envPort > 0 ? envPort : 5037;
+  const encodePacket = (msg) => {
+    const body = Buffer.from(msg, "utf8");
+    return Buffer.concat([Buffer.from(body.length.toString(16).padStart(4, "0"), "ascii"), body]);
+  };
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let buf = Buffer.alloc(0);
+    let stage = "transport_status";
+    let output = Buffer.alloc(0);
+    const socket = net.createConnection({ host, port: serverPort });
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      if (signal) signal.removeEventListener("abort", onAbort);
+      socket.destroy();
+    };
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      fn(value);
+    };
+    const onAbort = () => finish(reject, createAbortError("ADB smartsocket aborted"));
+    const timer = timeoutMs > 0 ? setTimeout(() => finish(reject, new Error(`ADB smartsocket timed out after ${timeoutMs}ms`)), timeoutMs) : null;
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    const consume = () => {
+      while (!settled) {
+        if (stage === "stream") {
+          if (buf.length > 0) {
+            output = Buffer.concat([output, buf]);
+            buf = Buffer.alloc(0);
+          }
+          return;
+        }
+        if (stage === "transport_fail" || stage === "shell_fail") {
+          if (buf.length < 4) return;
+          const failLen = Number.parseInt(buf.subarray(0, 4).toString("ascii"), 16);
+          if (!Number.isFinite(failLen) || failLen < 0) return finish(reject, new Error("ADB smartsocket malformed FAIL length"));
+          if (buf.length < 4 + failLen) return;
+          const msg = buf.subarray(4, 4 + failLen).toString("utf8");
+          return finish(reject, new Error(`ADB smartsocket FAIL: ${msg}`));
+        }
+        if (buf.length < 4) return;
+        const status = buf.subarray(0, 4).toString("ascii");
+        buf = buf.subarray(4);
+        if (status === "FAIL") {
+          stage = stage === "transport_status" ? "transport_fail" : "shell_fail";
+          continue;
+        }
+        if (status !== "OKAY") return finish(reject, new Error(`ADB smartsocket unexpected status: ${status}`));
+        if (stage === "transport_status") {
+          stage = "shell_status";
+          socket.write(encodePacket(`shell:${shellCmd}`));
+        } else {
+          stage = "stream";
+        }
+      }
+    };
+    socket.on("connect", () => socket.write(encodePacket(`host:transport:${deviceId}`)));
+    socket.on("data", (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      consume();
+    });
+    socket.on("end", () => {
+      if (stage === "stream") return finish(resolve, output.toString("utf8"));
+      finish(reject, new Error(`ADB smartsocket closed prematurely during ${stage}`));
+    });
+    socket.on("error", (err) => finish(reject, err));
+  });
+}
+
+export async function pressAndroidHome(deviceId, ctx = {}, signal) {
+  if (!deviceId) throw new Error("pressAndroidHome requires deviceId");
+  const effectiveSignal = signal ?? ctx?.signal;
+  if (effectiveSignal?.aborted) throw createAbortError("pressAndroidHome aborted");
+  const osp = await postOspHomeKey(deviceId, ctx, effectiveSignal);
+  if (osp.ok) return osp;
+  if (!ctx?.adbBin) {
+    try {
+      const stdout = await adbSmartsocketShell(deviceId, HOME_INTENT_CMD, {
+        port: ctx?.adbServerPort,
+        timeoutMs: 5_000,
+        signal: effectiveSignal,
+      });
+      if (!/\bError:/i.test(stdout) && !/\bError type\b/i.test(stdout)) {
+        return { ok: true, via: "smartsocket", stdout: stdout.trim() };
+      }
+    } catch (err) {
+      if (effectiveSignal?.aborted) throw err;
+    }
+  }
+  const res = await runAdb(deviceId, [...HOME_INTENT_ARGS], {
+    timeoutMs: 10_000,
+    signal: effectiveSignal,
+    adbBin: ctx?.adbBin,
+  });
+  const text = `${res.stdout}\n${res.stderr}`.trim();
+  if (res.code !== 0 || /\bError:/i.test(text) || /\bError type\b/i.test(text)) {
+    throw new Error(`pressAndroidHome failed for ${deviceId}: ${text || `exit ${res.code}`}`);
+  }
+  return { ok: true, via: "adb_cli", stdout: res.stdout.trim() };
+}
 
 export function pickPrimaryTarget(targets) {
   const map = targets && typeof targets === "object" ? targets : {};
@@ -189,7 +395,7 @@ export function isTimeoutExecResult(execResult) {
   );
 }
 
-export async function runBridgeVerify({ deviceId, app, taskIndex, finalMessage, execResult, signal, backupDir }) {
+export async function runBridgeVerify({ deviceId, app, taskIndex, finalMessage, prompt, execResult, signal, backupDir }) {
   const success =
     execResult?.outcome === "error" ? false : execResult?.exitCode === undefined ? true : execResult.exitCode === 0;
   const timedOut = isTimeoutExecResult(execResult);
@@ -199,6 +405,7 @@ export async function runBridgeVerify({ deviceId, app, taskIndex, finalMessage, 
       deviceId,
       app,
       taskIndex,
+      ...(typeof prompt === "string" && prompt.trim() ? { prompt } : {}),
       result: { success, final_message: finalMessage, timedOut },
       ...(backupDir ? { backupDir } : {}),
     },

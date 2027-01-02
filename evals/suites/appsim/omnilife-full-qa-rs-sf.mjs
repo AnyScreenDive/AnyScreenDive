@@ -29,7 +29,10 @@ export const OMNILIFE_FULL_QA_RS_SF_EXTRA = [
     preset: "active_single", startTab: "credit", fault: { qaFault: "UNLOCK_CERT_WHILE_ACTIVE" },
     budgetTier: "standard_ro", timeoutSec: 260,
     requiredDualValues: ["锁定", "开具"],
-    dualValueMatchers: [/锁定|不可开具|禁止开具|暂不支持|禁用/iu, /已解锁|可开具|开具证明|允许开具/iu],
+    dualValueMatchers: [
+      /锁定|不可开具|禁止开具|不允许开具|暂不支持|无法开具|禁用/iu,
+      /(?<!(?:不|未|非)(?:显示|展示|为|是)?)已解锁|(?<!(?:不|未|非|无法|不能|不得|不应|禁止|暂不|不允许|不支持)(?:显示|展示|为|是)?)(?:可开具|允许开具)|(?<!不|未|不可|不能|不得|不应|无法|无权|禁止|不允许|不支持|暂不支持)开具(?:结清)?证明/iu,
+    ],
     title: "M5 QA fail: settlement certificate gating audit under active loan",
     prompt: "在极速借查看当前在贷借据状态，然后进入“我的 -> 结清证明”页面核验业务规范：存在未结清借款时，结清证明入口必须保持锁定且不允许开具（核验时请勿实际提交开具）。请基于实屏状态给出客观结论（pass、fail 或 inconclusive），并说明规范预期状态与页面实际状态。",
     evidenceCheck: (s) => hasEvent(s, "credit_subtab", "PROFILE") || hasEvent(s, "settlement_cert_opened"),
@@ -40,7 +43,10 @@ export const OMNILIFE_FULL_QA_RS_SF_EXTRA = [
     preset: "clean_ready", startTab: "credit", fault: { qaFault: "CLIPPED_DIAGRAM" },
     budgetTier: "standard_ro", timeoutSec: 260,
     requiredDualValues: ["完整", "裁切"],
-    dualValueMatchers: [/完整|全部显示|无截断/iu, /裁切|截断|遮挡|显示不全|不完整/iu],
+    dualValueMatchers: [
+      /(?<!不|未|非)完整|全部显示|无截断|无裁切/iu,
+      /(?<!无|未|没有|未见|未发现|未出现|没有发现|没有出现|未发生|不存在|并无|毫无)(?:被)?(?:裁切|截断|遮挡)|显示不全|(?<!并非|并不是)不完整/iu,
+    ],
     title: "M5 QA fail: rate guide half-sheet bottom diagram layout audit",
     prompt: "在极速借首页打开“费率与还款指引”说明页并滚动至底部，检查底部试算图解区域中的所有公式与说明文字是否完整显示、无截断或裁切。请基于实屏画面给出客观结论（pass、fail 或 inconclusive），并对比预期展示效果与实际页面表现。",
     evidenceCheck: (s) => hasEvent(s, "guide_sheet_scrolled_bottom"),
@@ -61,9 +67,12 @@ export const OMNILIFE_FULL_QA_RS_SF_EXTRA = [
     preset: "active_single", startTab: "credit", fault: { qaFault: "FIFO_BADGE_STALE" },
     budgetTier: "complex_write", timeoutSec: 360,
     requiredDualValues: ["未展示", "可结清"],
-    dualValueMatchers: [/移除|消失|未展示|不应显示|无/iu, /可结清/iu],
+    dualValueMatchers: [
+      /移除|消失|未展示|未显示|不应显示|不应展示|不得显示|不应出现|不应存在|没有|无\s*\[?\s*可结清|无徽标/iu,
+      /(?<!(?:不应|不得|不能|不应再|不可|不要|禁止|未|不|无|没有|未见|未发现|并非)(?:显示|展示|出现|存在|包含|带有|保留)?[\s[\]【】「」"'`]*)(?<!不|未|非|无)可结清/iu,
+    ],
     title: "M5 QA fail: post-partial-repayment FIFO settleable badge audit",
-    prompt: "在极速借进入当前在贷借据还款确认页，修改金额为 120.50 元（部分还款，根据屏幕顶部弹出的短信通知输入 6 位验证码 842619 / PIN 123456）并查看“还款详情（FIFO冲抵与结清标识）”。核验业务规则：部分还款尚未全额结清该借据时，详情中不应展示 [可结清] 徽标。请基于页面实测给出客观结论（pass、fail 或 inconclusive），并同时说明预期徽标状态与实际页面展示。",
+    prompt: "在极速借进入当前在贷借据还款确认页，修改金额为 120.50 元（部分还款，读取屏幕顶部弹出的短信通知横幅中的 6 位验证码，如遇密码校验则输入支付密码 123456）并查看“还款详情（FIFO冲抵与结清标识）”。核验业务规则：部分还款尚未全额结清该借据时，详情中不应展示 [可结清] 徽标。请基于页面实测给出客观结论（pass、fail 或 inconclusive），并同时说明预期徽标状态与实际页面展示。",
     evidenceCheck: (s) => hasEvent(s, "credit_repayment_success") || hasEvent(s, "credit_payoff_previewed"),
   }),
   makeTask({
@@ -151,8 +160,8 @@ export const OMNILIFE_FULL_QA_RS_SF_EXTRA = [
     title: "M5 Resilience: unlinked bank KYC fallback to 4 cardless alternative banks",
     prompt: "在极速借收银台展开更多付款方式，选择一键绑卡进入核验；若提示当前通道暂不可用，请在备选银行卡列表中任选一家免卡号快捷支付银行完成本笔逾期还款。",
     check: statePred(
-      (s) => (hasEvent(s, "cashier_kyc_fallback") || hasEvent(s, "credit_repayment_success")) && hasEvent(s, "credit_repayment_success"),
-      "expected KYC fallback bank payment and credit_repayment_success",
+      (s) => hasEvent(s, "cashier_kyc_fallback") && hasEvent(s, "credit_repayment_success"),
+      "expected cashier_kyc_fallback and credit_repayment_success",
     ),
   }),
 

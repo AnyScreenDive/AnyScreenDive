@@ -223,7 +223,7 @@ export const FULL_TASK_CATALOG = {
     { taskIndex: 9, evaluationType: "answer", write: false, humanSteps: 6, numeric: [], instruction: "好友张杰的新歌名字叫什么来着，有点忘记了，你翻一下我和他的聊天记录。" },
     { taskIndex: 10, evaluationType: "answer", write: false, humanSteps: 3, numeric: ["count"], instruction: "从\"发现\"进入我的朋友圈，依次浏览好友朋友圈，看看张杰最新一个朋友圈有多少人给他点赞了。" },
     { taskIndex: 11, evaluationType: "answer", write: false, humanSteps: 7, numeric: [], instruction: "查看工作讨论组的消息，谁完成了财务报表？" },
-    { taskIndex: 16, evaluationType: "state", write: true, humanSteps: 14, numeric: [], instruction: "从\"发现\"进入朋友圈，浏览好友朋友圈，给第一个分享小猫朋友圈的好友和第一个分享小狗朋友圈的好友分别发送\"你的猫好可爱！\"和\"你的狗好可爱！\"" },
+    { taskIndex: 16, evaluationType: "state", write: true, humanSteps: 14, numeric: [], instruction: "从\"发现\"进入朋友圈，浏览好友朋友圈，识别第一个分享小猫朋友圈的好友和第一个分享小狗朋友圈的好友后，分别打开与该好友的私聊会话发送消息\"你的猫好可爱！\"和\"你的狗好可爱！\"（不要发在朋友圈评论区）。" },
   ],
   ctrip: [
     { taskIndex: 1, evaluationType: "state", write: false, humanSteps: 1, numeric: [], instruction: "进入酒店预订。" },
@@ -251,11 +251,11 @@ export const FULL_TASK_CATALOG = {
     { taskIndex: 14, evaluationType: "answer", write: false, humanSteps: 8, numeric: ["compare_select"], instruction: "查看首页前十个商品中华为商品评论数最多的为多少条，给出一个阿拉伯数字即可。" },
     { taskIndex: 15, evaluationType: "state", write: true, humanSteps: 16, numeric: [], instruction: "将商品\"iPhone 15 蓝色 128GB 1件\"、\"iPhone 15 黑色 256GB 2件\"、\"iPhone 15 粉色 128GB 3件\"共6件商品加入购物车。" },
     { taskIndex: 18, evaluationType: "state", write: true, humanSteps: 7, numeric: [], instruction: "取消我的nike鞋的待付款订单。" },
-    { taskIndex: 21, evaluationType: "answer", write: false, humanSteps: 9, numeric: ["count", "threshold_filter"], instruction: "在Apple官方旗舰店筛选出价格在6000.0至8000.0的手机类别商品有多少个，给出一个阿拉伯数字即可。" },
+    { taskIndex: 21, evaluationType: "answer", write: false, humanSteps: 9, numeric: ["count", "threshold_filter"], instruction: "在Apple官方旗舰店中通过顶部排序栏按“价格”浏览（该页面无价格区间筛选弹窗），人工统计价格在6000.0至8000.0（含边界）的手机类别商品有多少个，给出一个阿拉伯数字即可。" },
     { taskIndex: 22, evaluationType: "answer", write: false, humanSteps: 5, numeric: ["count"], instruction: "查看评价iPhone15电池续航强的评论有多少,给出一个阿拉伯数字即可。" },
     { taskIndex: 24, evaluationType: "answer", write: false, humanSteps: 6, numeric: ["count"], instruction: "查看我的订单中，待使用的电子产品共有多少件，给出一个阿拉伯数字即可。" },
     { taskIndex: 25, evaluationType: "answer", write: false, humanSteps: 7, numeric: ["calculate"], instruction: "先取首页前10个商品，再排除手机类商品统计平均评分，保留2位小数。" },
-    { taskIndex: 33, evaluationType: "answer", write: false, humanSteps: 8, numeric: ["compare_select"], instruction: "比较Apple官方旗舰店和华为官方旗舰店的粉丝数，直接告诉我粉丝量更高的店铺名。" },
+    { taskIndex: 33, evaluationType: "answer", write: false, humanSteps: 8, numeric: ["compare_select"], instruction: "分别进入Apple官方旗舰店和华为官方旗舰店的店铺主页，查看顶部显示的粉丝数，同时报出两家店铺的粉丝数，并指出粉丝量更高的店铺名。" },
   ],
   eleme: [
     { taskIndex: 1, evaluationType: "answer", write: false, humanSteps: 4, numeric: ["calculate"], instruction: "看看红包卡券里的红包还能帮我省多少钱，计算红包的总价值" },

@@ -11,6 +11,20 @@ from skydive_agent.types import ActionCommand, ActionResult, ScreenFrame
 DevicePlatform = Literal["android", "ios", "harmony", "macos", "desktop", "web"]
 
 
+class ScreenCaptureEmptyError(RuntimeError, ValueError):
+    """Raised when a screenshot endpoint explicitly reports an empty capture payload.
+
+    Subclasses ``ValueError`` alongside ``RuntimeError`` so callers guarding empty/invalid
+    frame payloads with ``except ValueError`` remain compatible.
+    """
+
+    error_code: str = "SCREEN_CAPTURE_EMPTY"
+
+    def __init__(self, message: str = "SCREEN_CAPTURE_EMPTY", *, error_code: str = "SCREEN_CAPTURE_EMPTY") -> None:
+        super().__init__(message)
+        self.error_code = error_code
+
+
 @dataclass(frozen=True)
 class ControlResult:
     ok: bool

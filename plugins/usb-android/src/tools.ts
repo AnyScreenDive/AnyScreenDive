@@ -106,7 +106,7 @@ export const FOREGROUND_SNAPSHOT_MARKERS = {
 
 export const FOREGROUND_DUMP_CMD = [
   `echo ${FOREGROUND_SNAPSHOT_MARKERS.window}`,
-  "dumpsys window 2>/dev/null | grep -E 'Window #[0-9]+ |mCurrentFocus=|mFocusedApp=|mHoldScreenWindow=|FLAG_SECURE|isStatusBarKeyguard=|isKeyguardShowing=|mShowingLockscreen=|mKeyguardShowing=|KeyguardServiceDelegate|showing=|mShowing=|mAttrs='",
+  "dumpsys window 2>/dev/null | grep -E 'Window #[0-9]+ |mCurrentFocus=|mFocusedApp=|mHoldScreenWindow=|FLAG_SECURE|isStatusBarKeyguard=|isKeyguardShowing=|mShowingLockscreen=|mKeyguardShowing=|KeyguardServiceDelegate|showing=|mShowing=|mAttrs=|fl='",
   `echo ${FOREGROUND_SNAPSHOT_MARKERS.ime}`,
   "dumpsys input_method 2>/dev/null | grep -E 'mInputShown=' | head -n 8",
 ].join("; ");
