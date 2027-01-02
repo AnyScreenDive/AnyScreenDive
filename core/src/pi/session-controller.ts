@@ -7,7 +7,7 @@ import path from "node:path";
 import type { LlmEndpointConfig, RunCard } from "@anyscreendive/protocol";
 import PQueue from "p-queue";
 import { resolveLlmEndpoint } from "../llm/registry.ts";
-import { createSessionFetch } from "../llm/stream-fetch.ts";
+import { applyPiStreamRequestBounds, createSessionFetch } from "../llm/stream-fetch.ts";
 import type { SkydiveWebFixtureContext } from "../server/extension-types.ts";
 import { fileExists } from "../shared/utils.ts";
 import { isAskUserReplyText } from "./global-session-index.ts";
@@ -772,7 +772,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
             nextContext = { ...context, messages: pruned.messages as unknown as typeof context.messages };
           }
         }
-        return origStream(model, nextContext, { ...options, fetch: effectiveFetch });
+        return origStream(model, nextContext, applyPiStreamRequestBounds(options, effectiveFetch, this.activeDeadlineMs));
       };
       runtime.markRuntimeStreamFunction(wrapped, modelRuntime);
       agent.streamFunction = wrapped;

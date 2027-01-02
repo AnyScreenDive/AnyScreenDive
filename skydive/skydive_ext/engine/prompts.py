@@ -18,7 +18,7 @@ _ANDROID_NAV = {
 }
 _WEB_READINESS = (
     "Judge screen readiness strictly from the live screenshot: post-action network & visible-image settle runs automatically after every action. "
-    'When the live screenshot already shows rendered content, proceed directly to the next action or `done "ok"` — do NOT emit precautionary `wait 600`; '
+    "When the live screenshot already shows rendered content, proceed directly to the next action or `done` — do NOT emit precautionary `wait 600`; "
     "only emit `wait 600` when the live screenshot visibly shows an active loading spinner, skeleton placeholder, or blank container."
 )
 _DESKTOP_READINESS = (
@@ -33,7 +33,7 @@ _DESKTOP_PLATFORMS = frozenset({"web", "desktop", "macos"})
 _COMMON_HEAD = ("click X Y", "double_click X Y", "long_press X Y", "drag X1 Y1 X2 Y2")
 _DESKTOP_MID = ("scroll X Y DX DY", "move X Y", 'type "text"', "clear_text", "press back", "press enter", "press escape")
 _MOBILE_MID = ("swipe up", "swipe down", "swipe left", "swipe right", 'type "text"', "clear_text", "press back", "press enter", "press home", 'open_app "Package"')
-_COMMON_TAIL = ("app_tool tool_name key=value", "wait 600", 'done "ok"', 'unreachable "brief reason"')
+_COMMON_TAIL = ("app_tool tool_name key=value", "wait 600", 'done "brief observed facts or ok"', 'unreachable "brief reason"')
 SYSTEM_ALERT_TOOL_INSTRUCTIONS = (
     "- app_tool inspect_system_alert  (read-only check for an out-of-band OS system alert and its exact button labels)\n"
     '- app_tool dismiss_system_alert button="<exact>" [expected_alert_text="<text>"]  (explicitly click the chosen OS system alert button and verify dismissal)'
@@ -87,7 +87,7 @@ def build_mobile_system_prompt(
     )
     prompt = (
         f"You are a fast, precise {os_label} UI executor.\n"
-        'Your ONLY job is to perform the requested operational step on the screen and stop with `done "ok"` as soon as the target screen or action visibly completes.\n\n'
+        'Perform the requested operational step and stop with `done "<brief observed facts or ok>"` once the target state is visible.\n\n'
         f"Core Rules:\n- {coord_rule}\n- {nav_rule}\n"
         "- Stay inside the current target app: NEVER switch to unrelated external apps or system settings unless the step explicitly asks for them.\n"
         "- Operate in a strict 1-action-per-step closed loop: emit ONE action line and stop so you see the updated screenshot and red crosshair after EVERY action. Verify each tap with the red crosshair; if a click lands on the wrong target, compute the offset and adjust immediately instead of repeating the same coordinate.\n"
@@ -130,12 +130,12 @@ def build_step_goal_prompt(
         checklist = "\n".join(f"{i}. {item}" for i, item in enumerate(clean_subs, start=1))
         out = (
             f"Stage {step_index}/{total_steps}: {action_text.strip()}{url_hint}\n{preamble}\n{checklist}\n"
-            f'CRITICAL: Do NOT emit `done "ok"` until EVERY numbered sub-step above (1..{len(clean_subs)}) has been completed in order.'
+            f'CRITICAL: Complete ALL sub-steps (1..{len(clean_subs)}) in order before emitting `done "<observed facts or ok>"`.'
         )
     else:
         out = (
             f"Step {step_index}/{total_steps}: {action_text.strip()}{url_hint}\n"
-            'Perform only the operational action above and emit `done "ok"` once the target screen or state is visible.'
+            'Perform only the action above and emit `done "<brief observed facts or ok>"` once the state is visible.'
         )
     from skydive_ext.extensions import get_active_extension, invoke_flexible
 

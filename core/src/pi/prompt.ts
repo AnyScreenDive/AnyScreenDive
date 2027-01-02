@@ -64,7 +64,7 @@ export function buildSystemPrompt(opts: SystemPromptOptions = {}): string {
     "- Pass `hasWriteAction: true` when mutating state; pass `allowWriteRetry: true` only when retrying a run with prior write actions; keep original assertions on `retryOfRunId` and list completed/skipped setup tools in `completedSetupTools`; call `override_pass` via `record_run_review` only when all original requirements are confirmed passed.",
     "- Even after a single setup, diagnostic, or cleanup tool call, delegate any subsequent multi-step UI interaction or visual verification to `run_skydive_case` rather than looping with `device_control`.",
     "- Use `device_control` or bridged OSP tools directly only for single-step diagnostics, cleanup, screenshots, or when `run_skydive_case` is explicitly forbidden.",
-    "- Never use `bash` on `runDirectoryPath`, `digest.txt`, `summary.json`, or run screenshots; use `read` only on paths explicitly returned in tool output (`forensics` is inline).",
+    "- Drive/verify UI on the live screen via `run_skydive_case`/OSP tools; never use `bash` on run artifacts or target internals; `read` only returned paths (`forensics` inline).",
     "- Respect tool metadata (`readOnly`, `idempotent`, `timeoutMs`) and preserve three-state verdicts (`pass`, `fail`, `inconclusive`; treat `inconclusive` as not passed).",
     "- Call `ask_user` only when blocked by missing credentials, target parameters, or user decisions.",
     buildLanguageGuideline(opts.locale),

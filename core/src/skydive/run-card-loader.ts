@@ -218,10 +218,18 @@ function mergeStageWithSummary(rawStage: unknown, summaryStage: StageItem | unde
   const rec = asRec(rawStage);
   if (!rec) return summaryStage ?? null;
   const recFramePaths = collectRawStageFrames(rec);
+  const recStage = rec as Partial<StageItem> & {
+    exec_observation?: string | null;
+    final_reflection?: string | null;
+  };
   if (!summaryStage) {
-    return (recFramePaths.length > 0 ? { ...rec, framePaths: recFramePaths } : rec) as unknown as StageItem;
+    const execObs = recStage.execObservation ?? recStage.exec_observation;
+    return {
+      ...rec,
+      ...(recFramePaths.length > 0 ? { framePaths: recFramePaths } : {}),
+      ...(execObs !== undefined ? { execObservation: execObs } : {}),
+    } as unknown as StageItem;
   }
-  const recStage = rec as Partial<StageItem> & { final_reflection?: string | null };
   const recSkipped = recStage.stageStatus === "skipped" || recStage.isSuperseded === true;
   const preferSummaryAudit =
     recSkipped && Boolean(summaryStage.auditVerdict) && summaryStage.auditVerdict !== "skipped";
@@ -243,6 +251,8 @@ function mergeStageWithSummary(rawStage: unknown, summaryStage: StageItem | unde
     summaryStage.isSuperseded === true ||
     stageStatus === "skipped" ||
     supersededByReplan !== null;
+  const execObservation =
+    recStage.execObservation ?? recStage.exec_observation ?? summaryStage.execObservation ?? null;
   const finalReflection =
     recStage.finalReflection ?? recStage.final_reflection ?? summaryStage.finalReflection ?? null;
   return {
@@ -264,6 +274,7 @@ function mergeStageWithSummary(rawStage: unknown, summaryStage: StageItem | unde
       recStage.auditNeedsReview ?? summaryStage.auditNeedsReview ?? null,
     auditReviewReason:
       recStage.auditReviewReason ?? summaryStage.auditReviewReason ?? null,
+    execObservation,
     finalReflection,
     verificationState: preferSummaryAudit
       ? summaryStage.verificationState ?? recStage.verificationState
@@ -317,6 +328,7 @@ export function mergeCanonicalRunCardInto(live: RunCard, canonical: RunCard): Ru
           auditObserved: canonicalStage.auditObserved ?? liveStage.auditObserved ?? null,
           auditNeedsReview: canonicalStage.auditNeedsReview ?? liveStage.auditNeedsReview ?? null,
           auditReviewReason: canonicalStage.auditReviewReason ?? liveStage.auditReviewReason ?? null,
+          execObservation: canonicalStage.execObservation ?? liveStage.execObservation ?? null,
           finalReflection: canonicalStage.finalReflection ?? liveStage.finalReflection ?? null,
           verificationState: canonicalStage.verificationState ?? liveStage.verificationState,
           framePaths:

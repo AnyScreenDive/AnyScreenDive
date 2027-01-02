@@ -149,6 +149,7 @@ class StageOutcome(BaseModel):
     audit: AuditResult | None = None
     audit_observed: str | None = None
     final_reflection: str | None = None
+    exec_observation: str | None = None
     verification_state: Literal["audited_pass", "audited_fail", "audited_inconclusive", "executed_unverified"] | None = None
     superseded: bool = False
     superseded_by_replan: int | None = None

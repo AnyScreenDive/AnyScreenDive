@@ -115,6 +115,7 @@ class SessionCoordinator(SessionStageMixin):
         self.stage_seen_sigs: set[str] = set()
         self.stage_visited_urls: list[str] = []
         self._stage_last_reflection: str | None = None
+        self._stage_exec_observations: list[str] = []
         self.step_meta_by_index: dict[int, dict[str, Any]] = {}
         self.stage_has_assert: dict[int, bool] = {}
         self.superseded_stage_indices: set[int] = set()

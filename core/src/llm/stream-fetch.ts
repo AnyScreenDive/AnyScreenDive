@@ -33,8 +33,8 @@ export function createSessionFetch(opts: SessionFetchOptions = {}): SessionFetch
   const httpsProxy = env.HTTPS_PROXY ?? env.https_proxy ?? "";
   const remoteTimeouts = {
     connectTimeout: opts.connectTimeoutMs ?? 15_000,
-    headersTimeout: opts.headersTimeoutMs ?? 60_000,
-    bodyTimeout: opts.bodyTimeoutMs ?? 90_000,
+    headersTimeout: opts.headersTimeoutMs ?? 30_000,
+    bodyTimeout: opts.bodyTimeoutMs ?? 60_000,
   };
   const remoteAgent: Dispatcher =
     httpProxy || httpsProxy
@@ -85,5 +85,104 @@ export function buildLoopbackSafeEnv(
   return {
     NO_PROXY: value,
     no_proxy: value,
+  };
+}
+
+export interface PiStreamRequestBounds {
+  readonly timeoutMs: number;
+  readonly maxRetries: number;
+  readonly maxRetryDelayMs: number;
+}
+
+export interface PiStreamRequestBoundsOptions {
+  readonly defaultTimeoutMs?: number;
+  readonly maxRetries?: number;
+  readonly maxRetryDelayMs?: number;
+}
+
+/**
+ * Computes deadline-bounded Pi LLM stream request timeout and retry caps.
+ * Guarantees positive-integer `timeoutMs` (required by OpenAI/Anthropic SDKs)
+ * and disables provider retries near task deadlines to prevent timeout cascades.
+ */
+export function resolvePiStreamRequestBounds(
+  deadlineMs: number | null | undefined,
+  nowMs = Date.now(),
+  opts: PiStreamRequestBoundsOptions = {},
+): PiStreamRequestBounds {
+  const defaultTimeoutMs = Math.max(1, Math.floor(opts.defaultTimeoutMs ?? 45_000));
+  const defaultMaxRetries = Math.max(0, Math.floor(opts.maxRetries ?? 1));
+  const defaultMaxRetryDelayMs = Math.max(0, Math.floor(opts.maxRetryDelayMs ?? 3_000));
+  if (typeof deadlineMs !== "number" || !Number.isFinite(deadlineMs)) {
+    return {
+      timeoutMs: defaultTimeoutMs,
+      maxRetries: defaultMaxRetries,
+      maxRetryDelayMs: defaultMaxRetryDelayMs,
+    };
+  }
+  const remainingMs = Math.max(0, Math.floor(deadlineMs - nowMs));
+  const budgetedMs = remainingMs > 7_000 ? remainingMs - 2_000 : remainingMs;
+  return {
+    timeoutMs: Math.min(defaultTimeoutMs, Math.max(1_000, budgetedMs)),
+    maxRetries: remainingMs > 20_000 ? defaultMaxRetries : 0,
+    maxRetryDelayMs: Math.min(defaultMaxRetryDelayMs, Math.max(250, Math.floor(remainingMs * 0.1))),
+  };
+}
+
+/**
+ * Wraps a fetch implementation so each HTTP attempt (headers + streaming body)
+ * is bounded by `AbortSignal.timeout(timeoutMs)` composed with any caller signal.
+ * Never mutates `globalThis.fetch`.
+ */
+export function createBoundedAttemptFetch(
+  baseFetch: typeof globalThis.fetch,
+  timeoutMs: number,
+): typeof globalThis.fetch {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return baseFetch;
+  const boundedMs = Math.max(1, Math.floor(timeoutMs));
+  return (input, init) => {
+    const attemptSignal = AbortSignal.timeout(boundedMs);
+    const upstreamSignal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    const signal = upstreamSignal ? AbortSignal.any([upstreamSignal, attemptSignal]) : attemptSignal;
+    return baseFetch(input, { ...init, signal });
+  };
+}
+
+/** Merges caller Pi stream options with deadline-bounded timeout/retry caps and bounded fetch. */
+export function applyPiStreamRequestBounds<
+  TOptions extends {
+    timeoutMs?: number;
+    maxRetries?: number;
+    maxRetryDelayMs?: number;
+    fetch?: typeof globalThis.fetch;
+  },
+>(
+  options: TOptions | undefined,
+  baseFetch: typeof globalThis.fetch,
+  deadlineMs: number | null | undefined,
+  nowMs = Date.now(),
+  boundsOpts?: PiStreamRequestBoundsOptions,
+): TOptions & PiStreamRequestBounds & { fetch: typeof globalThis.fetch } {
+  const bounds = resolvePiStreamRequestBounds(deadlineMs, nowMs, boundsOpts);
+  const timeoutMs =
+    typeof options?.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.max(1, Math.floor(Math.min(options.timeoutMs, bounds.timeoutMs)))
+      : bounds.timeoutMs;
+  const maxRetries =
+    typeof options?.maxRetries === "number" && Number.isFinite(options.maxRetries) && options.maxRetries >= 0
+      ? Math.floor(Math.min(options.maxRetries, bounds.maxRetries))
+      : bounds.maxRetries;
+  const maxRetryDelayMs =
+    typeof options?.maxRetryDelayMs === "number" &&
+    Number.isFinite(options.maxRetryDelayMs) &&
+    options.maxRetryDelayMs > 0
+      ? Math.floor(Math.min(options.maxRetryDelayMs, bounds.maxRetryDelayMs))
+      : bounds.maxRetryDelayMs;
+  return {
+    ...(options ?? ({} as TOptions)),
+    timeoutMs,
+    maxRetries,
+    maxRetryDelayMs,
+    fetch: createBoundedAttemptFetch(baseFetch, timeoutMs),
   };
 }

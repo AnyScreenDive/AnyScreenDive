@@ -578,3 +578,103 @@ def test_splitter_no_keyword_gate_defaults_thinking_none_and_replan_strips_meta(
     coord._emit_plan([SplitStep(index=1, action="init")])
     coord._emit_plan([SplitStep(index=2, action="retry")], replan_attempt=1)
     assert "splitter" in emitted[0].meta and "splitter" not in emitted[1].meta and emitted[1].meta["replan_attempt"] == 1
+
+
+def test_splitter_25s_default_and_bounded_timeout_retry_with_deadline_clipping() -> None:
+    import inspect
+
+    from skydive_ext.engine._session_ops import build_replan_kwargs
+    from skydive_ext.engine.splitter import (
+        DEFAULT_SPLITTER_HTTP_TRANSIENT_RETRIES,
+        DEFAULT_SPLITTER_TIMEOUT_S,
+        SplitStep,
+        _call_splitter_with_repair,
+        replan_case_intent,
+        split_case_intent,
+    )
+    from skydive_ext.report.schema import StageOutcome
+
+    assert DEFAULT_SPLITTER_TIMEOUT_S == 25.0 and DEFAULT_SPLITTER_HTTP_TRANSIENT_RETRIES == 1
+    for fn in (split_case_intent, replan_case_intent, _call_splitter_with_repair):
+        sig = inspect.signature(fn)
+        assert sig.parameters["timeout_s"].default == 25.0
+        assert sig.parameters["http_transient_retries"].default == 1
+
+    coord_stub = SimpleNamespace(
+        _wall_deadline=lambda: time.monotonic() + 120.0,
+        _strong_endpoint=lambda: ("http://127.0.0.1:9/v1", "k", "m", "deepseek"),
+        plan=SplitPlan(raw_goal="Check page"),
+        _build_execution_context=lambda extra_note="": extra_note,
+        cfg=SimpleNamespace(provider="", slot_id=None, stateful_kv=False, chunk_steps=False, target_package="", app_mode="auto", thinking_level=None),
+        _registry=None, active_tk=None, _replan_fn=None, active_reporter=None,
+        device=SimpleNamespace(platform="web"),
+    )
+    rkw, _ = build_replan_kwargs(
+        coord_stub, SplitStep(index=1, action="Check"),
+        StageOutcome(run_id="r", stage_index=1, goal="Check", status="fail", steps=1), "retry",
+    )
+    assert rkw["timeout_s"] == 25.0
+
+    state = {"hits": 0, "hang_hits": {1}, "sleep": 0.45}
+
+    class _TimeoutRetryHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            state["hits"] += 1
+            if state["hits"] in state["hang_hits"]:
+                time.sleep(state["sleep"])
+            raw = json.dumps({
+                "choices": [{"message": {"content": json.dumps({"steps": [{"index": 1, "action": "Open home", "assert_spec": ""}]})}}]
+            }).encode()
+            with contextlib.suppress(Exception):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _TimeoutRetryHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+    try:
+        # Attempt 1 times out at timeout_s=0.18; outer wall budget allows 1 bounded fast retry -> recovers on hit 2.
+        state.update({"hits": 0, "hang_hits": {1}, "sleep": 0.45})
+        plan = asyncio.run(split_case_intent(
+            "Open home", base_url=base, api_key="k", model="m", use_cache=False,
+            timeout_s=0.18, max_repair_rounds=0,
+        ))
+        assert len(plan.steps) == 1 and state["hits"] == 2
+
+        # With shared deadline leaving ample room, transient timeout still retries once and recovers.
+        state.update({"hits": 0, "hang_hits": {1}, "sleep": 0.45})
+        plan_dl = asyncio.run(split_case_intent(
+            "Open home", base_url=base, api_key="k", model="m", use_cache=False,
+            timeout_s=0.18, max_repair_rounds=0, deadline_monotonic=time.monotonic() + 2.5,
+        ))
+        assert len(plan_dl.steps) == 1 and state["hits"] == 2
+
+        # Tight shared deadline: after attempt 1 times out, remaining <= 0.5s stops retry with BUDGET_EXHAUSTED.
+        state.update({"hits": 0, "hang_hits": {1, 2}, "sleep": 0.6})
+        t0 = time.monotonic()
+        with pytest.raises(_sllm.StructuredLLMError) as exc_clip:
+            asyncio.run(split_case_intent(
+                "Open home", base_url=base, api_key="k", model="m", use_cache=False,
+                timeout_s=0.25, max_repair_rounds=0, deadline_monotonic=time.monotonic() + 0.65,
+            ))
+        assert exc_clip.value.error_code == _sllm.BUDGET_EXHAUSTED and exc_clip.value.retryable is False
+        assert state["hits"] == 1 and (time.monotonic() - t0) < 0.8
+
+        # Persistent hang stops after 1 bounded retry (2 attempts total) with LLM_TIMEOUT.
+        state.update({"hits": 0, "hang_hits": {1, 2}, "sleep": 0.45})
+        with pytest.raises(_sllm.StructuredLLMError) as exc_both:
+            asyncio.run(split_case_intent(
+                "Open home", base_url=base, api_key="k", model="m", use_cache=False,
+                timeout_s=0.18, max_repair_rounds=0,
+            ))
+        assert exc_both.value.error_code == "LLM_TIMEOUT" and exc_both.value.attempts == 2 and state["hits"] == 2
+    finally:
+        srv.shutdown()
+        srv.server_close()

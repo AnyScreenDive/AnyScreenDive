@@ -933,3 +933,64 @@ def test_write_interrupted_tolerates_corrupt_tail_and_merges_token_usage(tmp_pat
     assert data["total_stages"] == 1 and data["total_steps"] == 1
     tu = data["meta"]["token_usage"]
     assert tu["cached_tokens"] == 60 and tu["prompt_tokens"] == 150 and tu["total_tokens"] == 180
+
+
+def test_exec_observation_capture_filtering_masking_and_audit_isolation(tmp_path: Path) -> None:
+    from skydive_agent.types import EngineEvent
+
+    from skydive_ext.engine.session_helpers import finalize_stage_outcome
+    from skydive_ext.engine.session_stages import (
+        EXEC_OBSERVATION_MAX_CHARS,
+        extract_exec_observation,
+        format_exec_observations,
+    )
+
+    for trivial in ("", "ok", "OK.", "done", "completed", "success", "finished", "完成", "已完成。"):
+        assert extract_exec_observation({"verb": "done", "args": {"text": trivial}, "ok": True}) == ""
+    assert extract_exec_observation({"verb": "click", "args": {"text": "ignored"}, "ok": True}) == ""
+    assert extract_exec_observation({"verb": "done", "args": {}, "raw": 'done "Count: 7 items"', "ok": True}) == "Count: 7 items"
+    assert extract_exec_observation({"verb": "say", "args": {"message": "Bearer tok_secret_99999"}, "ok": True}) == "Bearer ***"
+    capped = format_exec_observations(["A" * 600, "B" * 600])
+    assert capped is not None and len(capped) <= EXEC_OBSERVATION_MAX_CHARS and capped.endswith("…")
+
+    rep = EventReporter("run_obs", tmp_path, secrets=("secret-pass-42",))
+
+    class _Host(SessionStageMixin):
+        run_id, current_stage_idx, model, stage_tick_counter, global_tick_counter = "run_obs", 1, "m", 0, 0
+        last_action_emit_vid_ms, peak_monitor, active_reporter = None, None, rep
+        app_cfg = SimpleNamespace(agent=SimpleNamespace(coord_space="pixel"))
+        device = SimpleNamespace(get_latest_frame=lambda: None, current_url="")
+        executor = SimpleNamespace(last_settled_frame=None, last_action_feedback="")
+        runtime = SimpleNamespace(_secrets=["secret-pass-42"])
+        _enc = _save_frame = _video_offset_ms = lambda self, *a, **kw: None
+
+    host = _Host()
+    host._stage_exec_observations, host.stage_timeline, host.stage_seen_sigs, host.stage_visited_urls = [], [], set(), []
+    for ev_data in (
+        {"verb": "say", "args": {"text": "Page 1: Alpha=10, secret-pass-42"}, "raw": 'say "Page 1"', "ok": True},
+        {"verb": "say", "args": {"text": "Page 1: Alpha=10, secret-pass-42"}, "raw": 'say "Page 1"', "ok": True},
+        {"verb": "done", "args": {"text": "Page 2: Beta=20, Bearer abcd1234efgh"}, "raw": 'done "Page 2"', "ok": True},
+    ):
+        asyncio.run(host._on_runtime_event(EngineEvent(type="action.result", data=ev_data)))
+    obs_s1 = format_exec_observations(host._stage_exec_observations, secrets=host._exec_obs_secrets())
+    assert obs_s1 == "Page 1: Alpha=10, *** | Page 2: Beta=20, Bearer ***"
+
+    s1 = finalize_stage_outcome(
+        StageOutcome(run_id="run_obs", stage_index=1, goal="Scroll list", status="pass", steps=3, exec_observation=obs_s1),
+        superseded_indices=set(),
+    )
+    s2 = finalize_stage_outcome(
+        StageOutcome(run_id="run_obs", stage_index=2, goal="Tap next", status="pass", steps=1, exec_observation=format_exec_observations(["ok"])),
+        superseded_indices=set(),
+    )
+    assert s1.verification_state == "executed_unverified" and s1.audit_observed is None and s2.exec_observation is None
+    rep.write_final(RunSummary(
+        run_id="run_obs", case_name="c", platform="web", ok=True, passed_stages=2, total_stages=2, total_steps=4, stages=[s1, s2],
+    ))
+    raw_sum = (tmp_path / "summary.json").read_text(encoding="utf-8")
+    persisted = json.loads(raw_sum)
+    assert persisted["stages"][0]["exec_observation"] == obs_s1 and "secret-pass-42" not in raw_sum
+    assert persisted["stages"][0]["audit_observed"] is None and persisted["stages"][0]["verification_state"] == "executed_unverified"
+    card = build_run_card(tmp_path)
+    assert card.stages[0]["execObservation"] == obs_s1 and card.stages[0]["auditObserved"] is None
+    assert card.stages[0]["verificationState"] == "executed_unverified" and "execObservation" not in card.stages[1]

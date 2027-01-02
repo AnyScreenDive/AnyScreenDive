@@ -57,7 +57,7 @@ _MOBILE_LOCAL_THRESHOLD = 0.002
 _FULL_CHANGE_THRESHOLD = 0.004
 _TEXT_BAND_HALF_HEIGHT = 48
 _IN_STAGE_IMAGE_KEEP_RECENT = 7
-_FAST_OUTPUT_HINT = 'Emit EXACTLY ONE command line (or `done "ok"` once visually complete). No thinking, prose, or markdown.'
+_FAST_OUTPUT_HINT = 'Emit ONE command (or `done "<observed facts or ok>"` once done). No thinking, prose, or markdown.'
 
 
 def _is_readonly_app_tool_result(result: ActionResult, executor: Any = None) -> bool:
