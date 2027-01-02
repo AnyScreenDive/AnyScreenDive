@@ -369,6 +369,7 @@ export class DirtyRectStream {
   async captureScreenshot(
     quality = 82,
     signal?: AbortSignal,
+    maxEdge?: number,
   ): Promise<{ width: number; height: number; data: Uint8Array }> {
     const barrierSignal = signal
       ? AbortSignal.any([signal, this.barrierAbort.signal])
@@ -377,10 +378,19 @@ export class DirtyRectStream {
     await this.encodeQueue.add(() => {}, { signal: barrierSignal });
     const requestScreenshot = async (): Promise<{ width: number; height: number; data: Uint8Array }> => {
       if (this.useInProcess) {
-        return this.ensureCompositor().screenshot(quality);
+        return this.ensureCompositor().screenshot(quality, maxEdge);
       }
       const requestId = this.nextRequestId++;
-      const resp = await this.callWorker({ type: "screenshot", requestId, quality }, requestId, barrierSignal);
+      const resp = await this.callWorker(
+        {
+          type: "screenshot",
+          requestId,
+          quality,
+          ...(maxEdge !== undefined ? { maxEdge } : {}),
+        },
+        requestId,
+        barrierSignal,
+      );
       if (resp.type !== "screenshot") {
         throw new Error(`Unexpected worker response for screenshot: ${resp.type}`);
       }

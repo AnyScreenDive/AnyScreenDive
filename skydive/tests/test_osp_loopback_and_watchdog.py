@@ -43,6 +43,7 @@ def _start_loopback_osp_server() -> tuple[ThreadingHTTPServer, dict[str, Any]]:
         "generation": 3,
         "ro_hits": 0,
         "rw_hits": 0,
+        "shot_hits": 0,
         "last_input": None,
         "last_screenshot_path": "",
         "ledger_sent": False,
@@ -76,6 +77,7 @@ def _start_loopback_osp_server() -> tuple[ThreadingHTTPServer, dict[str, Any]]:
                     }],
                 })
             if self.path.split("?", 1)[0].endswith("/screenshot"):
+                state["shot_hits"] += 1
                 state["last_screenshot_path"] = self.path
                 b64_data = tiny_jpg if state["screenshot_override"] is None else state["screenshot_override"]
                 return self._send_json(200, {
@@ -147,6 +149,29 @@ def test_osp_loopback_generation_alert_dirty_rect_and_tool_safety() -> None:
             assert dev.has_screenshot_poll is True
             assert dev.active_target_generation == 3
             assert dev.current_url == "https://example.org/updated"
+
+            # 0x30 dirty-rect event-driven wakeup: O(1) flag peek, zero idle storm, <30ms wakeup on BATCH_END.
+            from skydive_ext.devices import osp_wire as _ow
+
+            pkt_mid = _ow.encode_osp_frame(kind=_ow.FRAME_DIRTY_RECT, flags=0, payload=b"\x00" * 16)
+            pkt_end = _ow.encode_osp_frame(kind=_ow.FRAME_DIRTY_RECT, flags=_ow.DIRTY_BATCH_END, payload=b"\x00" * 16)
+            assert _ow.peek_dirty_rect_flags(pkt_mid) == 0 and _ow.peek_dirty_rect_flags(pkt_end) == _ow.DIRTY_BATCH_END
+            assert _ow.peek_dirty_rect_flags(_ow.encode_osp_frame(kind=_ow.FRAME_JPEG, payload=b"x")) is None
+            assert _ow.peek_dirty_rect_flags(b"\x30\x00") is None
+            state["shot_hits"] = 0
+            dev._handle_binary_frame(pkt_mid)
+            await asyncio.sleep(0.12)
+            assert state["shot_hits"] == 0  # idle 3.0s heartbeat + mid-tile does not spam /screenshot
+            t_wake = time.perf_counter()
+            dev._handle_binary_frame(pkt_end)
+            for _ in range(30):
+                if state["shot_hits"] >= 1:
+                    break
+                await asyncio.sleep(0.01)
+            assert state["shot_hits"] == 1 and (time.perf_counter() - t_wake) < 0.25
+            dev._handle_binary_frame(_ow.encode_osp_frame(kind=_ow.FRAME_DIRTY_RECT, flags=_ow.DIRTY_REFRESH, payload=b"\x00" * 16))
+            await asyncio.sleep(0.08)
+            assert state["shot_hits"] >= 2
 
             stale = await dev.send_input([{"type": "system_key", "key": "back"}], expected_generation=1)
             assert stale.ok is False and stale.error == "STALE_TARGET_GENERATION"

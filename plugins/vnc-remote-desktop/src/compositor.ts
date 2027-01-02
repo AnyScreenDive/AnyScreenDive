@@ -1,10 +1,8 @@
 import PQueue from "p-queue";
 import type sharp from "sharp";
-import type { OverlayOptions } from "sharp";
 
 const MAX_PENDING_TILES = 600;
 const MAX_PENDING_BYTES = 16 * 1024 * 1024;
-const COMPOSITE_BATCH_SIZE = 128;
 const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 
 export type SharpFn = typeof sharp;
@@ -29,7 +27,7 @@ export type WorkerRequest =
       height: number;
       payload: EncodePngPayload;
     }
-  | { type: "screenshot"; requestId: number; quality?: number }
+  | { type: "screenshot"; requestId: number; quality?: number; maxEdge?: number }
   | { type: "dispose" };
 
 export type WorkerResponse =
@@ -41,18 +39,23 @@ export interface ScreenshotCompositor {
   resize(width: number, height: number): void;
   pushTile(tile: WorkerTile, isRefresh?: boolean, isBatchEnd?: boolean): void;
   encodePng(width: number, height: number, payload: EncodePngPayload): Promise<Buffer>;
-  screenshot(quality?: number): Promise<{ width: number; height: number; data: Buffer }>;
+  screenshot(quality?: number, maxEdge?: number): Promise<{ width: number; height: number; data: Buffer }>;
   dispose(): void;
 }
 
+function packRgba(r: number, g: number, b: number, a = 255): number {
+  return IS_LITTLE_ENDIAN
+    ? (((a & 0xff) << 24) | ((b & 0xff) << 16) | ((g & 0xff) << 8) | (r & 0xff)) >>> 0
+    : (((r & 0xff) << 24) | ((g & 0xff) << 16) | ((b & 0xff) << 8) | (a & 0xff)) >>> 0;
+}
+
+const BLACK_OPAQUE = packRgba(0, 0, 0, 255);
+
 function fillRgbaBuffer(width: number, height: number, r: number, g: number, b: number, a = 255): Buffer {
   const count = width * height;
-  const buf = Buffer.allocUnsafe(count * 4);
-  const packed = IS_LITTLE_ENDIAN
-    ? ((a << 24) | (b << 16) | (g << 8) | r) >>> 0
-    : ((r << 24) | (g << 16) | (b << 8) | a) >>> 0;
-  new Uint32Array(buf.buffer, buf.byteOffset, count).fill(packed);
-  return buf;
+  const ab = new ArrayBuffer(count * 4);
+  new Uint32Array(ab).fill(packRgba(r, g, b, a));
+  return Buffer.from(ab);
 }
 
 function estimateTileBytes(tile: WorkerTile): number {
@@ -62,22 +65,17 @@ function estimateTileBytes(tile: WorkerTile): number {
   return 16;
 }
 
-function clipRawRgba(data: Uint8Array, srcW: number, copyW: number, copyH: number): Buffer {
-  const rowBytes = copyW * 4;
-  const srcStride = srcW * 4;
-  const out = Buffer.allocUnsafe(copyH * rowBytes);
-  for (let row = 0; row < copyH; row++) {
-    Buffer.from(data.buffer, data.byteOffset + row * srcStride, rowBytes).copy(out, row * rowBytes);
-  }
-  return out;
-}
-
 /**
- * Lazy bounded TileLog + `sharp.composite` framebuffer compositor shared by
+ * Lazy bounded TileLog + in-place RGBA framebuffer compositor shared by
  * `screenshot-worker.ts` and optional in-process `sharpImpl` mode.
+ *
+ * `fill`, `raw-rgba`, and `copy-rect` write directly into the persistent canvas
+ * buffer with zero full-frame copies; `sharp` is invoked only to decode
+ * compressed `jpeg`/`png` tiles or encode the final JPEG screenshot.
  */
 export function createScreenshotCompositor(sharpFn: SharpFn): ScreenshotCompositor {
   let canvas: Buffer | null = null;
+  let canvasU32: Uint32Array | null = null;
   let canvasW = 0;
   let canvasH = 0;
   let pendingTiles: WorkerTile[] = [];
@@ -90,106 +88,121 @@ export function createScreenshotCompositor(sharpFn: SharpFn): ScreenshotComposit
   let flushError: Error | null = null;
   const flushQueue = new PQueue({ concurrency: 1 });
 
+  const ensureCanvas = (clearToBlack = false): void => {
+    const pixelCount = canvasW * canvasH;
+    if (!canvas || !canvasU32 || canvasU32.length !== pixelCount) {
+      const ab = new ArrayBuffer(pixelCount * 4);
+      canvas = Buffer.from(ab);
+      canvasU32 = new Uint32Array(ab);
+      canvasU32.fill(BLACK_OPAQUE);
+    } else if (clearToBlack) {
+      canvasU32.fill(BLACK_OPAQUE);
+    }
+  };
+
+  const fillCanvasRect = (x: number, y: number, w: number, h: number, r: number, g: number, b: number): void => {
+    if (!canvasU32 || x >= canvasW || y >= canvasH) return;
+    const x0 = Math.max(0, x);
+    const y0 = Math.max(0, y);
+    const x1 = Math.min(canvasW, x + w);
+    const y1 = Math.min(canvasH, y + h);
+    if (x1 <= x0 || y1 <= y0) return;
+    const packed = packRgba(r, g, b, 255);
+    if (x0 === 0 && x1 === canvasW) {
+      canvasU32.fill(packed, y0 * canvasW, y1 * canvasW);
+      return;
+    }
+    const span = x1 - x0;
+    for (let row = y0; row < y1; row++) {
+      const start = row * canvasW + x0;
+      canvasU32.fill(packed, start, start + span);
+    }
+  };
+
+  const blitRgbaRect = (
+    src: Uint8Array,
+    srcW: number,
+    srcH: number,
+    dstX: number,
+    dstY: number,
+    rectW: number,
+    rectH: number,
+  ): void => {
+    if (!canvas || dstX >= canvasW || dstY >= canvasH || srcW <= 0 || srcH <= 0) return;
+    const clipLeft = dstX < 0 ? -dstX : 0;
+    const clipTop = dstY < 0 ? -dstY : 0;
+    const x0 = dstX + clipLeft;
+    const y0 = dstY + clipTop;
+    const fitW = Math.min(Math.min(rectW, srcW) - clipLeft, canvasW - x0);
+    const fitH = Math.min(Math.min(rectH, srcH) - clipTop, canvasH - y0);
+    if (fitW <= 0 || fitH <= 0) return;
+    const srcStride = srcW * 4;
+    const dstStride = canvasW * 4;
+    const rowBytes = fitW * 4;
+    const srcBuf = Buffer.from(src.buffer, src.byteOffset, src.byteLength);
+    if (fitW === srcW && fitW === canvasW && clipLeft === 0 && x0 === 0) {
+      const sOff = clipTop * srcStride;
+      const totalBytes = fitH * rowBytes;
+      if (sOff + totalBytes <= srcBuf.byteLength) {
+        srcBuf.copy(canvas, y0 * dstStride, sOff, sOff + totalBytes);
+        return;
+      }
+    }
+    for (let row = 0; row < fitH; row++) {
+      const sOff = (clipTop + row) * srcStride + clipLeft * 4;
+      if (sOff + rowBytes > srcBuf.byteLength) break;
+      srcBuf.copy(canvas, (y0 + row) * dstStride + x0 * 4, sOff, sOff + rowBytes);
+    }
+  };
+
   const copyCanvasRect = (srcX: number, srcY: number, dstX: number, dstY: number, w: number, h: number): void => {
     if (!canvas || canvasW <= 0 || canvasH <= 0) return;
+    if (srcX < 0 || srcY < 0 || dstX < 0 || dstY < 0) return;
     const copyW = Math.min(w, canvasW - srcX, canvasW - dstX);
     const copyH = Math.min(h, canvasH - srcY, canvasH - dstY);
-    if (copyW <= 0 || copyH <= 0 || srcX < 0 || srcY < 0 || dstX < 0 || dstY < 0) return;
+    if (copyW <= 0 || copyH <= 0 || (srcX === dstX && srcY === dstY)) return;
     const stride = canvasW * 4;
     const rowBytes = copyW * 4;
-    const temp = Buffer.allocUnsafe(copyH * rowBytes);
-    for (let row = 0; row < copyH; row++) {
-      const sOff = (srcY + row) * stride + srcX * 4;
-      canvas.copy(temp, row * rowBytes, sOff, sOff + rowBytes);
-    }
-    for (let row = 0; row < copyH; row++) {
-      const dOff = (dstY + row) * stride + dstX * 4;
-      temp.copy(canvas, dOff, row * rowBytes, (row + 1) * rowBytes);
+    // Direction-aware row memmove: Buffer.copy uses memmove internally so same-row overlaps are safe.
+    if (dstY > srcY) {
+      for (let row = copyH - 1; row >= 0; row--) {
+        const sOff = (srcY + row) * stride + srcX * 4;
+        const dOff = (dstY + row) * stride + dstX * 4;
+        canvas.copy(canvas, dOff, sOff, sOff + rowBytes);
+      }
+    } else {
+      for (let row = 0; row < copyH; row++) {
+        const sOff = (srcY + row) * stride + srcX * 4;
+        const dOff = (dstY + row) * stride + dstX * 4;
+        canvas.copy(canvas, dOff, sOff, sOff + rowBytes);
+      }
     }
   };
 
-  const applyCompositeBatch = async (batch: OverlayOptions[], runEpoch: number): Promise<void> => {
-    if (batch.length === 0 || !canvas || runEpoch !== epoch) return;
-    const next = await sharpFn(canvas, { raw: { width: canvasW, height: canvasH, channels: 4 } })
-      .composite(batch)
-      .ensureAlpha()
-      .raw()
-      .toBuffer();
-    if (runEpoch === epoch) canvas = next;
-  };
-
-  const toOverlayOption = async (
-    tile: Exclude<WorkerTile, { kind: "copy-rect" }>,
-  ): Promise<OverlayOptions | null> => {
-    if (tile.x < 0 || tile.y < 0 || tile.x >= canvasW || tile.y >= canvasH) return null;
-    const copyW = Math.min(tile.w, canvasW - tile.x);
-    const copyH = Math.min(tile.h, canvasH - tile.y);
-    if (copyW <= 0 || copyH <= 0) return null;
-
-    if (tile.kind === "fill") {
-      return {
-        input: fillRgbaBuffer(copyW, copyH, tile.r, tile.g, tile.b),
-        raw: { width: copyW, height: copyH, channels: 4 },
-        left: tile.x,
-        top: tile.y,
-      };
-    }
-    if (tile.kind === "raw-rgba") {
-      const input =
-        copyW === tile.w && copyH === tile.h
-          ? Buffer.from(tile.data.buffer, tile.data.byteOffset, tile.data.byteLength)
-          : clipRawRgba(tile.data, tile.w, copyW, copyH);
-      return {
-        input,
-        raw: { width: copyW, height: copyH, channels: 4 },
-        left: tile.x,
-        top: tile.y,
-      };
-    }
-    // Tight JPEG / PNG: pass encoded bytes directly to libvips composite unless overhanging canvas edge.
-    if (copyW === tile.w && copyH === tile.h) {
-      return {
-        input: Buffer.from(tile.data.buffer, tile.data.byteOffset, tile.data.byteLength),
-        left: tile.x,
-        top: tile.y,
-      };
-    }
-    const { data, info } = await sharpFn(tile.data).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
-    const fitW = Math.min(info.width, canvasW - tile.x);
-    const fitH = Math.min(info.height, canvasH - tile.y);
-    if (fitW <= 0 || fitH <= 0) return null;
-    return {
-      input: fitW === info.width && fitH === info.height ? data : clipRawRgba(data, info.width, fitW, fitH),
-      raw: { width: fitW, height: fitH, channels: 4 },
-      left: tile.x,
-      top: tile.y,
-    };
-  };
-
-  const applyTileList = async (toApply: WorkerTile[], runEpoch: number): Promise<void> => {
+  const applyTileList = async (toApply: WorkerTile[], runEpoch: number, resetCanvasFirst = false): Promise<void> => {
     if (runEpoch !== epoch || canvasW <= 0 || canvasH <= 0 || toApply.length === 0) return;
-    if (!canvas) canvas = fillRgbaBuffer(canvasW, canvasH, 0, 0, 0, 255);
-    let batch: OverlayOptions[] = [];
+    ensureCanvas(resetCanvasFirst);
     for (const tile of toApply) {
       if (runEpoch !== epoch) return;
+      if (tile.kind === "fill") {
+        fillCanvasRect(tile.x, tile.y, tile.w, tile.h, tile.r, tile.g, tile.b);
+        continue;
+      }
+      if (tile.kind === "raw-rgba") {
+        blitRgbaRect(tile.data, tile.w, tile.h, tile.x, tile.y, tile.w, tile.h);
+        continue;
+      }
       if (tile.kind === "copy-rect") {
-        if (batch.length > 0) {
-          await applyCompositeBatch(batch, runEpoch);
-          batch = [];
-          if (runEpoch !== epoch) return;
-        }
         copyCanvasRect(tile.srcX, tile.srcY, tile.x, tile.y, tile.w, tile.h);
         continue;
       }
-      const overlay = await toOverlayOption(tile);
-      if (runEpoch !== epoch) return;
-      if (overlay) batch.push(overlay);
-      if (batch.length >= COMPOSITE_BATCH_SIZE) {
-        await applyCompositeBatch(batch, runEpoch);
-        batch = [];
+      if (tile.x >= canvasW || tile.y >= canvasH || tile.x + tile.w <= 0 || tile.y + tile.h <= 0) {
+        continue;
       }
+      const { data, info } = await sharpFn(tile.data).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+      if (runEpoch !== epoch) return;
+      blitRgbaRect(data, info.width, info.height, tile.x, tile.y, tile.w, tile.h);
     }
-    if (batch.length > 0) await applyCompositeBatch(batch, runEpoch);
   };
 
   const scheduleChunkFlush = (tiles: WorkerTile[], resetCanvasFirst = false): void => {
@@ -198,8 +211,7 @@ export function createScreenshotCompositor(sharpFn: SharpFn): ScreenshotComposit
     void flushQueue
       .add(async () => {
         if (runEpoch !== epoch) return;
-        if (resetCanvasFirst) canvas = null;
-        await applyTileList(tiles, runEpoch);
+        await applyTileList(tiles, runEpoch, resetCanvasFirst);
       })
       .catch((err) => {
         if (runEpoch === epoch) flushError = err instanceof Error ? err : new Error(String(err));
@@ -220,12 +232,16 @@ export function createScreenshotCompositor(sharpFn: SharpFn): ScreenshotComposit
     flushError = null;
   };
 
+  let pendingResetCanvas = false;
+
   return {
     resize(width: number, height: number): void {
       cancelFlushes();
       canvasW = width;
       canvasH = height;
       canvas = null;
+      canvasU32 = null;
+      pendingResetCanvas = false;
       resetLog();
       hasFrameAfterResize = false;
     },
@@ -253,6 +269,7 @@ export function createScreenshotCompositor(sharpFn: SharpFn): ScreenshotComposit
             cancelFlushes();
             pendingTiles = [];
             pendingBytes = 0;
+            pendingResetCanvas = false;
             hasFrameAfterResize = true;
             scheduleChunkFlush(chunk, true);
           } else {
@@ -275,7 +292,7 @@ export function createScreenshotCompositor(sharpFn: SharpFn): ScreenshotComposit
             pendingBytes = activeRefreshBytes;
             activeRefreshTiles = null;
             activeRefreshBytes = 0;
-            canvas = null;
+            pendingResetCanvas = true;
             hasFrameAfterResize = true;
           }
         }
@@ -297,9 +314,11 @@ export function createScreenshotCompositor(sharpFn: SharpFn): ScreenshotComposit
       // Flush accumulated dirty-rect tiles in bounded batches instead of tripping permanent overflow.
       if (pendingTiles.length >= MAX_PENDING_TILES || pendingBytes >= MAX_PENDING_BYTES) {
         const chunk = pendingTiles;
+        const resetFirst = pendingResetCanvas;
         pendingTiles = [];
         pendingBytes = 0;
-        scheduleChunkFlush(chunk, false);
+        pendingResetCanvas = false;
+        scheduleChunkFlush(chunk, resetFirst);
       }
     },
 
@@ -315,7 +334,7 @@ export function createScreenshotCompositor(sharpFn: SharpFn): ScreenshotComposit
         .toBuffer();
     },
 
-    async screenshot(quality = 82): Promise<{ width: number; height: number; data: Buffer }> {
+    async screenshot(quality = 82, maxEdge?: number): Promise<{ width: number; height: number; data: Buffer }> {
       if (canvasW <= 0 || canvasH <= 0) {
         throw new Error("Framebuffer not initialized yet");
       }
@@ -324,9 +343,11 @@ export function createScreenshotCompositor(sharpFn: SharpFn): ScreenshotComposit
       }
       if (pendingTiles.length > 0) {
         const tail = pendingTiles;
+        const resetFirst = pendingResetCanvas;
         pendingTiles = [];
         pendingBytes = 0;
-        scheduleChunkFlush(tail, false);
+        pendingResetCanvas = false;
+        scheduleChunkFlush(tail, resetFirst);
       }
       await flushQueue.onIdle();
       if (flushError) {
@@ -337,20 +358,29 @@ export function createScreenshotCompositor(sharpFn: SharpFn): ScreenshotComposit
       if (!canvas) {
         throw new Error("Framebuffer canvas unavailable");
       }
-      const data = await sharpFn(canvas, {
+      let pipeline = sharpFn(canvas, {
         raw: { width: canvasW, height: canvasH, channels: 4 },
-      })
-        .removeAlpha()
-        .jpeg({ quality })
-        .toBuffer();
-      return { width: canvasW, height: canvasH, data };
+      }).removeAlpha();
+      if (maxEdge !== undefined && maxEdge > 0 && Math.max(canvasW, canvasH) > maxEdge) {
+        pipeline = pipeline.resize({
+          width: maxEdge,
+          height: maxEdge,
+          fit: "inside",
+          withoutEnlargement: true,
+          kernel: "linear",
+        });
+      }
+      const { data, info } = await pipeline.jpeg({ quality }).toBuffer({ resolveWithObject: true });
+      return { width: info.width, height: info.height, data };
     },
 
     dispose(): void {
       cancelFlushes();
       canvas = null;
+      canvasU32 = null;
       canvasW = 0;
       canvasH = 0;
+      pendingResetCanvas = false;
       resetLog();
       hasFrameAfterResize = false;
     },

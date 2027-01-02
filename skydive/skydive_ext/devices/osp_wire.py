@@ -100,6 +100,16 @@ def encode_osp_frame(
     return struct.pack(">QI", first_u64, len(payload)) + payload
 
 
+def peek_dirty_rect_flags(raw: bytes | bytearray | memoryview) -> int | None:
+    """O(1) zero-copy flag peek for ``0x30`` DirtyRect frames without copying payload bytes."""
+    if len(raw) < FRAME_HEADER_BYTES:
+        return None
+    b0 = raw[0]
+    if (b0 & 0xF0) != FRAME_DIRTY_RECT:
+        return None
+    return b0 & 0x0F
+
+
 def decode_osp_frame(raw: bytes | bytearray | memoryview) -> OspFrame | None:
     """Decode a 12-byte big-endian OSP v1 binary frame using exact ``b0 & 0xF0`` matching."""
     buf = bytes(raw)

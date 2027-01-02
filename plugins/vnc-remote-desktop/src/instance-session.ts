@@ -213,6 +213,7 @@ export class InstanceSession {
         this.scheduleReconnect();
       });
     }, delayMs);
+    this.reconnectTimer.unref?.();
   }
 
   async ensureConnected(signal?: AbortSignal): Promise<RfbClient> {
@@ -246,18 +247,16 @@ export class InstanceSession {
         preferredHeight: this.record.preferredHeight,
         securityHint: this.record.securityHint,
         logger: this.ctx.logger,
-        onUpdate: (update) => {
+        onUpdate: async (update) => {
           if (connEpoch !== this.connectionEpoch) return;
-          void this.stream
-            .pushUpdate(update)
-            .then(() => {
-              if (connEpoch !== this.connectionEpoch) return;
-              this.resolveFirstFrame?.();
-              this.resolveFirstFrame = null;
-            })
-            .catch((err) => {
-              this.ctx.logger.error(`[vnc:${this.record.id}] tile encode failed: ${String(err)}`);
-            });
+          try {
+            await this.stream.pushUpdate(update);
+            if (connEpoch !== this.connectionEpoch) return;
+            this.resolveFirstFrame?.();
+            this.resolveFirstFrame = null;
+          } catch (err) {
+            this.ctx.logger.error(`[vnc:${this.record.id}] tile encode failed: ${String(err)}`);
+          }
         },
         onResize: (w, h, isClientResize) => {
           if (connEpoch !== this.connectionEpoch) return;
