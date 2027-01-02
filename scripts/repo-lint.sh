@@ -165,7 +165,7 @@ EXCLUDED_PREFIXES = ("skydive/upstream/",)
 EXCLUDED_SEGMENTS = {"node_modules", "dist", ".venv", ".venv312", "__pycache__", ".pytest_cache", ".ruff_cache", ".git", "temp_data"}
 HARD_LOC_LIMIT = 1000
 SOFT_LOC_LIMIT = 600
-TEST_RATIO_SOFT_LIMIT = 35.0
+TEST_RATIO_HARD_LIMIT = 35.0
 TEST_RATIO_PACKAGES = (
     ("packages/protocol", ("packages/protocol/",)),
     ("core", ("core/",)),
@@ -189,7 +189,8 @@ OCR_IMPORT_RE = re.compile(
     rf"^\s*(?:from\s+(?:{'|'.join(FORBIDDEN_OCR_MODULES)})(?:\b|\.)|import\s+(?:[^#\n]*,\s*)?(?:{'|'.join(FORBIDDEN_OCR_MODULES)})(?:\b|\.))"
 )
 COPYLEFT_RE = re.compile(r"\b(AGPL|GPL|LGPL|SSPL)(?:-[0-9.+a-zA-Z]+)?\b", re.IGNORECASE)
-PERMISSIVE_SPDX_TOKENS = {"MIT", "APACHE-2.0", "BSD-2-CLAUSE", "BSD-3-CLAUSE", "ISC", "0BSD", "UNLICENSED", "CC0-1.0", "MPL-2.0"}
+UNLICENSED_RE = re.compile(r"\bUNLICENSED\b", re.IGNORECASE)
+PERMISSIVE_SPDX_TOKENS = {"MIT", "APACHE-2.0", "BSD-2-CLAUSE", "BSD-3-CLAUSE", "ISC", "0BSD", "CC0-1.0", "MPL-2.0"}
 SHARP_OPTIONAL_PREBUILT_RE = re.compile(r"(?:^|/)node_modules/@img/sharp-(?:libvips-[a-z0-9-]+|wasm32|win32-[a-z0-9]+)$")
 
 
@@ -197,7 +198,7 @@ def is_permissive_spdx(expr):
     cleaned = expr.strip()
     if not cleaned:
         return True
-    if not COPYLEFT_RE.search(cleaned):
+    if not COPYLEFT_RE.search(cleaned) and not UNLICENSED_RE.search(cleaned):
         return True
     # Handle top-level OR expressions like "(MIT OR LGPL-3.0-or-later)".
     inner = cleaned.strip("()")
@@ -388,9 +389,10 @@ for path in candidates:
                         meta.get("optional") is True
                         and bool(SHARP_OPTIONAL_PREBUILT_RE.search(pkg_key))
                         and not COPYLEFT_RE.search(lic_str.replace("LGPL-3.0-or-later", ""))
+                        and not UNLICENSED_RE.search(lic_str)
                     )
                     if not is_allowed_sharp:
-                        errors.append(f"{path} ({pkg_key}): Disallowed copyleft license '{lic_str}'.")
+                        errors.append(f"{path} ({pkg_key}): Disallowed copyleft or unlicensed license '{lic_str}'.")
 
 ratio_summary = []
 for pkg, _ in TEST_RATIO_PACKAGES:
@@ -400,9 +402,9 @@ for pkg, _ in TEST_RATIO_PACKAGES:
         continue
     ratio = test_loc / prod_loc * 100.0
     ratio_summary.append(f"{pkg} {ratio:.1f}% ({test_loc}/{prod_loc})")
-    if ratio > TEST_RATIO_SOFT_LIMIT:
-        warnings.append(
-            f"{pkg}: test/prod LOC ratio {ratio:.1f}% ({test_loc}/{prod_loc}) exceeds soft target of {TEST_RATIO_SOFT_LIMIT:.0f}%"
+    if ratio > TEST_RATIO_HARD_LIMIT:
+        errors.append(
+            f"{pkg}: test/prod LOC ratio {ratio:.1f}% ({test_loc}/{prod_loc}) exceeds hard limit of {TEST_RATIO_HARD_LIMIT:.0f}%."
         )
 
 for warn in warnings:
@@ -410,7 +412,7 @@ for warn in warnings:
 
 if ratio_summary:
     print(
-        f"    INFO: test/prod LOC ratios (soft target {TEST_RATIO_SOFT_LIMIT:.0f}%): "
+        f"    INFO: test/prod LOC ratios (hard limit {TEST_RATIO_HARD_LIMIT:.0f}%): "
         + ", ".join(ratio_summary)
     )
 

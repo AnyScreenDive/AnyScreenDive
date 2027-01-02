@@ -1,3 +1,4 @@
+import type { RunHistoryEntry } from "@anyscreendive/protocol";
 import type { ReportSummaryDTO } from "../store/types.ts";
 
 export type StatusFilter = "all" | "pass" | "fail" | "inconclusive";
@@ -5,32 +6,7 @@ export type PlatformFilter = "all" | "android" | "ios" | "web" | "desktop";
 export type DetailTab = "overview" | "digest" | "timeline" | "artifacts";
 export type OutcomeKey = "pass" | "fail" | "running" | "inconclusive" | "interrupted";
 
-export interface ResolvedReportEntryDTO {
-  readonly runId: string;
-  readonly title: string | null;
-  readonly platform: string | null;
-  readonly pluginId: string | null;
-  readonly deviceId: string | null;
-  readonly mtimeMs: number;
-  readonly createdAtMs: number;
-  readonly updatedAt: string;
-  readonly sizeBytes: number;
-  readonly outcome: "pass" | "fail" | "inconclusive" | null;
-  readonly status: string;
-  readonly isTerminal: boolean;
-  readonly stagesPassed: number;
-  readonly verifiedStages: number;
-  readonly executedUnverifiedStages: number;
-  readonly totalStages: number;
-  readonly wallSec: number | null;
-  readonly totalWallSec: number | null;
-  readonly totalWallMs?: number | null;
-  readonly setupWallMs?: number | null;
-  readonly execWallMs?: number | null;
-  readonly durationMs: number | null;
-  readonly hasVideo: boolean;
-  readonly hasReport: boolean;
-}
+export type ResolvedReportEntryDTO = Readonly<Omit<RunHistoryEntry, "runDir">>;
 
 export interface ReportDetailPayload {
   readonly runId: string;

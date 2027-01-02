@@ -39,6 +39,7 @@ First-party npm and PyPI dependencies are limited to permissive licenses (`MIT`,
 
 - **`lightningcss` (`1.33.0`, `MPL-2.0`)**: Build-only `devDependency` pulled in by `@tailwindcss/cli` in `web/workbench/`; never bundled into runtime browser output.
 - **`certifi` (`2026.11.20`, `MPL-2.0`)**: Transitive PyPI runtime CA root certificate bundle pulled in by `httpx` in `skydive/`; distributed unmodified under MPL-2.0 file-level terms.
+- **`node-forge` (`1.7.0`, `BSD-3-Clause OR GPL-2.0`)**: Transitive dependency pulled in by `acme-client` in `core/`; distributed strictly under the `BSD-3-Clause` license option.
 - **`@silvia-odwyer/photon-node` (`0.3.4`, `Apache-2.0`)**: No longer a direct dependency of `core/`; retained solely as a transitive dependency of `@earendil-works/pi-coding-agent` (`photon_rs_bg.wasm` for Pi's `image-resize-worker.js`).
 
 Refer to each package's `package.json`, `package-lock.json`, and `skydive/pyproject.toml` for exact installed versions and individual license declarations.

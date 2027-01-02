@@ -1,4 +1,6 @@
 import type {
+  ActiveRetry as ProtocolActiveRetry,
+  ActiveSegment as ProtocolActiveSegment,
   AgUiSurface,
   AskUserRequest,
   AskUserResponse,
@@ -12,10 +14,16 @@ import type {
   CrossStageLedgerEntry,
   FollowUpQueueItem,
   KeyPointItem,
+  KeyPointReviewItem as ProtocolKeyPointReviewItem,
   MentionSources,
   MentionSourcesSchema,
+  MergedRetry as ProtocolMergedRetry,
+  MergedSegment as ProtocolMergedSegment,
+  PiReview as ProtocolPiReview,
+  PiStageReview as ProtocolPiStageReview,
   PiThinkingLevel,
   PlatformKind,
+  ReviewEvidenceFrame as ProtocolReviewEvidenceFrame,
   RoiCropItem,
   RunCard,
   RunOutcome,
@@ -24,6 +32,8 @@ import type {
   SkydiveBackendSchema,
   SkydiveRunStatus,
   StageItem,
+  StageReviewItem as ProtocolStageReviewItem,
+  StrongReview as ProtocolStrongReview,
   TickItem,
   TokenUsage as ProtocolTokenUsage,
   ToolCallCategory,
@@ -138,15 +148,12 @@ export type SwiftKeyPointItem = KeyPointItem;
 export type SwiftRoiCropItem = RoiCropItem;
 export type CrossStageLedgerSource = "model_visual" | "tool" | string;
 export type SwiftCrossStageLedgerEntry = CrossStageLedgerEntry;
-type ProtocolStageItem = {
-  [K in keyof StageItem as string extends K ? never : number extends K ? never : K]: StageItem[K];
+type WithoutIndexSignature<T> = {
+  [K in keyof T as string extends K ? never : number extends K ? never : K]: T[K];
 };
+type ProtocolStageItem = WithoutIndexSignature<StageItem>;
 export interface SwiftStageItem extends Omit<ProtocolStageItem, "supersededByReplan"> {
   supersededByReplan?: number | boolean | null;
-  segmentIndex?: number | null;
-  segmentLabel?: string | null;
-  auditNeedsReview?: boolean | null;
-  auditReviewReason?: string | null;
 }
 export type SwiftTickItem = TickItem;
 export type SetupStepStatus = SetupStep["status"] | "failed" | "info";
@@ -173,158 +180,87 @@ export interface TokenUsage extends ProtocolTokenUsage {
   model?: string | null;
 }
 
-export interface SwiftReviewEvidenceFrame {
-  framePath: string;
-  frameURLString?: string | null;
-  videoTimeSec?: number | null;
-  label: string;
-  isCited?: boolean;
-}
+export type SwiftReviewEvidenceFrame = WithoutIndexSignature<ProtocolReviewEvidenceFrame>;
 
-export interface SwiftKeyPointReviewItem {
-  index: number;
-  point: string;
-  originalPassed?: boolean | null;
-  reviewedPassed: boolean;
-  agrees: boolean;
-  observed: string;
-  reason: string;
-  citedFrameIndices?: number[];
-}
+export type SwiftKeyPointReviewItem = WithoutIndexSignature<ProtocolKeyPointReviewItem>;
 
-export interface SwiftStageReviewItem {
-  stageIndex: number;
-  originalPassed?: boolean | null;
-  reviewedPassed: boolean;
-  agrees: boolean;
-  reason: string;
-  verdict?: string | null;
-  observed?: string | null;
-  citedFrameIndices?: number[];
+export type SwiftStageReviewItem = Omit<
+  WithoutIndexSignature<ProtocolStageReviewItem>,
+  "keyPointReviews" | "evidenceFrames"
+> & {
   keyPointReviews?: SwiftKeyPointReviewItem[];
   evidenceFrames?: SwiftReviewEvidenceFrame[];
-}
+};
 
-export interface SwiftStrongReview {
+export type SwiftStrongReview = Omit<
+  WithoutIndexSignature<ProtocolStrongReview>,
+  "status" | "items"
+> & {
   status: StrongReviewStatus;
-  model: string;
-  summary: string;
-  overallCorrect?: boolean | null;
   items: SwiftStageReviewItem[];
-  elapsedSec?: number | null;
-  errorText?: string | null;
-}
+};
 
-export interface SwiftPiStageReview {
-  stageIndex: number;
-  originalPassed?: boolean | null;
-  finalPassed: boolean;
+export type SwiftPiStageReview = Omit<
+  WithoutIndexSignature<ProtocolPiStageReview>,
+  "disposition" | "verdict" | "originalVerdict" | "finalVerdict" | "evidenceFrames"
+> & {
   disposition: PiReviewVerdict;
   verdict?: AuditVerdictKind | string | null;
   originalVerdict?: AuditVerdictKind | string | null;
   finalVerdict?: AuditVerdictKind | string | null;
-  reason: string;
-  initialReason?: string | null;
-  observed?: string | null;
-  rootCause?: string | null;
-  evidenceFrameURLs?: string[];
-  retryRunId?: string | null;
-  retryVideoURLString?: string | null;
-}
+  evidenceFrames?: Array<string | SwiftReviewEvidenceFrame>;
+};
 
-export interface SwiftMergedRetry {
-  retryRunId: string;
-  stageIndices: number[];
-  passed: boolean;
-  wallSec?: number | null;
-  videoURLString?: string | null;
-  summary: string;
-}
+export type SwiftMergedRetry = WithoutIndexSignature<ProtocolMergedRetry>;
 
-export interface SwiftPiReview {
+export type SwiftPiReview = Omit<
+  WithoutIndexSignature<ProtocolPiReview>,
+  "verdict" | "stages" | "retries"
+> & {
   verdict: PiReviewVerdict;
-  overallPassed: boolean;
-  outcome?: RunOutcome | null;
-  inconclusiveCount?: number | null;
-  summary: string;
-  rootCause?: string | null;
-  model?: string | null;
   stages: SwiftPiStageReview[];
   retries: SwiftMergedRetry[];
-}
+};
 
-interface ActiveSubRunBase {
-  status: SkydiveRunStatus;
+type ActiveSubRunDerived<T> = Omit<
+  WithoutIndexSignature<T>,
+  "statusLabel" | "stages" | "ticks" | "stagesPassed" | "totalStages"
+> & {
   statusLabel: string;
   stages: SwiftStageItem[];
   ticks: SwiftTickItem[];
   stagesPassed: number;
   totalStages: number;
-  startedAtMs?: number | null;
-  compilingMessage?: string | null;
-  compilingDetail?: string | null;
-  compilingRepairRound?: number | null;
-  compilingMaxRepairRounds?: number | null;
-  compilingReasoningEffort?: string | null;
-  errorText?: string | null;
-}
-
-export interface SwiftActiveRetry extends ActiveSubRunBase {
-  retryRunId: string;
-  targetStageIndices: number[];
-  reason: string;
-}
-
-export interface SwiftActiveSegment extends ActiveSubRunBase {
-  segmentRunId: string;
-  segmentIndex: number;
-  segmentLabel: string;
-}
-
-export interface SwiftMergedSegment {
-  segmentIndex: number;
-  segmentRunId: string;
-  segmentLabel: string;
-  stageIndices: number[];
-  passed: boolean;
-  wallSec?: number | null;
-  videoDurationSec?: number | null;
-  videoURLString?: string | null;
-}
-
-type ProtocolRunCard = {
-  [K in keyof RunCard as string extends K ? never : number extends K ? never : K]: RunCard[K];
 };
+
+export type SwiftActiveRetry = ActiveSubRunDerived<ProtocolActiveRetry>;
+
+export type SwiftActiveSegment = ActiveSubRunDerived<ProtocolActiveSegment>;
+
+export type SwiftMergedSegment = WithoutIndexSignature<ProtocolMergedSegment>;
+
+type ProtocolRunCard = WithoutIndexSignature<RunCard>;
 
 export interface SwiftRunCard extends Omit<
   ProtocolRunCard,
-  "stages" | "setupSteps" | "piReview" | "strongReview" | "segments" | "activeRetry" | "activeSegment"
+  "stages" | "setupSteps" | "piReview" | "strongReview" | "segments" | "activeRetry" | "activeSegment" | "tokenUsage" | "runDirectoryPath"
 > {
   stages: SwiftStageItem[];
   setupSteps?: SwiftSetupStep[];
-  isTerminal?: boolean;
+  runDirectoryPath?: string;
   strongReview?: SwiftStrongReview | null;
   piReview?: SwiftPiReview | null;
   activeRetry?: SwiftActiveRetry | null;
   segments?: SwiftMergedSegment[];
   activeSegment?: SwiftActiveSegment | null;
   tokenUsage?: TokenUsage | null;
-  model?: string | null;
-  modelId?: string | null;
-  statusLabel?: string | null;
-  errorCode?: string | null;
-  wallSec?: number | null;
-  inconclusiveCount?: number | null;
-  hasVideo?: boolean;
   isSharing?: boolean;
-  sharedURLString?: string | null;
   compilingMessage?: string | null;
   compilingDetail?: string | null;
   compilingRepairRound?: number | null;
   compilingMaxRepairRounds?: number | null;
   compilingReasoningEffort?: string | null;
   activeStageIndex?: number | null;
-  appTransitions?: readonly string[];
 }
 
 export interface SwiftToolCallItem extends Omit<ChatToolCallItem, "runCard"> {
@@ -417,7 +353,7 @@ export type ChatCoreAction =
 
 export type HostShellAction =
   | { type: "ready" }
-  | { type: "openReport"; runId: string; url: string; runDirectoryPath: string }
+  | { type: "openReport"; runId: string; url: string; runDirectoryPath?: string }
   | { type: "openURL" | "openExternal"; url: string }
   | { type: "revealInFinder"; path: string }
   | { type: "copyText"; text: string; toast?: string }

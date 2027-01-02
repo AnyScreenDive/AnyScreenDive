@@ -105,7 +105,7 @@
 - `POST /devices/:id/lease`：请求体 `{ "ttlSeconds": 120, "meta"?: Record<string, unknown> }`。Core 申请租约时固定携带 `ttlSeconds: 120`，并在 `ttlSeconds / 2`（60 秒）自动续租，防止 Core 崩溃后远程设备永久锁死；本地常驻设备（USB、浏览器、常驻 VNC）须保证该接口幂等。返回 `{ "ok": true, "leaseId": "string", "expiresAt"?: "ISO8601" }`。
 - `DELETE /devices/:id/lease`：释放设备租约，返回 `{ "ok": true }`。
 
-### 2.4 `GET /devices/:id/screenshot`（超时上限 `5000 ms`）
+### 2.4 `GET /devices/:id/screenshot`（超时上限 `15000 ms`，对应 `OSP_TIMEOUTS_MS.SCREENSHOT`）
 
 返回当前最新一帧完整静态图，供 Skydive 采样、视觉工具与无流探测使用。`dirty-rect` 模式插件必须在 `worker_threads`（或子进程）中按需合成完整单帧返回，Skydive 对接 `dirty-rect` 设备时统一走此接口而非直接消费瓦片流。
 
@@ -290,6 +290,10 @@ export type DeviceInputEvent =
 - `timeoutMs`（可选整数）：工具执行超时毫秒数，默认 `30000`，硬上限 `240000`（低于 Node `undici` 300 秒默认连接超时；Core 使用单次请求专用 dispatcher，不改动全局 `fetch`）。
 - `readOnly`（可选布尔，默认 `false`）、`idempotent`（可选布尔，默认 `false`）与 `writeAction`（可选布尔）：对齐 MCP 工具安全注解并区分「导航/视图切换」与「业务数据写入」。省略 `writeAction` 时回退 `!readOnly` 按安全兜底处理；对仅改变前台页面/应用而不改写业务数据的工具（如 `navigate`、`open_app`、`switch_tab`），显式声明 `"writeAction": false`（同时保持 `readOnly: false`），避免误锁只读任务的重试；仅当 `readOnly || idempotent` 为真时才允许超时后重试；一旦任务中实际执行了 `writeAction !== false && !readOnly`（或 `writeAction === true`）的工具，Core/Skydive 锁存 `has_write_action = true` 禁止整案盲目重跑。
 - `isSetupTool` 与 `metaArgBindings`：供 `skydive` 通用提取前置准备工具并在前置阶段及运行期 `app_tool` 调用中自动绑定元数据参数。标准键名：`target_url`、`phone`、`password`、`code`、`payment_password`、`swimlane`、`env`。
+- 可选通用能力元数据字段：
+  - `acceptsScreenSize`（可选布尔）：声明工具是否消费当前视口 `screenSize` 参数（如按屏幕尺寸归一化坐标的定位工具）。
+  - `diagnosticRole`（可选枚举 `"dom_locate" | "device_info" | "foreground_app"`）：声明工具的通用诊断语义，供上层按角色自动发现而非硬编码工具名。
+  - `webFixtureRole`（可选枚举 `"cookies" | "storage" | "headers" | "http_mock"`）：声明工具的通用 Web 夹具注入语义，供上层按角色装配测试上下文。
 
 ### 5.2 `POST /devices/:id/tools/:toolkitId/:toolName`
 
@@ -317,10 +321,13 @@ export type DeviceInputEvent =
   "content": [
     { "type": "text", "text": "Navigated to https://example.org" }
   ],
+  "ledgerEntries": [],
   "error": null,
   "fatal": false
 }
 ```
+
+- `ledgerEntries`（可选 `Record<string, unknown>[]`）：结构化跨阶段工具账本条目顶层字段，供上层与 `Skydive` 统一收集工具产出的可核验事实（兼容旧版 `data.ledger_entries` 载荷）。
 
 **可选 NDJSON 进度流**：调用方可发送 `Accept: application/x-ndjson, application/json`。支持流式反馈的长耗时工具可返回 `Content-Type: application/x-ndjson`，先输出若干 `{"type":"progress","text":"...","percent":40,"phase":"installing"}` 行，最后以 `{"type":"result", ...ToolCallResponse}` 收尾。
 
@@ -401,3 +408,12 @@ export interface InProcessPluginContext {
 
 export default function createPlugin(ctx: InProcessPluginContext): Promise<OspDevicePlugin> | OspDevicePlugin;
 ```
+
+## 7. 核心设备原语与宿主可选扩展边界
+
+为保持 OSP v1 线缆边界极简，协议实现按以下两层清晰切分（对应 `packages/protocol/src/` 的模块边界）：
+
+| 层次 | 对应源码 | 职责范围 |
+| --- | --- | --- |
+| **OSP v1 四大核心设备原语** | `osp.ts`、`osp-tools.ts` | ① 设备生命周期与清单（`manifest` / `devices` / `lease`）；② 统一视频流与静态截图（`stream` / `screenshot`，默认 `SCREENSHOT = 15000 ms`）；③ 统一超集输入流（`input`）；④ 确定性工具（`tools`，含 `ToolSpec` 角色元数据与 `ToolCallResponse.ledgerEntries`）。任何第三方 `spawn-provider` / `http-provider` 仅实现此四组原语即可完整接入。 |
+| **宿主可选扩展能力** | `osp-extensions.ts` | 面向宿主管理与增强体验的可选契约，均不改变四大核心设备原语语义：① **`instance-profiles`**（`listProfiles`、`importProfiles`、`updateProfile`、`deleteProfile`、头像 `data:` URL 上限校验与动态字段选项）；② **`live-view`**（`DeviceDTO.liveView`、`resolveLiveView`、`OspLiveViewEndpoint` 仅限回环的交互式实时视图代理）；③ **`set_stream_mode` 流观看者节流通知**（插件声明 `features: ["live-view"]` 时，Core `DeviceStreamHub` 经 `upstream.handleControl({ type: "set_stream_mode", mode: "media" | "control", hasMediaViewers, hasControlViewers })` 通知上游按当前媒体/控制观看者需求节流，并在上游 WebSocket 重连后自动重放最新需求）；④ **表单与生命周期辅助**（扁平 `instanceConfigSchema`、`host-resume` 唤醒事件、进程内 `OspDevicePlugin` / `OspPluginError` / `ScreenshotOptions` 适配器契约）。 |
