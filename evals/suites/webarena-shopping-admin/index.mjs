@@ -353,6 +353,16 @@ async function prepareTask(task, ctx) {
     try { return await callChrome(ctx, toolName, args); } catch (err) { state.warnings.push(`${toolName}: ${errMsg(err)}`); return null; }
   };
   await setup("clear_http_mock", {});
+  let activeTargetId = null;
+  const listed = await setup("list_tabs", {});
+  const listedTabs = Array.isArray(listed?.data?.tabs) ? listed.data.tabs : [];
+  const activeTab = listedTabs.find((t) => t?.active && t?.targetId) || listedTabs.find((t) => t?.targetId);
+  if (activeTab?.targetId) activeTargetId = String(activeTab.targetId);
+  for (const tab of listedTabs) {
+    if (tab?.targetId && String(tab.targetId) !== activeTargetId) {
+      await setup("close_tab", { targetId: String(tab.targetId) });
+    }
+  }
   await setup("navigate", { url: "about:blank" });
   await setup("clear_network_log", {});
   const minted = await mintAdminSessionCookie(adminUrl);
@@ -391,7 +401,7 @@ async function prepareTask(task, ctx) {
     state.harRecorder = await startHarRecording({
       coreUrl: ctx.coreUrl,
       token: await resolveCoreToken(ctx),
-      target: ctx.target,
+      target: activeTargetId ? { ...ctx.target, pageTargetId: activeTargetId } : ctx.target,
       caCertPath: ctx.caCertPath ?? ctx.coreControl?.caCertPath ?? undefined,
       dataDir: ctx.dataDir ?? undefined,
     });
