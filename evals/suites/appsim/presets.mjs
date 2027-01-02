@@ -1,5 +1,5 @@
 /**
- * AppSim v2.1 Android suite presets, locked APK metadata, and audited upstream catalog.
+ * AppSim v2.3.1 Android suite presets, locked APK metadata, and audited upstream catalog.
  *
  * All upstream APK downloads are pinned to immutable GitHub Release tags of the public
  * Acrab-Agentic-Labs/AppSim project; OmniLife-AppSim tracks AnyScreenDive/OmniLife-AppSim.

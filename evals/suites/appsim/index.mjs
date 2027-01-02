@@ -1,5 +1,5 @@
 /**
- * AppSim v2.2 Android BenchmarkSuite (usb-android):
+ * AppSim v2.3.1 Android BenchmarkSuite (usb-android):
  * - `curated` (34 tasks): 24 OmniLife flagship + 4 Cross-App (OL-MA-01/02/03/06) + 6 audited upstream tasks
  * - `full` (106 tasks, curated 34 ⊂ full 106): 60 OmniLife + 6 Cross-App (OL-MA-01..06) + 40 upstream Top-4
  * - `upstream-557`: optional passthrough of all 557 upstream tasks with blacklist warnings

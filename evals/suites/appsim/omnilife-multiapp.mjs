@@ -1,5 +1,5 @@
 /**
- * OmniLife-AppSim v2.2 Cross-App Collaboration Benchmark Tasks (OL-MA-01..06).
+ * OmniLife-AppSim v2.3.1 Cross-App Collaboration Benchmark Tasks (OL-MA-01..06).
  *
  * Dual-verified ground truth across real Android package boundaries using `run-as`:
  * - WeChat (`com.example.fakewechat`): `files/messages.json`
