@@ -4,6 +4,8 @@ import {
   AuthSessionRequestSchema,
   AuthStatusResponseSchema,
   CLI_EXIT_CODES,
+  CHAT_MEDIA_RELATIVE_PATH_RE,
+  CHAT_MEDIA_URL_PREFIX,
   ControlEventSchema,
   CoreEndpointInfoSchema,
   DeviceDTOSchema,
@@ -22,7 +24,9 @@ import {
   LlmEndpointConfigSchema,
   LlmEndpointOverrideSchema,
   MentionSourcesSchema,
+  ReviewEvidenceFrameSchema,
   RunCardSchema,
+  RunHistoryEntrySchema,
   OSP_FEATURES,
   OSP_PROFILE_AVATAR_MAX_CHARS,
   OSP_TIMEOUTS_MS,
@@ -46,9 +50,12 @@ import {
   ToolCallResponseSchema,
   ToolContentBlockSchema,
   normalizeScreenshotOptions,
+  ToolDiagnosticRoleSchema,
   ToolProgressEventSchema,
   ToolSpecSchema,
+  ToolWebFixtureRoleSchema,
   computeInputTimeoutMs,
+  isSafeChatMediaRelativeUrl,
   isSafeSecretEnvName,
   parseDeviceId,
   parseGenerationId,
@@ -632,4 +639,44 @@ test("AppCatalog resolves appId, aliases, reverse package lookup, and passes thr
   assert.throws(() => HostToolsModeSchema.parse("invalid"));
   assert.equal(TaskRunRequestSchema.parse({ prompt: "hi", hostToolsMode: "artifacts-only" }).hostToolsMode, "artifacts-only");
   assert.equal(TaskRunRequestSchema.parse({ prompt: "hi" }).hostToolsMode, undefined);
+});
+
+test("single-source RunCard, RunHistoryEntry, chat-media URL guard, and ToolSpec roles validate cleanly", () => {
+  const sanitized = RunCardSchema.parse({
+    runId: "run-min", status: "failed", outcome: "fail", failureKind: "custom_ext_failure",
+    stagesPassed: 0, totalStages: 1, hasReportFile: false,
+    appTransitions: ["com.a -> com.b"], recordingError: "encoder stopped",
+    strongReview: { items: [{ stageIndex: 1, evidenceFrames: [{ label: "final" }] }] },
+  });
+  assert.deepEqual([sanitized.title, sanitized.runDirectoryPath, sanitized.failureKind], ["", "", "custom_ext_failure"]);
+  assert.deepEqual([sanitized.appTransitions, sanitized.recordingError], [["com.a -> com.b"], "encoder stopped"]);
+  assert.equal(sanitized.strongReview?.items[0]?.evidenceFrames?.[0]?.framePath, "");
+  assert.equal(ReviewEvidenceFrameSchema.parse({ label: "x" }).framePath, "");
+
+  const history = RunHistoryEntrySchema.parse({
+    runId: "run-1", title: "Smoke", platform: "web", pluginId: "chrome-cdp", deviceId: "dev-1",
+    mtimeMs: 100, createdAtMs: 90, updatedAt: "2026-12-31T00:00:00Z", sizeBytes: 1024,
+    outcome: "pass", status: "passed", isTerminal: true, stagesPassed: 2, verifiedStages: 2,
+    executedUnverifiedStages: 0, totalStages: 2, wallSec: 4.5, totalWallSec: 6, durationMs: 6000,
+    hasVideo: true, hasReport: true,
+  });
+  assert.equal(history.runDir, undefined);
+  assert.equal(RunHistoryEntrySchema.parse({ ...history, runDir: "/runs/run-1" }).runDir, "/runs/run-1");
+
+  assert.equal(CHAT_MEDIA_URL_PREFIX, "/chat-media/");
+  assert.equal(CHAT_MEDIA_RELATIVE_PATH_RE.test("/chat-media/s1/a.webp"), true);
+  assert.equal(isSafeChatMediaRelativeUrl("/chat-media/s1/img-1.PNG"), true);
+  for (const bad of ["/chat-media/../a.png", "/chat-media/s1/a..b.jpg", "/chat-media/s1//a.jpg", "//chat-media/s1/a.jpg", "/chat-media/./a.jpg", "/chat-media/s1/a.svg"]) {
+    assert.equal(isSafeChatMediaRelativeUrl(bad), false, bad);
+  }
+
+  const tool = ToolSpecSchema.parse({
+    name: "locate", description: "Locate DOM nodes", acceptsScreenSize: true,
+    diagnosticRole: "dom_locate", webFixtureRole: "http_mock",
+  });
+  assert.deepEqual([tool.acceptsScreenSize, tool.diagnosticRole, tool.webFixtureRole], [true, "dom_locate", "http_mock"]);
+  assert.equal(ToolDiagnosticRoleSchema.safeParse("unknown").success, false);
+  assert.equal(ToolWebFixtureRoleSchema.safeParse("unknown").success, false);
+  assert.equal(isSafeSecretEnvName("MY_VNC_PASSWORD"), true);
+  assert.equal(isSafeSecretEnvName("CUSTOM_PASSWORD"), true);
 });
