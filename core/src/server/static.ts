@@ -3,6 +3,7 @@ import { createReadStream } from "node:fs";
 import { readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
+import { fileURLToPath } from "node:url";
 
 export type StaticSecurityMode = "default" | "untrusted" | "report";
 
@@ -13,12 +14,83 @@ export interface StaticServeOptions {
   readonly resolvedPath?: string;
   readonly securityMode?: StaticSecurityMode;
   readonly reportDepth?: 1 | 2;
+  readonly reportViewerJsPath?: string;
 }
 
 const ATTACHMENT_EXTS = new Set([".html", ".htm", ".js", ".mjs", ".svg"]);
 const MAX_REPORT_HTML_NONCE_BYTES = 32 * 1024 * 1024;
 const UNTRUSTED_CSP = "sandbox; default-src 'none'";
 const VIEWER_SCRIPT_TAG_RE = /<script\b([^>]*\bdata-asd-viewer=["']1["'][^>]*)>/gi;
+const VIEWER_CLOSE_SCRIPT_RE = /<\/script\s*>/i;
+const VIEWER_BOOTSTRAP_LINE_RE = /^window\.__[A-Z0-9_]+__\s*=\s*[^\n;]+;\s*$/;
+const VIEWER_BUNDLE_START_RE = /^(?:"use strict"|'use strict'|var\s+__|\(\s*\(\s*\)\s*=>|\(\s*function\b|!\s*function\b)/;
+const MAX_VIEWER_JS_CACHE_ENTRIES = 8;
+const viewerJsCache = new Map<string, { mtimeMs: number; size: number; content: string }>();
+
+function defaultReportViewerJsCandidates(): string[] {
+  const candidates: string[] = [];
+  const resDir = process.env.ANYSCREENDIVE_RESOURCES_DIR?.trim();
+  if (resDir) {
+    candidates.push(
+      path.join(resDir, "web", "workbench", "dist", "report-viewer.js"),
+      path.join(resDir, "web", "workbench", "report-viewer.js"),
+      path.join(resDir, "report-viewer.js"),
+    );
+  }
+  const hereDir = path.dirname(fileURLToPath(import.meta.url));
+  candidates.push(
+    path.resolve(hereDir, "..", "..", "..", "web", "workbench", "dist", "report-viewer.js"),
+    path.resolve(hereDir, "..", "..", "web", "workbench", "dist", "report-viewer.js"),
+  );
+  return candidates;
+}
+
+async function loadLatestReportViewerJs(explicitPath?: string): Promise<string | null> {
+  const candidates = explicitPath ? [explicitPath] : defaultReportViewerJsCandidates();
+  for (const candidate of candidates) {
+    const info = await statRegularFile(candidate);
+    if (!info) continue;
+    const cached = viewerJsCache.get(candidate);
+    if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+      return cached.content;
+    }
+    try {
+      const content = await readFile(candidate, "utf8");
+      if (!content.trim()) continue;
+      if (viewerJsCache.size >= MAX_VIEWER_JS_CACHE_ENTRIES) viewerJsCache.clear();
+      viewerJsCache.set(candidate, { mtimeMs: info.mtimeMs, size: info.size, content });
+      return content;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+function upgradeViewerScriptBody(scriptBody: string, latestViewerJs: string): string | null {
+  if (!scriptBody.includes("window.__SKYDIVE_REPORT_DATA__")) return null;
+  const lines = scriptBody.split(/\r?\n/);
+  const bootstrapLines: string[] = [];
+  let idx = 0;
+  while (idx < lines.length) {
+    const trimmed = lines[idx]!.trim();
+    if (!trimmed) {
+      idx += 1;
+      continue;
+    }
+    if (VIEWER_BOOTSTRAP_LINE_RE.test(trimmed)) {
+      bootstrapLines.push(trimmed);
+      idx += 1;
+      continue;
+    }
+    break;
+  }
+  if (!bootstrapLines.some((line) => line.startsWith("window.__SKYDIVE_REPORT_DATA__"))) return null;
+  const remainder = lines.slice(idx).join("\n").trim();
+  if (remainder && !VIEWER_BUNDLE_START_RE.test(remainder)) return null;
+  const safeJs = latestViewerJs.replace(/<\/script/gi, "<\\/script");
+  return `${bootstrapLines.join("\n")}\n${safeJs}`;
+}
 
 function isValidReportHtmlPath(relativePath: string, depth: 1 | 2): boolean {
   if (relativePath.includes("\0")) return false;
@@ -44,18 +116,29 @@ function isValidReportHtmlPath(relativePath: string, depth: 1 | 2): boolean {
   );
 }
 
-/** Inject a CSP nonce strictly into the single inline `<script data-asd-viewer="1">` tag. */
-function injectReportScriptNonce(html: string, nonce: string): string | null {
+/** Inject a CSP nonce strictly into the single inline `<script data-asd-viewer="1">` tag, optionally upgrading its viewer bundle. */
+function injectReportScriptNonce(html: string, nonce: string, latestViewerJs: string | null): string | null {
   const matches = [...html.matchAll(VIEWER_SCRIPT_TAG_RE)];
   if (matches.length !== 1) return null;
   const [full, attrs = ""] = matches[0]!;
   if (/\bsrc\s*=/i.test(attrs) || /\btype\s*=\s*["']application\/json["']/i.test(attrs)) {
     return null;
   }
-  const replacement = /\bnonce\s*=/i.test(attrs) ? full : `<script nonce="${nonce}"${attrs}>`;
+  const openTag = /\bnonce\s*=/i.test(attrs) ? full : `<script nonce="${nonce}"${attrs}>`;
   const idx = matches[0]!.index;
   if (idx === undefined) return null;
-  return `${html.slice(0, idx)}${replacement}${html.slice(idx + full.length)}`;
+  const bodyStart = idx + full.length;
+  if (latestViewerJs) {
+    const closeMatch = VIEWER_CLOSE_SCRIPT_RE.exec(html.slice(bodyStart));
+    if (closeMatch) {
+      const bodyEnd = bodyStart + closeMatch.index;
+      const upgradedBody = upgradeViewerScriptBody(html.slice(bodyStart, bodyEnd), latestViewerJs);
+      if (upgradedBody !== null) {
+        return `${html.slice(0, idx)}${openTag}${upgradedBody}${html.slice(bodyEnd)}`;
+      }
+    }
+  }
+  return `${html.slice(0, idx)}${openTag}${html.slice(bodyStart)}`;
 }
 
 function buildSecurityHeaders(filePath: string, mode: StaticSecurityMode): Record<string, string> {
@@ -221,9 +304,12 @@ export async function serveStaticFile(
     path.basename(target).toLowerCase() === "report.html" &&
     fileStat.size <= MAX_REPORT_HTML_NONCE_BYTES;
   if (isReportHtml) {
-    const rawHtml = await readFile(realTarget, "utf8");
+    const [rawHtml, latestViewerJs] = await Promise.all([
+      readFile(realTarget, "utf8"),
+      loadLatestReportViewerJs(opts.reportViewerJsPath),
+    ]);
     const nonce = randomBytes(16).toString("base64");
-    const body = injectReportScriptNonce(rawHtml, nonce);
+    const body = injectReportScriptNonce(rawHtml, nonce, latestViewerJs);
     if (body !== null) {
       const bytes = Buffer.byteLength(body, "utf8");
       return new Response(method === "HEAD" ? null : body, {

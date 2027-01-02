@@ -88,6 +88,14 @@ export const stripInconclusiveSuffix = (raw?: string | null): string =>
 export const normalizeChineseEllipsis = (raw: string): string => raw.replace(/\.{3,}/g, "…");
 
 const BUDGET_EXHAUSTED_RE = /\bwall_budget_exceeded\b|\bBUDGET_EXHAUSTED\b|wall[_\s-]*budget\s*(?:exhausted|exceeded)/i;
+const EMBEDDED_BUDGET_TOKEN_RE = /BUDGET_EXHAUSTED:\s*(?:[^()）\n]|\([^()]*\))+|\bwall_budget_exceeded\b|\bBUDGET_EXHAUSTED\b/gi;
+const PI_RETRY_START_FAILED_RE = /^定向补跑\s+(.+?)\s+启动失败[（(](.+)[）)][，,]\s*已记录到初次报告[。.]?$/;
+const PI_RETRY_START_SHORT_RE = /^补跑启动失败[:：]\s*(.+)$/;
+const PI_RETRY_PASSED_MERGED_RE = /^定向补跑\s+(.+?)\s+已通过[（(](\d+)\/(\d+)\s*步[）)][，,]\s*结果已合并到初次报告[。.]?$/;
+const PI_RETRY_FAILED_STEPS_RE = /^定向补跑\s+(.+?)\s+(仍?未通过)[（(](\d+)\/(\d+)\s*步[）)](?:[，,]\s*已记录到初次报告)?[。.]?$/;
+const PI_RETRY_FAILED_REASON_RE = /^定向补跑\s+(.+?)\s+(仍?未通过)[（(](.+)[）)][，,]\s*已记录到初次报告[。.]?$/;
+const PI_RETRY_INCONCLUSIVE_RE = /^定向补跑\s+(.+?)\s+结论为无法判定[（(]inconclusive[，,]\s*(\d+)\/(\d+)\s*步[）)][，,]\s*已记录到初次报告[。.]?$/;
+const PI_RETRY_DIAG_PASSED_RE = /^Pi\s*复核诊断[（(](.+?)[）)][:：]\s*(.+?)[；;]\s*定向补跑[（(](\d+)\/(\d+)\s*步\s*[·•]\s*(\d+(?:\.\d+)?s)[）)]\s*已通过并合并入报告[。.]?$/;
 
 function formatBudgetErrorText(text: string): string | null {
   if (!BUDGET_EXHAUSTED_RE.test(text)) return null;
@@ -106,10 +114,99 @@ function formatBudgetErrorText(text: string): string | null {
   return chatPick("Execution time budget reached", "执行总耗时达到预算上限");
 }
 
+function localizePiRetryStages(rawStages: string): string {
+  const clean = rawStages.trim();
+  if (clean === "失败阶段") return chatPick("failed stage", "失败阶段");
+  return chatPick(clean.replace(/、/g, ", "), clean);
+}
+
+/** Localizes standalone and inline budget exhaustion tokens without altering normal prose. */
 export function formatBudgetReasonText(raw?: string | null): string {
   const trimmed = (raw ?? "").trim();
   if (!trimmed) return "";
+  if (!BUDGET_EXHAUSTED_RE.test(trimmed)) return trimmed;
+  const remainder = trimmed.replace(EMBEDDED_BUDGET_TOKEN_RE, "").trim();
+  if (remainder && /[:：()（）]/.test(remainder)) {
+    return trimmed.replace(EMBEDDED_BUDGET_TOKEN_RE, (token) => formatBudgetErrorText(token) ?? token);
+  }
   return formatBudgetErrorText(trimmed) ?? trimmed;
+}
+
+/** Idempotently localizes Pi review retry summaries/reasons and embedded budget exhaustion errors. */
+export function formatPiReviewText(raw?: string | null): string {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return "";
+  const startFailed = PI_RETRY_START_FAILED_RE.exec(trimmed);
+  if (startFailed) {
+    const stages = localizePiRetryStages(startFailed[1]!);
+    const reason = formatBudgetReasonText(startFailed[2]!);
+    return chatPick(
+      `Targeted retry ${stages} failed to start (${reason}); recorded on the initial report.`,
+      `定向补跑 ${stages} 启动失败（${reason}），已记录到初次报告。`,
+    );
+  }
+  const startShort = PI_RETRY_START_SHORT_RE.exec(trimmed);
+  if (startShort) {
+    const reason = formatBudgetReasonText(startShort[1]!);
+    return chatPick(`Retry failed to start: ${reason}`, `补跑启动失败：${reason}`);
+  }
+  const passedMerged = PI_RETRY_PASSED_MERGED_RE.exec(trimmed);
+  if (passedMerged) {
+    const stages = localizePiRetryStages(passedMerged[1]!);
+    const passed = passedMerged[2]!;
+    const total = passedMerged[3]!;
+    return chatPick(
+      `Targeted retry ${stages} passed (${passed}/${total} steps) and was merged into the initial report.`,
+      `定向补跑 ${stages} 已通过（${passed}/${total} 步），结果已合并到初次报告。`,
+    );
+  }
+  const failedSteps = PI_RETRY_FAILED_STEPS_RE.exec(trimmed);
+  if (failedSteps) {
+    const stages = localizePiRetryStages(failedSteps[1]!);
+    const verb = failedSteps[2]!;
+    const passed = failedSteps[3]!;
+    const total = failedSteps[4]!;
+    return chatPick(
+      `Targeted retry ${stages} failed (${passed}/${total} steps); recorded on the initial report.`,
+      `定向补跑 ${stages} ${verb}（${passed}/${total} 步），已记录到初次报告。`,
+    );
+  }
+  const failedReason = PI_RETRY_FAILED_REASON_RE.exec(trimmed);
+  if (failedReason) {
+    const stages = localizePiRetryStages(failedReason[1]!);
+    const verb = failedReason[2]!;
+    const rawReason = failedReason[3]!.trim();
+    const reason = rawReason === "断言未满足"
+      ? chatPick("assertions not satisfied", "断言未满足")
+      : formatBudgetReasonText(rawReason);
+    return chatPick(
+      `Targeted retry ${stages} failed (${reason}); recorded on the initial report.`,
+      `定向补跑 ${stages} ${verb}（${reason}），已记录到初次报告。`,
+    );
+  }
+  const incMatch = PI_RETRY_INCONCLUSIVE_RE.exec(trimmed);
+  if (incMatch) {
+    const stages = localizePiRetryStages(incMatch[1]!);
+    const passed = incMatch[2]!;
+    const total = incMatch[3]!;
+    return chatPick(
+      `Targeted retry ${stages} was inconclusive (${passed}/${total} steps); recorded on the initial report.`,
+      `定向补跑 ${stages} 结论为无法判定（inconclusive，${passed}/${total} 步），已记录到初次报告。`,
+    );
+  }
+  const diagPassed = PI_RETRY_DIAG_PASSED_RE.exec(trimmed);
+  if (diagPassed) {
+    const stages = localizePiRetryStages(diagPassed[1]!);
+    const diag = formatBudgetReasonText(diagPassed[2]!);
+    const passed = diagPassed[3]!;
+    const total = diagPassed[4]!;
+    const elapsed = diagPassed[5]!;
+    return chatPick(
+      `Pi review diagnosis (${stages}): ${diag}; targeted retry (${passed}/${total} steps · ${elapsed}) passed and was merged into the report.`,
+      `Pi 复核诊断（${stages}）：${diag}；定向补跑（${passed}/${total} 步 · ${elapsed}）已通过并合并入报告。`,
+    );
+  }
+  return formatBudgetReasonText(trimmed);
 }
 
 export function formatRunErrorText(raw: string): string {

@@ -209,11 +209,12 @@ export class CoreWSTransport implements HostTransport {
       maxReconnectionDelay: this.reconnectMaxDelayMs,
       reconnectionDelayGrowFactor: 2,
       maxRetries: this.autoReconnect ? Number.POSITIVE_INFINITY : 0,
-      maxEnqueuedMessages: 0,
+      maxEnqueuedMessages: 16,
     });
     this.ws = rws;
     rws.onopen = () => {
       if (this.disposed || this.ws !== rws) return;
+      this.sendRaw(JSON.stringify({ type: "ready" }));
       const sid = this.currentState.activeSessionId;
       if (sid && this.currentState.isRunning) void this.fetchSessionSnapshot(sid, true);
       this.emitState({ ...this.currentState });
@@ -330,6 +331,14 @@ export class CoreWSTransport implements HostTransport {
   dispatch(action: ChatAction): void {
     if (!action || typeof action !== "object" || !("type" in action)) return;
     if (isShellAction(action)) {
+      if (action.type === "ready") {
+        dispatchToShell(this.shell, action);
+        // While CONNECTING, rws.onopen emits a single ready frame to avoid duplicate snapshots.
+        if (this.ws?.readyState === WS_OPEN) {
+          this.sendRaw(JSON.stringify({ type: "ready" }));
+        }
+        return;
+      }
       if (action.type === "exportTranscript" && !action.markdown && this.currentState.activeSessionId) {
         void this.exportActiveSession();
         return;

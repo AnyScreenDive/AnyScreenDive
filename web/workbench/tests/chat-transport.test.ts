@@ -496,6 +496,110 @@ describe("chat transport AG-UI reducer and persistence", () => {
     }
   });
 
+  it("sends exactly one ready frame on initial open after early dispatch and resends on reconnect (loopback)", async () => {
+    const decodeClientTextFrames = (buf: Buffer): { messages: string[]; rest: Buffer } => {
+      const messages: string[] = [];
+      let offset = 0;
+      while (offset + 2 <= buf.length) {
+        const opcode = buf[offset]! & 0x0f;
+        const masked = (buf[offset + 1]! & 0x80) !== 0;
+        let len = buf[offset + 1]! & 0x7f;
+        let headerLen = 2;
+        if (len === 126) {
+          if (offset + 4 > buf.length) break;
+          len = buf.readUInt16BE(offset + 2);
+          headerLen = 4;
+        } else if (len === 127) {
+          if (offset + 10 > buf.length) break;
+          len = Number(buf.readBigUInt64BE(offset + 2));
+          headerLen = 10;
+        }
+        const maskLen = masked ? 4 : 0;
+        if (offset + headerLen + maskLen + len > buf.length) break;
+        const maskStart = offset + headerLen;
+        const dataStart = maskStart + maskLen;
+        const payload = Buffer.from(buf.subarray(dataStart, dataStart + len));
+        if (masked) {
+          for (let i = 0; i < payload.length; i += 1) payload[i] ^= buf[maskStart + (i & 3)]!;
+        }
+        if (opcode === 1) messages.push(payload.toString("utf8"));
+        offset = dataStart + len;
+      }
+      return { messages, rest: buf.subarray(offset) };
+    };
+
+    const messagesByConn: string[][] = [];
+    const sockets = new Set<import("node:stream").Duplex>();
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({}));
+    });
+    server.on("upgrade", (req, socket) => {
+      const key = String(req.headers["sec-websocket-key"] ?? "");
+      const accept = crypto.createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+      socket.write(
+        "HTTP/1.1 101 Switching Protocols\r\n" +
+        "Upgrade: websocket\r\n" +
+        "Connection: Upgrade\r\n" +
+        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+      );
+      sockets.add(socket);
+      const bucket: string[] = [];
+      const connIdx = messagesByConn.push(bucket);
+      let pending = Buffer.alloc(0);
+      socket.on("data", (chunk: Buffer) => {
+        pending = Buffer.concat([pending, chunk]);
+        const decoded = decodeClientTextFrames(pending);
+        pending = decoded.rest;
+        bucket.push(...decoded.messages);
+      });
+      socket.on("close", () => sockets.delete(socket));
+      if (connIdx === 1) {
+        setTimeout(() => socket.destroy(), 120);
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    let shellReadyCalls = 0;
+    const transport = new CoreWSTransport({
+      serial: "chrome-cdp/dev-1",
+      pluginId: "chrome-cdp",
+      deviceId: "dev-1",
+      sessionId: "sess-ready-1",
+      baseUrl: `http://127.0.0.1:${port}`,
+      shell: createWebShellCapabilities({ ready: () => { shellReadyCalls += 1; } }),
+      autoReconnect: true,
+      reconnectBaseDelayMs: 60,
+      reconnectMaxDelayMs: 100,
+    });
+    try {
+      transport.connect();
+      // Dispatch immediately while WebSocket is still CONNECTING (readyState === 0).
+      transport.dispatch({ type: "ready" });
+      const deadline = Date.now() + 3_000;
+      while (Date.now() < deadline && (messagesByConn.length < 2 || (messagesByConn[1]?.length ?? 0) < 1)) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(shellReadyCalls, 1);
+      assert.deepEqual(messagesByConn[0], ['{"type":"ready"}']);
+      assert.deepEqual(messagesByConn[1], ['{"type":"ready"}']);
+
+      // Explicit ready while OPEN should still transmit immediately.
+      assert.equal(transport.isConnected, true);
+      transport.dispatch({ type: "ready" });
+      const openDeadline = Date.now() + 1_000;
+      while (Date.now() < openDeadline && (messagesByConn[1]?.length ?? 0) < 2) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.deepEqual(messagesByConn[1], ['{"type":"ready"}', '{"type":"ready"}']);
+    } finally {
+      transport.disconnect();
+      for (const s of sockets) s.destroy();
+      server.close();
+    }
+  });
+
   it("formats clean session titles, human tool labels, ask_user pauses, cross-turn run dedup, and JSON summaries", async () => {
     assert.equal(
       formatSessionTitle("https://example.org/orders?tab=all\nCheck payout ledger balance. Extra details here.", "sess-1", "New"),
