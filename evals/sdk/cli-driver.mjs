@@ -506,7 +506,9 @@ export async function runCliTask(task = {}, opts = {}) {
   const hostToolsMode =
     typeof opts.hostToolsMode === "string" && opts.hostToolsMode.trim()
       ? opts.hostToolsMode.trim()
-      : "artifacts-only";
+      : typeof task?.hostToolsMode === "string" && task.hostToolsMode.trim()
+        ? task.hostToolsMode.trim()
+        : "artifacts-only";
   const policy = opts.answerPolicy ?? task?.answerPolicy ?? { mode: "forbid_ask" };
   const maxQuestions = maxQuestionsFor(policy);
   const env = { ...process.env, ...(opts.env ?? {}) };
@@ -555,11 +557,32 @@ export async function runCliTask(task = {}, opts = {}) {
   let lastRes = null;
   let stopRequestPromise = null;
   const triggerBestEffortStop = () => {
-    if (!stopBaseUrl || stopRequestPromise) return;
+    if (stopRequestPromise) return;
+    let activeBaseUrl = stopBaseUrl;
+    let activeToken = coreControl.token;
+    let activeCaCertPath = resolvedCaCertPath;
+    if (!activeBaseUrl) {
+      // Cold-start first run: Core may have written app-control.json after runCliTask started.
+      const fresh = resolveCoreControl({
+        coreUrl: opts.coreUrl,
+        token: opts.token,
+        dataDir: opts.dataDir,
+        cliEntry: opts.cliEntry,
+        env,
+      });
+      if (fresh.baseUrl && (fresh.source !== "default" || Boolean(fresh.token))) {
+        activeBaseUrl = fresh.baseUrl;
+        activeToken = fresh.token;
+        activeCaCertPath =
+          (typeof opts.caCertPath === "string" && opts.caCertPath.trim() ? expandPath(opts.caCertPath) : null) ??
+          fresh.caCertPath;
+      }
+    }
+    if (!activeBaseUrl) return;
     stopRequestPromise = requestBestEffortTaskStop({
-      baseUrl: stopBaseUrl,
-      token: coreControl.token,
-      caCertPath: resolvedCaCertPath,
+      baseUrl: activeBaseUrl,
+      token: activeToken,
+      caCertPath: activeCaCertPath,
       target,
       sessionId,
       taskId: cliTaskId,
@@ -627,7 +650,12 @@ export async function runCliTask(task = {}, opts = {}) {
       } else {
         let decision;
         try {
-          decision = await policy.onQuestion({ turnIndex: answered, sessionId: sessionId ?? current.sessionId ?? "", pendingQuestion: current.pendingQuestion });
+          decision = await policy.onQuestion({
+            turnIndex: answered,
+            sessionId: sessionId ?? current.sessionId ?? "",
+            pendingQuestion: current.pendingQuestion,
+            signal: opts.signal,
+          });
         } catch (err) {
           errorMessage = `onQuestion failed: ${err instanceof Error ? err.message : String(err)}`;
           unresolved = true;

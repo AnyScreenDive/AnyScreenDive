@@ -47,7 +47,8 @@ function helpText() {
     "  --local-apk <slug>=<path>     Override APK download with local file (repeatable or comma-separated)",
     "  --dry-run                     List selected tasks without executing or writing reports",
     "  --resume                      Skip taskIds already present in details.jsonl",
-    "  --retry-failed                With --resume, re-run previously failed taskIds instead of skipping them",
+    "  --retry-failed                Re-run previously failed taskIds from details.jsonl (implies --resume)",
+    "  --host-tools <mode>           Host tools policy: full | artifacts-only | none (default: artifacts-only)",
     "  --out-dir <dir>               Output directory for details.jsonl / scores.json / summary.md",
     "  --core-url <url>              Override Core endpoint URL",
     "  --data-dir <dir>              Override Core data directory",
@@ -83,6 +84,7 @@ function parseArgs(rawArgv) {
     ["--preset", "preset"],
     ["--device", "device"],
     ["--limit", "limit"],
+    ["--host-tools", "hostTools"],
     ["--out-dir", "outDir"],
     ["--core-url", "coreUrl"],
     ["--data-dir", "dataDir"],
@@ -137,6 +139,14 @@ function parseArgs(rawArgv) {
     if (!Number.isInteger(limit) || limit <= 0) throw usageError(`Invalid --limit '${opts.limit}'`);
     opts.limit = limit;
   }
+  if (opts.hostTools !== undefined) {
+    const mode = String(opts.hostTools).trim();
+    if (!["full", "artifacts-only", "none"].includes(mode)) {
+      throw usageError(`Invalid --host-tools '${opts.hostTools}'; expected full, artifacts-only, or none`);
+    }
+    opts.hostTools = mode;
+  }
+  if (opts.retryFailed) opts.resume = true;
   opts.apps = [...new Set(opts.apps)];
   opts.taskIds = [...new Set(opts.taskIds)];
   return opts;
@@ -302,7 +312,7 @@ function wrapSuiteToCaptureExec(suite) {
   return { wrapped, captured };
 }
 
-async function buildTaskSummaries(records, captured) {
+export async function buildTaskSummaries(records, captured = new Map()) {
   const out = [];
   for (const record of Array.isArray(records) ? records : []) {
     const entry = record?.taskId ? captured.get(record.taskId) : null;
@@ -353,7 +363,7 @@ async function main() {
     );
   }
   const device = opts.device ? parseDevice(opts.device) : null;
-  if (!device && !opts.dryRun) throw usageError("Missing required option --device <pluginId:deviceId>");
+  if (!device && !opts.dryRun && !opts.checkEnv) throw usageError("Missing required option --device <pluginId:deviceId>");
   const targets = device ? buildTargets(opts.suite, entry, device) : {};
   const primaryTarget = device ? targets[entry.targetKind] ?? Object.values(targets)[0] : null;
   const cliEntry = resolveCliEntry();
@@ -371,116 +381,141 @@ async function main() {
     ? path.resolve(opts.outDir)
     : path.resolve(process.cwd(), "temp_data", "eval-runs", `${opts.suite}-${preset}`);
 
-  if (opts.checkEnv) {
-    if (typeof suite.checkEnvironment !== "function") {
-      console.log(JSON.stringify({ ok: true, checks: [], detail: "Suite does not implement checkEnvironment" }, null, 2));
-      return 0;
+  const runAbort = new AbortController();
+  let interruptedSignal = null;
+  const onSignal = (sig) => {
+    if (runAbort.signal.aborted) {
+      process.exit(sig === "SIGINT" ? 130 : 143);
     }
-    const ctrl = resolveCoreControl({ coreUrl: opts.coreUrl, dataDir: opts.dataDir, cliEntry });
-    const callTool = primaryTarget ? makeDeviceToolCaller(ctrl, primaryTarget) : undefined;
-    const result = await suite.checkEnvironment({
-      targets,
-      preset,
-      options: {
-        ...listOptions,
-        coreUrl: ctrl.baseUrl,
-        dataDir: ctrl.dataDir,
-        token: ctrl.token,
-        coreControl: ctrl,
-        callDeviceTool: callTool,
-        callToolOnTarget: callTool
-          ? (target, toolkitId, toolName, args) => callDeviceTool(ctrl, target, toolkitId, toolName, args)
-          : undefined,
-      },
-    });
-    console.log(JSON.stringify(result ?? { ok: false, checks: [] }, null, 2));
-    return result && result.ok === false ? 1 : 0;
-  }
+    interruptedSignal = sig;
+    console.error(`[eval] Received ${sig}; cleaning up active task before exit (send ${sig} again to force exit)`);
+    runAbort.abort(new Error(`Interrupted by ${sig}`));
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+  try {
+    if (opts.checkEnv) {
+      if (typeof suite.checkEnvironment !== "function") {
+        console.log(JSON.stringify({ ok: true, checks: [], detail: "Suite does not implement checkEnvironment" }, null, 2));
+        return 0;
+      }
+      const ctrl = resolveCoreControl({ coreUrl: opts.coreUrl, dataDir: opts.dataDir, cliEntry });
+      const callTool = primaryTarget ? makeDeviceToolCaller(ctrl, primaryTarget, runAbort.signal) : undefined;
+      const result = await suite.checkEnvironment({
+        targets,
+        preset,
+        options: {
+          ...listOptions,
+          coreUrl: ctrl.baseUrl,
+          dataDir: ctrl.dataDir,
+          token: ctrl.token,
+          coreControl: ctrl,
+          signal: runAbort.signal,
+          callDeviceTool: callTool,
+          callToolOnTarget: callTool
+            ? (target, toolkitId, toolName, args) => callDeviceTool(ctrl, target, toolkitId, toolName, args, runAbort.signal)
+            : undefined,
+        },
+      });
+      console.log(JSON.stringify(result ?? { ok: false, checks: [] }, null, 2));
+      return result && result.ok === false ? 1 : 0;
+    }
 
-  if (opts.installApks) {
-    if (typeof suite.installAssets !== "function") {
-      throw usageError(`Suite '${opts.suite}' does not implement installAssets (--install-apks).`);
-    }
-    const ctrl = resolveCoreControl({ coreUrl: opts.coreUrl, dataDir: opts.dataDir, cliEntry });
-    const callTool = primaryTarget ? makeDeviceToolCaller(ctrl, primaryTarget) : undefined;
-    const callToolOnTarget = (target, toolkitId, toolName, args) => callDeviceTool(ctrl, target, toolkitId, toolName, args);
-    const result = await suite.installAssets({
-      targets,
-      preset,
-      apps: opts.apps,
-      localApks: opts.localApks,
-      options: {
-        ...listOptions,
+    if (opts.installApks) {
+      if (typeof suite.installAssets !== "function") {
+        throw usageError(`Suite '${opts.suite}' does not implement installAssets (--install-apks).`);
+      }
+      const ctrl = resolveCoreControl({ coreUrl: opts.coreUrl, dataDir: opts.dataDir, cliEntry });
+      const callTool = primaryTarget ? makeDeviceToolCaller(ctrl, primaryTarget, runAbort.signal) : undefined;
+      const callToolOnTarget = (target, toolkitId, toolName, args) =>
+        callDeviceTool(ctrl, target, toolkitId, toolName, args, runAbort.signal);
+      const result = await suite.installAssets({
+        targets,
+        preset,
+        apps: opts.apps,
+        localApks: opts.localApks,
+        options: {
+          ...listOptions,
+          coreUrl: ctrl.baseUrl,
+          dataDir: ctrl.dataDir,
+          token: ctrl.token,
+          coreControl: ctrl,
+          cliEntry: ctrl.cliEntry,
+          signal: runAbort.signal,
+          callDeviceTool: callTool,
+          callToolOnTarget,
+        },
         coreUrl: ctrl.baseUrl,
         dataDir: ctrl.dataDir,
         token: ctrl.token,
-        coreControl: ctrl,
         cliEntry: ctrl.cliEntry,
+        target: primaryTarget,
         callDeviceTool: callTool,
         callToolOnTarget,
-      },
-      coreUrl: ctrl.baseUrl,
-      dataDir: ctrl.dataDir,
-      token: ctrl.token,
-      cliEntry: ctrl.cliEntry,
-      target: primaryTarget,
-      callDeviceTool: callTool,
-      callToolOnTarget,
-    });
-    const payload = result ?? { ok: true };
-    console.log(JSON.stringify(payload, null, 2));
-    return payload && typeof payload === "object" && payload.ok === false ? 1 : 0;
+      });
+      const payload = result ?? { ok: true };
+      console.log(JSON.stringify(payload, null, 2));
+      return payload && typeof payload === "object" && payload.ok === false ? 1 : 0;
+    }
+
+    const runOptions = {
+      preset,
+      targets,
+      apps: opts.apps.length > 0 ? opts.apps : undefined,
+      taskIds: opts.taskIds.length > 0 ? opts.taskIds : undefined,
+      localApks: opts.localApks.length > 0 ? opts.localApks : undefined,
+      limit: opts.limit,
+      includeMutations: opts.includeMutations,
+      hostToolsMode: opts.hostTools,
+      outDir,
+      resume: opts.resume,
+      retryFailed: opts.retryFailed,
+      coreUrl: opts.coreUrl,
+      dataDir: opts.dataDir,
+      cliEntry,
+      signal: runAbort.signal,
+    };
+
+    if (opts.dryRun) {
+      const plan = await runSuite(suite, { ...runOptions, dryRun: true, quiet: true });
+      console.log(JSON.stringify(plan, null, 2));
+      return 0;
+    }
+
+    const { wrapped: instrumentedSuite, captured } = wrapSuiteToCaptureExec(suite);
+    const result = await runSuite(instrumentedSuite, runOptions);
+    const tasks = await buildTaskSummaries(result.records, captured);
+    console.log(
+      JSON.stringify(
+        {
+          ok: !runAbort.signal.aborted,
+          ...(interruptedSignal ? { interrupted: true, signal: interruptedSignal } : {}),
+          suiteId: opts.suite,
+          preset,
+          outDir: result.outDir,
+          total: result.total,
+          executed: result.executed,
+          skipped: result.skipped,
+          officialTrack: result.aggregate?.officialTrack,
+          mechanicsTrack: result.aggregate?.mechanicsTrack,
+          health: result.aggregate?.health,
+          tokens: result.aggregate?.tokens,
+          costSummary: result.aggregate?.costSummary,
+          redLines: result.aggregate?.redLines,
+          tasks,
+          detailsPath: result.detailsPath,
+          scoresPath: result.scoresPath,
+          summaryPath: result.summaryPath,
+        },
+        null,
+        2,
+      ),
+    );
+    return interruptedSignal ? (interruptedSignal === "SIGINT" ? 130 : 143) : 0;
+  } finally {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
   }
-
-  const runOptions = {
-    preset,
-    targets,
-    apps: opts.apps.length > 0 ? opts.apps : undefined,
-    taskIds: opts.taskIds.length > 0 ? opts.taskIds : undefined,
-    limit: opts.limit,
-    includeMutations: opts.includeMutations,
-    outDir,
-    resume: opts.resume,
-    retryFailed: opts.retryFailed,
-    coreUrl: opts.coreUrl,
-    dataDir: opts.dataDir,
-    cliEntry,
-  };
-
-  if (opts.dryRun) {
-    const plan = await runSuite(suite, { ...runOptions, dryRun: true, quiet: true });
-    console.log(JSON.stringify(plan, null, 2));
-    return 0;
-  }
-
-  const { wrapped: instrumentedSuite, captured } = wrapSuiteToCaptureExec(suite);
-  const result = await runSuite(instrumentedSuite, runOptions);
-  const tasks = await buildTaskSummaries(result.records, captured);
-  console.log(
-    JSON.stringify(
-      {
-        ok: true,
-        suiteId: opts.suite,
-        preset,
-        outDir: result.outDir,
-        total: result.total,
-        executed: result.executed,
-        skipped: result.skipped,
-        officialTrack: result.aggregate?.officialTrack,
-        mechanicsTrack: result.aggregate?.mechanicsTrack,
-        health: result.aggregate?.health,
-        tokens: result.aggregate?.tokens,
-        redLines: result.aggregate?.redLines,
-        tasks,
-        detailsPath: result.detailsPath,
-        scoresPath: result.scoresPath,
-        summaryPath: result.summaryPath,
-      },
-      null,
-      2,
-    ),
-  );
-  return 0;
 }
 
 function isDirectEntry() {

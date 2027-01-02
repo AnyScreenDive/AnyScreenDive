@@ -163,6 +163,8 @@ export async function runSuite(suite, opts = {}) {
     preset,
     apps: opts.apps,
     taskIds: opts.taskIds,
+    localApks: opts.localApks,
+    websimUrl: opts.websimUrl,
     limit: opts.limit,
     includeMutations: opts.includeMutations,
   });
@@ -179,15 +181,16 @@ export async function runSuite(suite, opts = {}) {
   }
 
   const detailsFile = detailsPath(outDir);
-  const existingRecords = opts.resume ? await loadTaskRecords(outDir) : [];
-  if (!opts.resume) {
+  const effectiveResume = Boolean(opts.resume || opts.retryFailed);
+  const existingRecords = effectiveResume ? await loadTaskRecords(outDir) : [];
+  if (!effectiveResume) {
     const fsp = await import("node:fs/promises");
     await fsp.mkdir(outDir, { recursive: true });
     await fsp.writeFile(detailsFile, "", "utf8");
   }
   const completed = new Map(existingRecords.map((record) => [record.taskId, record]));
   const scheduled = tasks.filter((task) => {
-    if (!opts.resume || !completed.has(task.id)) return true;
+    if (!effectiveResume || !completed.has(task.id)) return true;
     if (!opts.retryFailed) return false;
     return completed.get(task.id)?.passed !== true;
   });
@@ -206,7 +209,9 @@ export async function runSuite(suite, opts = {}) {
   let executed = 0;
 
   for (const task of scheduled) {
+    if (signal.aborted) break;
     const target = pickTaskTarget(targets, task);
+    let inCleanup = false;
     const context = {
       target,
       coreUrl: ctrl.baseUrl,
@@ -215,7 +220,9 @@ export async function runSuite(suite, opts = {}) {
       token: ctrl.token,
       caCertPath: ctrl.caCertPath,
       coreControl: ctrl,
-      callDeviceTool: (toolkitId, toolName, args = {}) => callDeviceTool(ctrl, target, toolkitId, toolName, args, signal),
+      localApks: opts.localApks,
+      callDeviceTool: (toolkitId, toolName, args = {}) =>
+        callDeviceTool(ctrl, target, toolkitId, toolName, args, inCleanup ? AbortSignal.timeout(8_000) : signal),
       signal,
     };
     let prep = {};
@@ -228,12 +235,14 @@ export async function runSuite(suite, opts = {}) {
       prep = (typeof suite.prepareTask === "function" ? await suite.prepareTask(task, context) : null) ?? {};
       const prompt = typeof prep.promptOverride === "string" ? prep.promptOverride : task.prompt;
       const answerPolicy = prep.answerPolicyOverride ?? task.answerPolicy;
+      const hostToolsMode = task.hostToolsMode ?? opts.hostToolsMode;
       execResult = await runCliTask(task, {
         target,
         cliEntry,
         prompt,
         answerPolicy,
         timeoutSec: task.timeoutSec,
+        ...(hostToolsMode ? { hostToolsMode } : {}),
         coreUrl: ctrl.baseUrl,
         dataDir: ctrl.dataDir,
         caCertPath: ctrl.caCertPath,
@@ -260,7 +269,11 @@ export async function runSuite(suite, opts = {}) {
         };
         console.error(`[eval] ${task.id} TELEMETRY_ERROR: ${message}`);
       }
-      verifyResult = await suite.verifyTask(task, execResult, asRecord(prep.state) ?? {}, context);
+      if (signal.aborted) {
+        verifyResult = failedVerifyResult(task, signal.reason ?? new Error("Aborted"));
+      } else {
+        verifyResult = await suite.verifyTask(task, execResult, asRecord(prep.state) ?? {}, context);
+      }
     } catch (err) {
       runError = err;
       if (!execResult) execResult = failedExecResult(task, target, err);
@@ -288,6 +301,7 @@ export async function runSuite(suite, opts = {}) {
         }
       }
     } finally {
+      inCleanup = true;
       if (typeof prep?.cleanup === "function") {
         try {
           await prep.cleanup();

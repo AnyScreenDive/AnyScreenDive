@@ -10,6 +10,7 @@ export interface DeviceTarget {
 }
 export type ExpectedOutcome = "pass" | "fail" | "inconclusive";
 export type TaskTrack = "official" | "e2e_mechanics";
+export type HostToolsMode = "full" | "artifacts-only" | "none";
 export interface TurnAnswerDecision {
   /** Answer text passed via `--session-id <id> --answer-file <path>`. */
   answer: string;
@@ -26,6 +27,7 @@ export type AnswerPolicy =
         turnIndex: number;
         sessionId: string;
         pendingQuestion: unknown;
+        signal?: AbortSignal;
       }) => Promise<TurnAnswerDecision>;
     };
 export interface TaskBudgets {
@@ -60,6 +62,7 @@ export interface EvalTask<TMeta = Record<string, unknown>> {
   requiredDualValues?: [string, string];
   budgets?: TaskBudgets;
   answerPolicy?: AnswerPolicy;
+  hostToolsMode?: HostToolsMode;
   meta: TMeta;
 }
 export interface PrepareContext {
@@ -139,6 +142,8 @@ export interface BenchmarkSuite<TMeta = Record<string, unknown>> {
     preset?: string;
     apps?: string[];
     taskIds?: string[];
+    localApks?: string[];
+    websimUrl?: string;
     limit?: number;
     includeMutations?: boolean;
   }) => Promise<Array<EvalTask<TMeta>>>;
@@ -240,6 +245,7 @@ export interface RunCliTaskOptions {
   prompt?: string;
   answerPolicy?: AnswerPolicy;
   timeoutSec?: number;
+  hostToolsMode?: HostToolsMode;
   coreUrl?: string;
   dataDir?: string;
   caCertPath?: string | null;
@@ -287,6 +293,9 @@ export interface Telemetry {
   telemetryError?: string | null;
   sessionError?: string | null;
   interruptedRunIds?: string[];
+  appTransitions?: string[];
+  distinctAppsVisited?: number;
+  hostToolViolations?: string[];
   viewport?: Record<string, unknown>;
   viewportFocus?: Record<string, unknown>;
   viewportFocusVerified?: boolean;
@@ -425,6 +434,11 @@ export interface TaskCost extends TaskCostEstimate {
   withinCostBudget: boolean;
   overBudgetUsd: number;
 }
+export interface SuiteCostExtrapolation {
+  tasks: number;
+  totalUsd: number;
+  totalCny: number;
+}
 export interface SuiteCostSummary {
   totalUsd: number;
   totalCny: number;
@@ -442,8 +456,9 @@ export interface SuiteCostSummary {
   overBudgetTaskIds: string[];
   estimatedTaskCount: number;
   extrapolation: {
-    curated18: { tasks: number; totalUsd: number; totalCny: number };
-    full100: { tasks: number; totalUsd: number; totalCny: number };
+    curated: SuiteCostExtrapolation;
+    full: SuiteCostExtrapolation;
+    [presetKey: string]: SuiteCostExtrapolation;
   };
 }
 export function resolveModelPricing(
@@ -651,8 +666,11 @@ export interface RunSuiteOptions {
   targets?: Record<string, DeviceTarget>;
   apps?: string[];
   taskIds?: string[];
+  localApks?: string[];
+  websimUrl?: string;
   limit?: number;
   includeMutations?: boolean;
+  hostToolsMode?: HostToolsMode;
   outDir: string;
   resume?: boolean;
   retryFailed?: boolean;

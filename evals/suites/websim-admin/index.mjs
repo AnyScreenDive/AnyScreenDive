@@ -143,11 +143,11 @@ async function checkEnvironment({ options = {} } = {}) {
   return { ok: checks.every((c) => c.ok), checks };
 }
 
-async function listTasks({ preset = "curated", taskIds, limit } = {}) {
+async function listTasks({ preset = "curated", taskIds, limit, websimUrl } = {}) {
   if (preset !== "curated" && preset !== "full") {
     throw new Error(`Unknown preset '${preset}'. Available presets: curated, full`);
   }
-  const baseUrl = resolveWebSimUrl();
+  const baseUrl = resolveWebSimUrl(websimUrl);
   const source = preset === "full" ? FULL_TASKS : CURATED_ALL_TASKS;
   let tasks = source.map((def) => buildTask(def, baseUrl));
   const wanted = new Set((Array.isArray(taskIds) ? taskIds : []).map((id) => String(id).trim().toLowerCase()).filter(Boolean));
