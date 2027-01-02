@@ -2,6 +2,7 @@ import { OspPluginError, toJsonSchema } from "@anyscreendive/protocol";
 import { z } from "zod";
 import { parseShortcut } from "./keysym-map.ts";
 import type { RfbClient } from "./rfb-client.ts";
+import { encodeRfbLatin1 } from "./rfb-codec.ts";
 
 export const VNC_TOOLKIT_ID = "vnc-remote-desktop";
 
@@ -100,14 +101,24 @@ export async function executeVncTool(
           fatal: false,
         };
       }
+      const { hasNonLatin1 } = encodeRfbLatin1(parsed.data.text);
       const client = await deps.ensureClient(signal);
       await client.sendClipboard(parsed.data.text, parsed.data.paste, signal);
+      const warning = hasNonLatin1
+        ? "Non-Latin-1 characters were replaced with '?' (RFB 3.8 ClientCutText is Latin-1 only); use text input for full Unicode."
+        : undefined;
       return {
         ok: true,
-        summary: parsed.data.paste
-          ? `Sent ${parsed.data.text.length} chars to clipboard and pressed Ctrl+V`
-          : `Sent ${parsed.data.text.length} chars to clipboard`,
-        data: { length: parsed.data.text.length, pasted: parsed.data.paste },
+        summary: `${
+          parsed.data.paste
+            ? `Sent ${parsed.data.text.length} chars to clipboard and pressed Ctrl+V`
+            : `Sent ${parsed.data.text.length} chars to clipboard`
+        }${warning ? ` (warning: ${warning})` : ""}`,
+        data: {
+          length: parsed.data.text.length,
+          pasted: parsed.data.paste,
+          ...(warning ? { warning } : {}),
+        },
         error: null,
         fatal: false,
       };

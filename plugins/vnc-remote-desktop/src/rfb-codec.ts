@@ -293,13 +293,31 @@ export function encodeKeyEvent(down: boolean, keysym: number): Buffer {
   return buf;
 }
 
-export function encodeClientCutText(text: string): Buffer {
-  const payload = Buffer.from(text, "utf8");
-  const buf = Buffer.alloc(8 + payload.length);
-  buf[0] = 6; // ClientCutText
-  buf.writeUInt32BE(payload.length, 4);
-  payload.copy(buf, 8);
+export function encodeRfbLatin1(text: string): { buffer: Buffer; hasNonLatin1: boolean } {
+  const bytes: number[] = [];
+  let hasNonLatin1 = false;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0)!;
+    if (cp <= 0xff) {
+      bytes.push(cp);
+    } else {
+      bytes.push(0x3f); // '?' replacement for codepoints outside ISO 8859-1
+      hasNonLatin1 = true;
+    }
+  }
+  return { buffer: Buffer.from(bytes), hasNonLatin1 };
+}
+
+export function encodeClientCutTextBytes(payload: Uint8Array): Buffer {
+  const buf = Buffer.alloc(8 + payload.byteLength);
+  buf[0] = RFB_CLIENT_MSG.CLIENT_CUT_TEXT;
+  buf.writeUInt32BE(payload.byteLength, 4);
+  buf.set(payload, 8);
   return buf;
+}
+
+export function encodeClientCutText(text: string): Buffer {
+  return encodeClientCutTextBytes(encodeRfbLatin1(text).buffer);
 }
 
 export function readCompactLength(

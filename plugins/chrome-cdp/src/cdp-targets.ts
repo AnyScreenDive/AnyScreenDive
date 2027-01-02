@@ -30,6 +30,51 @@ export interface ChromeTabInfo {
   readonly openerId?: string;
 }
 
+export interface OpenedTabSummary {
+  readonly targetId: string;
+  readonly url: string;
+  readonly title: string;
+  readonly openerId?: string;
+  readonly openedAtMs: number;
+}
+
+export const MAX_RECENT_OPENED_TABS = 10;
+export const MAX_DIAGNOSTIC_OPENED_TABS = 5;
+
+export function recordOpenedTab(
+  recent: readonly OpenedTabSummary[],
+  entry: { readonly targetId: string; readonly url: string; readonly title: string; readonly openerId?: string; readonly openedAtMs: number },
+  isCreated: boolean,
+): OpenedTabSummary[] {
+  const url = capString(entry.url, 160);
+  const title = capString(entry.title, 80);
+  const openerId = entry.openerId ? capString(entry.openerId, 80) : undefined;
+  const idx = recent.findIndex((t) => t.targetId === entry.targetId);
+  if (idx >= 0) {
+    const prev = recent[idx]!;
+    const next = [...recent];
+    next[idx] = {
+      ...prev,
+      url: url || prev.url,
+      title: title || prev.title,
+      ...(openerId || prev.openerId ? { openerId: openerId ?? prev.openerId } : {}),
+    };
+    return next;
+  }
+  if (!isCreated) return [...recent];
+  const next: OpenedTabSummary[] = [
+    ...recent,
+    {
+      targetId: capString(entry.targetId, 80),
+      url,
+      title,
+      ...(openerId ? { openerId } : {}),
+      openedAtMs: entry.openedAtMs,
+    },
+  ];
+  return next.length > MAX_RECENT_OPENED_TABS ? next.slice(-MAX_RECENT_OPENED_TABS) : next;
+}
+
 export const isDebuggablePageUrl = (url: string): boolean => !/^(?:chrome-extension|devtools):\/\//i.test(url.trim());
 export const asRecord = (val: unknown): Record<string, unknown> | null =>
   val && typeof val === "object" && !Array.isArray(val) ? (val as Record<string, unknown>) : null;
@@ -189,6 +234,7 @@ export function buildPageDiagnosticsPayload(
   generation: number,
   sinceMs?: number,
   downloads?: Pick<CdpDownloadManager, "count" | "getDiagnosticSummary">,
+  tabInfo?: { readonly openTabsCount: number; readonly recentOpenedTabs: readonly OpenedTabSummary[] },
 ): Record<string, unknown> {
   const inflight = network.getActiveInflight();
   const allResponses = network.networkLog.query();
@@ -236,6 +282,16 @@ export function buildPageDiagnosticsPayload(
     httpErrorsCount: httpErrors.length,
     httpErrors: httpErrors.slice(-5).map((r) => ({ ...r, url: capString(r.url, 300) })),
     ...(downloads ? { downloadsCount: downloads.count, downloads: downloads.getDiagnosticSummary(5) } : {}),
+    ...(tabInfo ? {
+      openTabsCount: tabInfo.openTabsCount,
+      recentOpenedTabs: tabInfo.recentOpenedTabs.slice(-MAX_DIAGNOSTIC_OPENED_TABS).map((t) => ({
+        targetId: capString(t.targetId, 80),
+        url: capString(t.url, 160),
+        title: capString(t.title, 80),
+        ...(t.openerId ? { openerId: capString(t.openerId, 80) } : {}),
+        openedAtMs: t.openedAtMs,
+      })),
+    } : {}),
     mockSummary: network.getMockSummary(),
     generation,
   };
@@ -666,7 +722,7 @@ export function bindCdpClientEvents(opts: {
   onScreencastFrame: (params: Record<string, unknown>) => void;
   onNavigated: (url: string, clearInflight: boolean) => void;
   onFetchPaused: (params: Record<string, unknown>) => void;
-  onTargetUpsert: (info: Record<string, unknown>, targetId: string, url: string) => void;
+  onTargetUpsert: (info: Record<string, unknown>, targetId: string, url: string, isCreated: boolean) => void;
   onTargetDestroyed: (targetId: string) => void;
   onTargetLost: () => void;
 }): void {
@@ -706,39 +762,21 @@ export function bindCdpClientEvents(opts: {
   on("Browser.downloadWillBegin", (p) => opts.downloads?.recordWillBegin(p));
   on("Browser.downloadProgress", (p) => opts.downloads?.recordProgress(p));
   on("Fetch.requestPaused", opts.onFetchPaused);
-  const onTarget = (params: Record<string, unknown>) => {
+  const onTarget = (isCreated: boolean) => (params: Record<string, unknown>) => {
     const info = asRecord(params.targetInfo);
     const tid = info && info.type === "page" ? nonEmptyStr(info.targetId) : null;
     const url = String(info?.url ?? "");
     if (!info || !tid || !isDebuggablePageUrl(url)) return;
-    opts.onTargetUpsert(info, tid, url);
+    opts.onTargetUpsert(info, tid, url, isCreated);
   };
-  on("Target.targetCreated", onTarget);
-  on("Target.targetInfoChanged", onTarget);
+  on("Target.targetCreated", onTarget(true));
+  on("Target.targetInfoChanged", onTarget(false));
   on("Target.targetDestroyed", (params) => {
     const tid = nonEmptyStr(params.targetId);
     if (tid) opts.onTargetDestroyed(tid);
   });
   on("Inspector.targetCrashed", () => { if (opts.isCurrentClient()) opts.onTargetLost(); });
   on("disconnect", () => { if (opts.isCurrentClient()) opts.onTargetLost(); });
-}
-
-export async function probePopupVisible(cdpPort: number, targetId: string): Promise<boolean> {
-  const probe = await withCdpTimeout(
-    CDP({ host: "127.0.0.1", port: cdpPort, target: targetId, local: true }),
-    3_000,
-    "CDP.popupProbe",
-  );
-  try {
-    const res = await withCdpTimeout(
-      probe.Runtime.evaluate({ expression: "document.visibilityState", returnByValue: true }),
-      2_000,
-      "Runtime.evaluate(visibilityState)",
-    );
-    return res.result?.value === "visible";
-  } finally {
-    await probe.close().catch(() => {});
-  }
 }
 
 export function decodeScreencastPayload(

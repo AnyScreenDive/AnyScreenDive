@@ -143,10 +143,13 @@ export function textToKeySyms(text: string): number[] {
 }
 
 export function parseShortcut(shortcut: string): number[] {
-  const parts = shortcut
-    .split("+")
-    .map((p) => p.trim())
-    .filter((p) => p.length > 0);
+  const rawParts = shortcut.split("+").map((p) => p.trim());
+  const hasTrailingPlus =
+    rawParts.length >= 2 &&
+    rawParts[rawParts.length - 1] === "" &&
+    rawParts[rawParts.length - 2] === "";
+  const parts = rawParts.filter((p) => p.length > 0);
+  if (hasTrailingPlus) parts.push("+");
   if (parts.length === 0) return [];
 
   const keysyms: number[] = [];

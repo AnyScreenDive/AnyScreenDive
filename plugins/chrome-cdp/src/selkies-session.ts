@@ -10,7 +10,7 @@ import { clampViewportSize } from "./input-map.ts";
 import {
   hasExactSelkiesSubfolderArg,
   killVerifiedProcess,
-  listSystemProcesses,
+  readProcessRowByPid,
   stripSensitiveEnv,
   terminateChildTreeAsync,
   type ManagedSubprocess,
@@ -292,8 +292,7 @@ export function createReattachedSelkiesHandle(opts: {
     resize: (w, h) => runSelkiesResize(opts.binaryPath, opts.xdgRuntimeDir, waylandDisplay, w, h),
     stop: async () => {
       if (pid > 1) {
-        const procs = await listSystemProcesses("linux");
-        const row = procs?.find((r) => r.pid === pid);
+        const row = await readProcessRowByPid(pid, "linux");
         if (row && row.command.includes("selkies") && hasExactSelkiesSubfolderArg(row.command, opts.deviceId, { allowLegacy: true })) {
           await killVerifiedProcess(row, "linux");
         }

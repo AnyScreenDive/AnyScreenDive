@@ -18,7 +18,7 @@ import {
 } from "./presets.mjs";
 import { FULL_M12_TASKS } from "./full-m12-presets.mjs";
 import { FULL_M345_TASKS } from "./full-m345-presets.mjs";
-import { TERMINAL_SNAPSHOT_EXPR, evalPageReadOnly } from "./dom-checks.mjs";
+import { TERMINAL_SNAPSHOT_EXPR, clearBrowserCacheReadOnly, evalPageReadOnly } from "./dom-checks.mjs";
 import { VERIFIER_HELPERS, isBusinessWriteRequest, verifyWebSimTask } from "./verifiers.mjs";
 
 export const FULL_TASKS = [...CURATED_TASKS, ...FULL_M12_TASKS, ...FULL_M345_TASKS];
@@ -187,6 +187,7 @@ async function prepareTask(task, ctx) {
     taskId: task.id,
     baseUrl,
     startedAtMs,
+    deviceId: String(ctx?.target?.deviceId || ""),
     downloadDir: process.env.ANYSCREENDIVE_CHROME_DOWNLOAD_DIR || "",
     warnings: [],
     harRecorder: null,
@@ -213,6 +214,10 @@ async function prepareTask(task, ctx) {
   }
   await setup("navigate", { url: "about:blank" });
   await setup("clear_network_log", {});
+  const targetWithPage = activeTargetId ? { ...ctx.target, pageTargetId: activeTargetId } : ctx.target;
+  if (ctx?.coreUrl && targetWithPage?.deviceId) {
+    await clearBrowserCacheReadOnly({ coreUrl: ctx.coreUrl, token: ctx.token, target: targetWithPage }).catch(() => false);
+  }
 
   if (Array.isArray(task.meta?.seedCookies) && task.meta.seedCookies.length > 0) {
     const cookies = task.meta.seedCookies.map((c) => ({ path: "/", ...c, url: c.url ? renderPrompt(c.url, baseUrl) : baseUrl }));

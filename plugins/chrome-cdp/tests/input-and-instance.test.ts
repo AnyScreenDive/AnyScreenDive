@@ -48,11 +48,12 @@ import {
   slicePageText,
 } from "../src/dom-helpers.ts";
 import { isCachedJpegFrameValid, type CachedJpegFrame } from "../src/cdp-stream-ops.ts";
-import { buildPageDiagnosticsPayload, isScreenshotDimensionMatch, resolveNavigateTargetUrl } from "../src/cdp-targets.ts";
+import { buildPageDiagnosticsPayload, isScreenshotDimensionMatch, MAX_RECENT_OPENED_TABS, recordOpenedTab, resolveNavigateTargetUrl, type OpenedTabSummary } from "../src/cdp-targets.ts";
+import { MAX_UPLOAD_FILE_BYTES, resolveSandboxedUploadFiles } from "../src/cdp-upload.ts";
 import { WebNetworkState } from "../src/web-network.ts";
 import { CHROME_CDP_PROMPT_INSTRUCTIONS, CHROME_TOOL_SPECS, executeChromeTool } from "../src/tools.ts";
 import { parseImageDimensions } from "../src/jpeg-size.ts";
-import { buildManagedChromeLaunchArgs, hasExactUserDataDirArg, parseSingletonLockTarget, shouldDisableChromeSandbox } from "../src/process-safety.ts";
+import { buildManagedChromeLaunchArgs, hasExactUserDataDirArg, listSystemProcesses, parseLinuxProcStat, parseSingletonLockTarget, readProcessRowByPid, shouldDisableChromeSandbox } from "../src/process-safety.ts";
 
 describe("input mapping", () => {
   it("maps pointer, hover, scroll, text, modifiers, system_key, and clipboard to CDP commands", () => {
@@ -148,12 +149,12 @@ describe("input mapping", () => {
     assert.deepEqual(resolve({ x: 1, y: 1, radius: 40 }), { cssX: 1, cssY: 1, cssRadius: 40, resolvedSpace: "css" });
     assert.equal(resolve({ x: 1, y: 1, radius: 40, screenSize: { width: 1470, height: 827 } }).resolvedSpace, "frame");
     assert.ok(INSTANCE_CONFIG_JSON_SCHEMA.properties.initialUrl?.type === "string" && INSTANCE_CONFIG_JSON_SCHEMA.properties.initialUrl.format === undefined);
-    assert.ok(CHROME_CDP_PROMPT_INSTRUCTIONS.trim().length > 0 && CHROME_TOOL_SPECS.length === 20);
+    assert.ok(CHROME_CDP_PROMPT_INSTRUCTIONS.trim().length > 0 && CHROME_TOOL_SPECS.length === 21);
     for (const tool of CHROME_TOOL_SPECS) assert.ok(tool.params.type === "object" && typeof tool.params.properties === "object" && typeof tool.writeAction === "boolean");
     const byName = (name: string) => CHROME_TOOL_SPECS.find((t) => t.name === name)!;
     for (const name of ["list_tabs", "http_count", "locate_elements", "page_diagnostics", "eval_console_errors", "get_page_text"]) assert.deepEqual([byName(name).readOnly, byName(name).writeAction], [true, false], name);
     for (const name of ["navigate", "back", "forward", "switch_tab", "new_tab", "close_tab", "resize_viewport", "reconnect", "clear_network_log"]) assert.equal(byName(name).writeAction, false, name);
-    for (const name of ["set_http_mock", "clear_http_mock", "set_cookies", "seed_storage", "set_headers"]) assert.deepEqual([byName(name).readOnly, byName(name).writeAction], [false, true], name);
+    for (const name of ["set_http_mock", "clear_http_mock", "set_cookies", "seed_storage", "set_headers", "set_file_input"]) assert.deepEqual([byName(name).readOnly, byName(name).writeAction], [false, true], name);
     const ptProps = byName("get_page_text").params.properties as Record<string, Record<string, unknown>>;
     assert.deepEqual([byName("get_page_text").idempotent, ptProps.offset?.default, ptProps.maxChars?.default, ptProps.maxChars?.maximum], [true, 0, 4000, 16000]);
     assert.ok(ptProps.selector && ptProps.includeControls && (byName("locate_elements").params.properties as Record<string, unknown>).tag);
@@ -221,11 +222,22 @@ describe("browser config and process safety helpers", () => {
     assert.equal(BrowserInstanceConfigSchema.safeParse({ name: "Bad Quality", quality: 101 }).success, false);
   });
 
-  it("matches exact --user-data-dir path boundaries and parses SingletonLock targets", () => {
+  it("matches exact --user-data-dir path boundaries, parses SingletonLock and /proc stat, and caches process list", async () => {
     assert.equal(hasExactUserDataDirArg("chrome --user-data-dir=/tmp/profile-1 --headless=new", "/tmp/profile-1"), true);
     assert.equal(hasExactUserDataDirArg("chrome --user-data-dir=/tmp/profile-10 --headless=new", "/tmp/profile-1"), false);
     assert.equal(parseSingletonLockTarget("MacBook.local-48219"), 48219);
     assert.equal(parseSingletonLockTarget("invalid"), null);
+    assert.deepEqual(parseLinuxProcStat("42 (my (app) x) S 10 42 0 0"), { ppid: 10, pgid: 42 });
+    assert.equal(parseLinuxProcStat("broken"), null);
+    if (process.platform === "linux") {
+      const selfRow = await readProcessRowByPid(process.pid, "linux");
+      assert.equal(selfRow?.pid, process.pid);
+      assert.ok((selfRow?.command ?? "").length > 0);
+      assert.equal(await readProcessRowByPid(999_999_999, "linux"), null);
+    }
+    const [p1, p2] = await Promise.all([listSystemProcesses(), listSystemProcesses()]);
+    assert.ok(Array.isArray(p1) && Array.isArray(p2) && p1.length > 0 && p2.length > 0);
+    assert.ok(p1.some((r) => r.pid === process.pid));
   });
 
   it("round-trips OSP 12B/53-bit JPEG and Session frames and parses PNG header dims", () => {
@@ -242,7 +254,7 @@ describe("browser config and process safety helpers", () => {
     assert.deepEqual(parseImageDimensions(png), { width: 640, height: 480 });
   });
 
-  it("persists updated viewport dimensions via BrowserInstanceStore.updateViewport", async () => {
+  it("caches reads, coalesces concurrent mutations, and flushes BrowserInstanceStore durably", async () => {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "asd-chrome-store-"));
     try {
       const store = new BrowserInstanceStore(tmpDir);
@@ -250,12 +262,21 @@ describe("browser config and process safety helpers", () => {
       assert.equal(created.viewportWidth, 1920);
       assert.equal(created.viewportHeight, 1080);
 
-      await store.updateViewport(created.id, 2560, 1440);
-      const reloaded = await new BrowserInstanceStore(tmpDir).list();
-      assert.equal(reloaded[0]?.viewportWidth, 2560);
-      assert.equal(reloaded[0]?.viewportHeight, 1440);
+      // Remove on-disk file to prove list()/get() serve from in-memory cache without re-reading disk.
+      await fs.rm(store.storageFilePath, { force: true });
+      assert.equal((await store.get(created.id))?.id, created.id);
+      assert.equal((await store.list()).length, 1);
 
-      await store.updateViewport(created.id, 100, 9999);
+      await Promise.all([
+        store.updateViewport(created.id, 2560, 1440),
+        store.updateLastURL(created.id, "https://example.org/a"),
+      ]);
+      const reloaded = await new BrowserInstanceStore(tmpDir).list();
+      assert.deepEqual([reloaded[0]?.viewportWidth, reloaded[0]?.viewportHeight, reloaded[0]?.lastURL], [2560, 1440, "https://example.org/a"]);
+
+      const pending = store.updateViewport(created.id, 100, 9999);
+      await store.flush();
+      await pending;
       const clamped = await new BrowserInstanceStore(tmpDir).list();
       assert.equal(clamped[0]?.viewportWidth, 320);
       assert.equal(clamped[0]?.viewportHeight, 2160);
@@ -439,11 +460,46 @@ describe("page text slicing and scroll-aware frame cache validity", () => {
     assert.equal(isCachedJpegFrameValid(cachedFrame({ width: 2559, height: 1440 }), expected), false);
     const net = new WebNetworkState();
     net.recordDialog({ type: "alert", message: "Saved!", handledAt: 123, accepted: true });
-    const diag = buildPageDiagnosticsPayload({ href: "https://example.org/", ready: "complete", len: 10, links: 1, title: "T" }, net, "https://example.org/", 1);
+    let opened: OpenedTabSummary[] = [];
+    for (let i = 0; i < MAX_RECENT_OPENED_TABS + 3; i += 1) {
+      opened = recordOpenedTab(opened, { targetId: `t-${i}`, url: `https://example.org/${i}?q=${"x".repeat(220)}`, title: `Tab ${i} ${"T".repeat(120)}`, openerId: "root", openedAtMs: 100 + i }, true);
+    }
+    assert.equal(opened.length, MAX_RECENT_OPENED_TABS);
+    opened = recordOpenedTab(opened, { targetId: `t-${MAX_RECENT_OPENED_TABS + 2}`, url: "https://example.org/final", title: "Final", openedAtMs: 999 }, false);
+    const diag = buildPageDiagnosticsPayload({ href: "https://example.org/", ready: "complete", len: 10, links: 1, title: "T" }, net, "https://example.org/", 1, undefined, undefined, { openTabsCount: 14, recentOpenedTabs: opened });
     assert.equal(diag.dialogsCount, 1);
     assert.deepEqual(diag.dialogs, [{ type: "alert", message: "Saved!", handledAt: 123, accepted: true }]);
+    assert.equal(diag.openTabsCount, 14);
+    const recTabs = diag.recentOpenedTabs as OpenedTabSummary[];
+    assert.equal(recTabs.length, 5);
+    assert.equal(recTabs.at(-1)?.url, "https://example.org/final");
+    assert.ok(recTabs[0]!.url.length <= 160 && recTabs[0]!.title.length <= 80 && JSON.stringify(diag).length < 4096);
     net.clearAll();
     assert.equal(net.dialogs.length, 0);
+  });
+
+  it("enforces upload sandbox boundaries and rejects >25 MiB sparse files", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "asd-upload-sbx-"));
+    const uploads = path.join(tmpDir, "uploads");
+    try {
+      await fs.mkdir(uploads, { recursive: true });
+      const big = path.join(uploads, "huge.bin");
+      const fh = await fs.open(big, "w");
+      await fh.truncate(MAX_UPLOAD_FILE_BYTES + 1);
+      await fh.close();
+      await assert.rejects(() => resolveSandboxedUploadFiles(uploads, ["huge.bin"]), (e: unknown) => e instanceof OspPluginError && e.errorCode === "UPLOAD_FILE_TOO_LARGE" && e.status === 400);
+      await fs.writeFile(path.join(tmpDir, "outside.txt"), "x");
+      await fs.symlink(path.join(tmpDir, "outside.txt"), path.join(uploads, "esc.txt"));
+      await fs.writeFile(path.join(uploads, ".env"), "SECRET=1");
+      await fs.writeFile(path.join(uploads, "instances.json"), "[]");
+      await fs.mkdir(path.join(uploads, "sub"), { recursive: true });
+      for (const bad of ["../outside.txt", path.join(tmpDir, "outside.txt"), "esc.txt", ".env", "instances.json", "sub"]) {
+        await assert.rejects(() => resolveSandboxedUploadFiles(uploads, [bad]), (e: unknown) => e instanceof OspPluginError && e.errorCode === "UPLOAD_PATH_FORBIDDEN" && e.status === 403, bad);
+      }
+      await assert.rejects(() => resolveSandboxedUploadFiles(uploads, ["missing.txt"]), (e: unknown) => e instanceof OspPluginError && e.errorCode === "UPLOAD_FILE_NOT_FOUND" && e.status === 404);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 
   it("normalizes form-control facts defensively and strips password/hidden values", () => {

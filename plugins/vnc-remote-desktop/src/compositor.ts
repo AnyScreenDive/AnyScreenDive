@@ -85,7 +85,6 @@ export function createScreenshotCompositor(sharpFn: SharpFn): ScreenshotComposit
   let activeRefreshTiles: WorkerTile[] | null = null;
   let activeRefreshBytes = 0;
   let refreshCanvasStarted = false;
-  let logOverflowed = false;
   let hasFrameAfterResize = false;
   let epoch = 0;
   let flushError: Error | null = null;
@@ -228,7 +227,6 @@ export function createScreenshotCompositor(sharpFn: SharpFn): ScreenshotComposit
       canvasH = height;
       canvas = null;
       resetLog();
-      logOverflowed = false;
       hasFrameAfterResize = false;
     },
 
@@ -255,7 +253,6 @@ export function createScreenshotCompositor(sharpFn: SharpFn): ScreenshotComposit
             cancelFlushes();
             pendingTiles = [];
             pendingBytes = 0;
-            logOverflowed = false;
             hasFrameAfterResize = true;
             scheduleChunkFlush(chunk, true);
           } else {
@@ -270,7 +267,6 @@ export function createScreenshotCompositor(sharpFn: SharpFn): ScreenshotComposit
             activeRefreshTiles = null;
             activeRefreshBytes = 0;
             refreshCanvasStarted = false;
-            logOverflowed = false;
             hasFrameAfterResize = true;
             scheduleChunkFlush(tail, false);
           } else {
@@ -280,7 +276,6 @@ export function createScreenshotCompositor(sharpFn: SharpFn): ScreenshotComposit
             activeRefreshTiles = null;
             activeRefreshBytes = 0;
             canvas = null;
-            logOverflowed = false;
             hasFrameAfterResize = true;
           }
         }
@@ -295,7 +290,6 @@ export function createScreenshotCompositor(sharpFn: SharpFn): ScreenshotComposit
         refreshCanvasStarted = false;
       }
 
-      if (logOverflowed) return;
       pendingTiles.push(tile);
       pendingBytes += size;
       hasFrameAfterResize = true;
@@ -325,7 +319,7 @@ export function createScreenshotCompositor(sharpFn: SharpFn): ScreenshotComposit
       if (canvasW <= 0 || canvasH <= 0) {
         throw new Error("Framebuffer not initialized yet");
       }
-      if (logOverflowed || !hasFrameAfterResize) {
+      if (!hasFrameAfterResize) {
         throw new Error("TILE_LOG_OVERFLOW");
       }
       if (pendingTiles.length > 0) {
@@ -358,7 +352,6 @@ export function createScreenshotCompositor(sharpFn: SharpFn): ScreenshotComposit
       canvasW = 0;
       canvasH = 0;
       resetLog();
-      logOverflowed = false;
       hasFrameAfterResize = false;
     },
   };

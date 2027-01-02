@@ -93,7 +93,62 @@ export async function terminateChildTreeAsync(
   }
 }
 
-export async function listSystemProcesses(platform: NodeJS.Platform = process.platform): Promise<ProcessRow[] | null> {
+const PROCESS_LIST_CACHE_TTL_MS = 250;
+const processListCache = new Map<NodeJS.Platform, { readonly expiresAtMs: number; readonly rows: ProcessRow[] }>();
+const processListInflight = new Map<NodeJS.Platform, Promise<ProcessRow[] | null>>();
+
+export function parseLinuxProcStat(statText: string): { ppid: number; pgid: number } | null {
+  const closeIdx = statText.lastIndexOf(")");
+  if (closeIdx < 0) return null;
+  const fields = statText.slice(closeIdx + 1).trim().split(/\s+/);
+  if (fields.length < 3) return null;
+  const ppid = Number(fields[1]);
+  const pgid = Number(fields[2]);
+  if (!Number.isInteger(ppid) || ppid < 0 || !Number.isInteger(pgid) || pgid < 0) return null;
+  return { ppid, pgid };
+}
+
+async function inspectLinuxProcPid(
+  pid: number,
+): Promise<{ readonly status: "found"; readonly row: ProcessRow } | { readonly status: "missing" } | { readonly status: "unavailable" }> {
+  try {
+    const [cmdlineBuf, statText] = await Promise.all([
+      fs.readFile(`/proc/${pid}/cmdline`),
+      fs.readFile(`/proc/${pid}/stat`, "utf8"),
+    ]);
+    const parsed = parseLinuxProcStat(statText);
+    if (!parsed) return { status: "unavailable" };
+    const command = cmdlineBuf
+      .toString("utf8")
+      .replace(/\0+$/, "")
+      .split("\0")
+      .filter((part) => part.length > 0)
+      .join(" ");
+    return { status: "found", row: { pid, ppid: parsed.ppid, pgid: parsed.pgid, command } };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if ((code === "ENOENT" || code === "ESRCH") && existsSync("/proc/self/stat")) {
+      return { status: "missing" };
+    }
+    return { status: "unavailable" };
+  }
+}
+
+export async function readProcessRowByPid(
+  pid: number,
+  platform: NodeJS.Platform = process.platform,
+): Promise<ProcessRow | null> {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  if (platform === "linux") {
+    const probed = await inspectLinuxProcPid(pid);
+    if (probed.status === "found") return probed.row;
+    if (probed.status === "missing") return null;
+  }
+  const procs = await listSystemProcesses(platform);
+  return procs?.find((r) => r.pid === pid) ?? null;
+}
+
+async function querySystemProcessesUncached(platform: NodeJS.Platform): Promise<ProcessRow[] | null> {
   if (platform === "win32") {
     const res = await execa(
       "powershell.exe",
@@ -135,6 +190,31 @@ export async function listSystemProcesses(platform: NodeJS.Platform = process.pl
     if (m) rows.push({ pid: Number(m[1]), ppid: Number(m[2]), pgid: Number(m[3]), command: m[4] ?? "" });
   }
   return rows;
+}
+
+export async function listSystemProcesses(platform: NodeJS.Platform = process.platform): Promise<ProcessRow[] | null> {
+  const cached = processListCache.get(platform);
+  if (cached && Date.now() < cached.expiresAtMs) {
+    return [...cached.rows];
+  }
+  const inflight = processListInflight.get(platform);
+  if (inflight) {
+    const rows = await inflight;
+    return rows ? [...rows] : null;
+  }
+  const promise = querySystemProcessesUncached(platform)
+    .then((rows) => {
+      if (rows !== null) {
+        processListCache.set(platform, { expiresAtMs: Date.now() + PROCESS_LIST_CACHE_TTL_MS, rows });
+      }
+      return rows;
+    })
+    .finally(() => {
+      processListInflight.delete(platform);
+    });
+  processListInflight.set(platform, promise);
+  const rows = await promise;
+  return rows ? [...rows] : null;
 }
 
 export function hasExactUserDataDirArg(command: string, userDataDir: string): boolean {
@@ -256,11 +336,27 @@ export async function probeLiveManagedChrome(
   platform: NodeJS.Platform = process.platform,
 ): Promise<boolean> {
   if (!Number.isInteger(runtime.cdpPort) || runtime.cdpPort <= 0) return false;
-  if (runtime.pid > 1 && !isPidAlive(runtime.pid)) return false;
-  const procs = await listSystemProcesses(platform);
-  if (procs !== null && runtime.pid > 1) {
-    const row = procs.find((r) => r.pid === runtime.pid);
-    if (!row || !hasExactUserDataDirArg(row.command, runtime.userDataDir)) return false;
+  if (runtime.pid > 1) {
+    if (!isPidAlive(runtime.pid)) return false;
+    if (platform === "linux") {
+      const probed = await inspectLinuxProcPid(runtime.pid);
+      if (probed.status === "missing") return false;
+      if (probed.status === "found") {
+        if (!hasExactUserDataDirArg(probed.row.command, runtime.userDataDir)) return false;
+      } else {
+        const procs = await listSystemProcesses(platform);
+        if (procs !== null) {
+          const row = procs.find((r) => r.pid === runtime.pid);
+          if (!row || !hasExactUserDataDirArg(row.command, runtime.userDataDir)) return false;
+        }
+      }
+    } else {
+      const procs = await listSystemProcesses(platform);
+      if (procs !== null) {
+        const row = procs.find((r) => r.pid === runtime.pid);
+        if (!row || !hasExactUserDataDirArg(row.command, runtime.userDataDir)) return false;
+      }
+    }
   }
   try {
     const version = await withCdpTimeout(
@@ -357,16 +453,14 @@ export async function cleanupPersistedChromeRuntime(
 ): Promise<void> {
   if (!runtime) return;
   try {
-    const procs = await listSystemProcesses(platform);
-    if (!procs) return;
     if (runtime.pid > 1) {
-      const chromeRow = procs.find((r) => r.pid === runtime.pid);
+      const chromeRow = await readProcessRowByPid(runtime.pid, platform);
       if (chromeRow && hasExactUserDataDirArg(chromeRow.command, userDataDir)) {
         await killVerifiedProcess(chromeRow, platform);
       }
     }
     if (runtime.selkiesPid && runtime.selkiesPid > 1) {
-      const selkiesRow = procs.find((r) => r.pid === runtime.selkiesPid);
+      const selkiesRow = await readProcessRowByPid(runtime.selkiesPid, platform);
       if (
         selkiesRow &&
         selkiesRow.command.includes("selkies") &&

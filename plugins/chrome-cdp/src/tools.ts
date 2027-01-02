@@ -110,6 +110,11 @@ const SetHeadersArgs = z.object({
   rules: z.array(HeaderRuleSchema).default([]),
 });
 
+const SetFileInputArgs = z.object({
+  selector: z.string().min(1).max(400),
+  files: z.array(z.string().min(1).max(512)).min(1).max(10),
+});
+
 const StorageSeedEntryArgs = z.object({
   name: z.string().trim().min(1),
   value: z.string().default(""),
@@ -276,6 +281,15 @@ export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
     idempotent: true,
     writeAction: true,
   },
+  {
+    name: "set_file_input",
+    description: "Set files on an <input type=\"file\"> element (top document or same-origin iframe) using files strictly confined inside the plugin uploads sandbox directory.",
+    params: toJsonSchema(SetFileInputArgs),
+    timeoutMs: 10_000,
+    readOnly: false,
+    idempotent: false,
+    writeAction: true,
+  },
 ];
 
 export interface ChromeToolExecutionResult {
@@ -305,6 +319,7 @@ const STATEFUL_TOOLS = new Set([
   "set_cookies",
   "seed_storage",
   "set_headers",
+  "set_file_input",
 ]);
 
 export async function executeChromeTool(
@@ -583,6 +598,18 @@ export async function executeChromeTool(
           ok: true,
           summary: `Configured headers (${res.fetchPatterns} fetch pattern(s))`,
           data: res,
+          error: null,
+          fatal: false,
+        };
+      }
+      case "set_file_input": {
+        const parsed = SetFileInputArgs.safeParse(rawArgs);
+        if (!parsed.success) return { ok: false, summary: "Invalid set_file_input args", error: "INVALID_ARGS", fatal: false };
+        const res = await session.setFileInput(parsed.data.selector, parsed.data.files);
+        return {
+          ok: true,
+          summary: compactSummary(`Set ${res.count} file(s)`, res.files),
+          data: { ...res },
           error: null,
           fatal: false,
         };

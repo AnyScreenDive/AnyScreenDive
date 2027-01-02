@@ -393,11 +393,20 @@ const StoredInstancesSchema = z.array(
   }),
 );
 
+const PERSIST_COALESCE_MS = 30;
+
 export class BrowserInstanceStore {
   readonly dataDir: string;
   readonly storageFilePath: string;
   readonly instancesDir: string;
-  private readonly queue = new PQueue({ concurrency: 1 });
+  private readonly writeQueue = new PQueue({ concurrency: 1 });
+  private cache: BrowserInstanceRecord[] | null = null;
+  private loadPromise: Promise<BrowserInstanceRecord[]> | null = null;
+  private version = 0;
+  private persistedVersion = 0;
+  private flushTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingFlush: Promise<void> | null = null;
+  private settleFlush: { resolve: () => void; reject: (err: unknown) => void } | null = null;
 
   constructor(dataDir: string, opts: { readonly storageFilePath?: string; readonly browsersDir?: string } = {}) {
     this.dataDir = dataDir;
@@ -415,9 +424,69 @@ export class BrowserInstanceStore {
     }
   }
 
+  private async ensureLoaded(): Promise<BrowserInstanceRecord[]> {
+    if (this.cache !== null) return this.cache;
+    if (!this.loadPromise) {
+      this.loadPromise = this.readUnlocked()
+        .then((rows) => {
+          this.cache = rows;
+          return rows;
+        })
+        .finally(() => {
+          this.loadPromise = null;
+        });
+    }
+    return this.loadPromise;
+  }
+
   private async writeUnlocked(records: readonly BrowserInstanceRecord[]): Promise<void> {
     await fs.mkdir(path.dirname(this.storageFilePath), { recursive: true });
     await writeFileAtomic(this.storageFilePath, JSON.stringify(records, null, 2), { encoding: "utf8", mode: 0o600 });
+  }
+
+  private runFlushNow(): Promise<void> {
+    const settle = this.settleFlush;
+    this.settleFlush = null;
+    this.pendingFlush = null;
+    const task = this.writeQueue.add(async () => {
+      while (this.persistedVersion < this.version) {
+        const targetVersion = this.version;
+        const snapshot = (this.cache ?? []).map((r) => ({ ...r }));
+        await this.writeUnlocked(snapshot);
+        this.persistedVersion = targetVersion;
+      }
+    });
+    if (settle) task.then(settle.resolve, settle.reject);
+    return task;
+  }
+
+  private scheduleFlush(): Promise<void> {
+    if (this.persistedVersion >= this.version) return Promise.resolve();
+    if (!this.pendingFlush) {
+      let resolve!: () => void;
+      let reject!: (err: unknown) => void;
+      this.pendingFlush = new Promise<void>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      this.settleFlush = { resolve, reject };
+    }
+    if (!this.flushTimer) {
+      this.flushTimer = setTimeout(() => {
+        this.flushTimer = null;
+        void this.runFlushNow().catch(() => {});
+      }, PERSIST_COALESCE_MS);
+      this.flushTimer.unref?.();
+    }
+    return this.pendingFlush;
+  }
+
+  async flush(): Promise<void> {
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+    await this.runFlushNow();
   }
 
   runtimeFilePath(id: string): string {
@@ -461,8 +530,27 @@ export class BrowserInstanceStore {
     await writeFileAtomic(file, JSON.stringify(runtime, null, 2), { encoding: "utf8", mode: 0o600 });
   }
 
-  list(): Promise<BrowserInstanceRecord[]> {
-    return this.queue.add(() => this.readUnlocked(), { throwOnTimeout: true });
+  async list(): Promise<BrowserInstanceRecord[]> {
+    const rows = await this.ensureLoaded();
+    return rows.map((r) => ({ ...r }));
+  }
+
+  async get(id: string): Promise<BrowserInstanceRecord | undefined> {
+    const rows = await this.ensureLoaded();
+    const hit = rows.find((r) => r.id === id);
+    return hit ? { ...hit } : undefined;
+  }
+
+  private async mutateCache(
+    mutator: (rows: BrowserInstanceRecord[]) => BrowserInstanceRecord[] | null,
+  ): Promise<boolean> {
+    await this.ensureLoaded();
+    const next = mutator(this.cache!);
+    if (next === null) return false;
+    this.cache = next;
+    this.version += 1;
+    await this.scheduleFlush();
+    return true;
   }
 
   async create(
@@ -477,51 +565,46 @@ export class BrowserInstanceStore {
     },
     resolvedName?: string,
   ): Promise<BrowserInstanceRecord> {
-    return this.queue.add(async () => {
-      const existing = await this.readUnlocked();
-      const id = `chrome-${randomUUID().slice(0, 8)}`;
-      const userDataDirPath = path.join(this.instancesDir, id, "user-data");
-      await fs.mkdir(userDataDirPath, { recursive: true, mode: 0o700 });
-      await fs.chmod(userDataDirPath, 0o700).catch(() => {});
-      const record: BrowserInstanceRecord = {
-        id,
-        name: (resolvedName ?? config.name ?? "Chrome").trim(),
-        browserPath,
-        profileDirectory: config.profileDirectory || "Default",
-        userDataDirPath,
-        viewportWidth: config.viewportWidth,
-        viewportHeight: config.viewportHeight,
-        deviceScaleFactor: config.deviceScaleFactor,
-        quality: config.quality,
-        headless: config.headless,
-        lastURL: normalizeBrowserUrl(config.initialUrl ?? "") || "about:blank",
-        createdAt: toUtcIsoSecond(Date.now()),
-        ...(profileMeta ? { ...profileMeta } : {}),
-      };
-      await this.writeUnlocked([record, ...existing]);
-      return record;
-    }, { throwOnTimeout: true });
+    const id = `chrome-${randomUUID().slice(0, 8)}`;
+    const userDataDirPath = path.join(this.instancesDir, id, "user-data");
+    await fs.mkdir(userDataDirPath, { recursive: true, mode: 0o700 });
+    await fs.chmod(userDataDirPath, 0o700).catch(() => {});
+    const record: BrowserInstanceRecord = {
+      id,
+      name: (resolvedName ?? config.name ?? "Chrome").trim(),
+      browserPath,
+      profileDirectory: config.profileDirectory || "Default",
+      userDataDirPath,
+      viewportWidth: config.viewportWidth,
+      viewportHeight: config.viewportHeight,
+      deviceScaleFactor: config.deviceScaleFactor,
+      quality: config.quality,
+      headless: config.headless,
+      lastURL: normalizeBrowserUrl(config.initialUrl ?? "") || "about:blank",
+      createdAt: toUtcIsoSecond(Date.now()),
+      ...(profileMeta ? { ...profileMeta } : {}),
+    };
+    await this.mutateCache((existing) => [record, ...existing]);
+    return { ...record };
   }
 
   async updateLastURL(id: string, url: string): Promise<void> {
     const clean = url.trim();
     if (!clean || clean === "about:blank") return;
-    await this.queue.add(async () => {
-      const list = await this.readUnlocked();
+    await this.mutateCache((list) => {
       let changed = false;
       const next = list.map((rec) => {
         if (rec.id !== id || rec.lastURL === clean) return rec;
         changed = true;
         return { ...rec, lastURL: clean };
       });
-      if (changed) await this.writeUnlocked(next);
+      return changed ? next : null;
     });
   }
 
   async updateViewport(id: string, viewportWidth: number, viewportHeight: number): Promise<void> {
     const clamped = clampViewportSize(viewportWidth, viewportHeight);
-    await this.queue.add(async () => {
-      const list = await this.readUnlocked();
+    await this.mutateCache((list) => {
       let changed = false;
       const next = list.map((rec) => {
         if (rec.id !== id || (rec.viewportWidth === clamped.width && rec.viewportHeight === clamped.height)) {
@@ -530,22 +613,14 @@ export class BrowserInstanceStore {
         changed = true;
         return { ...rec, viewportWidth: clamped.width, viewportHeight: clamped.height };
       });
-      if (changed) await this.writeUnlocked(next);
-    }, { throwOnTimeout: true });
+      return changed ? next : null;
+    });
   }
 
   async delete(id: string): Promise<boolean> {
-    let existed = false;
-    await this.queue.add(async () => {
-      const list = await this.readUnlocked();
-      const next = list.filter((rec) => {
-        if (rec.id === id) {
-          existed = true;
-          return false;
-        }
-        return true;
-      });
-      if (existed) await this.writeUnlocked(next);
+    const existed = await this.mutateCache((list) => {
+      const next = list.filter((rec) => rec.id !== id);
+      return next.length === list.length ? null : next;
     });
     await fs.rm(path.join(this.instancesDir, id), { recursive: true, force: true }).catch(() => {});
     return existed;

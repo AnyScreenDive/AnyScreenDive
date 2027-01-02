@@ -503,6 +503,9 @@ const RUNNERS = {
     await env.clickSel('[data-testid="open-config-CFG-ADOPTED-01"]');
     await env.waitFor(() => env.evalJs(`document.querySelector('[data-testid="save-draft-btn"]')?.disabled === true`), { label: "save disabled" });
     const adoptDisabled = await env.evalJs(`document.querySelector('[data-testid="adopt-config-btn"]')?.disabled === true`);
+    await waitObs(env, "exchange_drawer_opened", "CFG-ADOPTED-01");
+    await clickBtn(env, "Close", ".ant-drawer");
+    await waitDrawerClosed(env);
     return ok({ verdict: "pass", configId: "CFG-ADOPTED-01", saveDraftDisabled: true, adoptDisabled, putCount: 0 });
   },
   "WS-F54": async (_t, env) => {
@@ -533,6 +536,7 @@ const RUNNERS = {
   "WS-F56": async (task, env) => {
     await setTaxNoticeSeed(env, `${env.baseUrl}/tax-rebate?lang=zh`, true);
     await env.waitText("REB-3002");
+    await env.waitFor(() => env.evalJs(`[...document.querySelectorAll('[data-testid="rebate-orders-table"] tbody tr')].find((tr) => tr.innerText.includes("REB-3002"))?.innerText.includes("INV-5004")`), { label: "REB-3002 INV-5004 badge" });
     await env.clickSel('[data-testid="reversal-link-REB-3002"]');
     await clickBtn(env, "继续", ".ant-modal");
     await waitIframeReady(env, "INV-5004");

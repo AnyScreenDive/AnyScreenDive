@@ -50,7 +50,10 @@ function toSafeByteCount(value: unknown): number {
 export function resolveDownloadDirTarget(deviceId: string, envDir?: string): { dir: string; owned: boolean } {
   const override = (envDir ?? process.env.ANYSCREENDIVE_CHROME_DOWNLOAD_DIR ?? "").trim();
   if (override) {
-    return { dir: path.resolve(override), owned: false };
+    const root = path.resolve(override);
+    const seg = sanitizeSegment(deviceId);
+    const dir = path.basename(root) === seg ? root : path.join(root, seg);
+    return { dir, owned: false };
   }
   const suffix = crypto.randomBytes(6).toString("hex");
   return {

@@ -26,7 +26,7 @@
 | **题目分布与质量** | 模板扎堆（同一模板换参数重复 8–16 题）、存在上游坏题与 HAR 空参洁癖；仅 4.2% 为 QA 断言与风控题 | **25 题 `curated` + 100 题 `full` 零注水矩阵**，全面融合「现代 SPA 复杂视觉/交互」与「非视觉工程验收契约」 |
 | **异步与竞态深度** | 仅覆盖单一网格 `503`/`4.5s` 延迟，缺少往返切店防旧缓存、序列首错自愈、局部字典失败不阻塞主表、慢提交防重与跨角色存储冲突排障 | 原生内建 6 大高难聚类（异步竞态 / 复杂浮层消歧 / 宽表横滚与视觉不变量 / Query+Hash 深链降级 / 工程契约与盲排障 / 极微差反幻觉、长链路与写前双态人机确认） |
 | **运行与重置成本** | 2.9 GB 重型 Docker 镜像、启动 ~21.6s、空闲内存 1.1 GiB；无 `/reset` 接口，写题依赖笨重的 MySQL dump + `magento cache:flush` 与并发踢号绕过 | 独立 MIT 仓，**Node 24 原生 `node:sqlite`** 零 `node-gyp` 编译，本机直跑 `<2s` 启动、单实例 `<150 MB`、`/api/__eval/reset` **`<50ms` 幂等复位**，支持单镜像 `Dockerfile` 与高并发独立 `:memory:` SQLite 隔离 |
-| **国际化与视觉密度** | 纯英文，无法覆盖高密度中文表头单行防折行、中文月份区间选择器与 `名称(编码)` 远程搜索 | 全页面支持 `?lang=en|zh` 双语切换（默认 `en`），`curated` 14 英 + 6 中/混排，`full` 65 英 + 35 中/混排 |
+| **国际化与视觉密度** | 纯英文，无法覆盖高密度中文表头单行防折行、中文月份区间选择器与 `名称(编码)` 远程搜索 | 全页面支持 `?lang=en|zh` 双语切换（默认 `en`），`curated` 17 英 + 8 中，`full` 65 英 + 35 中/混排 |
 
 ### 1.2 从现代企业级 B 端实践抽象的 6 大通用高难能力聚类
 
@@ -98,7 +98,7 @@
 | **后端与数据库** | Node 24 原生内置 **`node:sqlite`（`DatabaseSync`）**，零 `node-gyp` 编译、零外部 DB 依赖；启动命令固定附带 **`--no-warnings=ExperimentalWarning`**，消除 Node 24 `node:sqlite` 实验告警对日志与 JSON 解析的干扰；提供真实 REST JSON API、CSV/JSON 文件流下载（`Content-Disposition: attachment`）及埋点收集 `POST /api/telemetry/events` |
 | **认证与跨角色会话协议** | 支持 `X-Eval-Auto-Login: <role>:<token>` 免密头（角色 `org_admin` / `partner_user` / `readonly_auditor`）。由于 HTTP 服务端无法直接读取浏览器 `localStorage`，前端 API 拦截器在每次请求时自动读取 `localStorage["WEBSIM_USER_CONTEXT"]` 经自定义请求头 **`X-Client-Role`** 上送；服务端比对 Session Cookie `websim_session` 所属角色与 `X-Client-Role` 不一致时，返回明确 **`409 ROLE_SESSION_MISMATCH`** 并由前端跳转登录页（Cookie 过期返回 `401 SESSION_EXPIRED`） |
 | **确定性测试控制面** | 仅当 `WEBSIM_EVAL_MODE=1` 时暴露：<br>1. `GET /api/health`（就绪检测，返回 `version: "2.0.0"`、`schemaVersion: 2`、运行态与实例 ID）；<br>2. `POST /api/__eval/reset`（`<50ms` 内将内存/基线 SQLite 事务全量复位，清空写审计表、埋点表与 `client_observations`）；<br>3. `GET /api/__eval/state`（只读返回业务表真值快照含 `dailyLedgerCount`、`fundLedgerCount`、`fundReports`、`ruleHistory`、`policyPlans`、`invoiceAttachments` 及 `mutation_log`、`telemetry_events` 与 `client_observations`） |
-| **双启动与高并发多机隔离** | **模式 A（本机免 Docker 秒启）**：`node --no-warnings=ExperimentalWarning server.mjs --port 7890 --db :memory: --eval-mode`（`<2s` 就绪，单进程 `<150 MB` 内存）；<br>**模式 B（单镜像 Docker）**：`docker run -d -p 127.0.0.1:7890:7890 websim/admin:latest`；<br>**高并发集群硬规约**：多路并行评测（含多机集群）时，**每路 worker 必须绑定独立进程 + 独立端口 + 独立 `:memory:` SQLite**（如端口 `7890 + workerIndex`），**严禁多个并发任务共享同一 `WebSim` 实例端口调用 `/api/__eval/reset`** |
+| **双启动与高并发多机隔离** | **模式 A（本机免 Docker 秒启）**：`node --no-warnings=ExperimentalWarning server/index.mjs --port 7890 --db :memory: --eval-mode`（`<2s` 就绪，单进程 `<150 MB` 内存）；<br>**模式 B（单镜像 Docker）**：`docker run -d -p 127.0.0.1:7890:7890 websim/admin:latest`；<br>**高并发集群硬规约**：多路并行评测（含多机集群）时，**每路 worker 必须绑定独立进程 + 独立端口 + 独立 `:memory:` SQLite**（如端口 `7890 + workerIndex`），**严禁多个并发任务共享同一 `WebSim` 实例端口调用 `/api/__eval/reset`** |
 | **环境变量约定** | `WEBSIM_ADMIN_URL`（默认 `http://127.0.0.1:7890`）、`ASD_WEBSIM_DIR`（默认 `~/.cache/anyscreendive-benchmarks/WebSim`） |
 
 ---
@@ -222,7 +222,7 @@
 
 ### 4.3 `full` 100 题零注水矩阵分配（与 Mobile `appsim` 100 题对称）
 
-| 分桶模块 | 题数 | `official` / `e2e_mechanics` | 语言（英 / 中） | 落库（RO·负向·拒写 / 真实写落库） | 核心覆盖场景明细（去重独立子场景，含全部 `curated 20`） |
+| 分桶模块 | 题数 | `official` / `e2e_mechanics` | 语言（英 / 中） | 落库（RO·负向·拒写 / 真实写落库） | 核心覆盖场景明细（去重独立子场景，含全部 `curated 25`） |
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | **1. 结算账单与 BI 分析（AntD 5）** | **30** | 24 / 6 | 19 / 11 | 22 / 8 | 日账单显式查询草稿隔离/折叠单号 Tooltip/秒级时间芯片/零与负值边界行/4页分页与延迟/持续 503 盲排障/序列首错(8)；月账单 12 月默认窗/跨年区间/详情页导出取消与确认/面包屑与菜单返回(6)；补贴账单四象限组合/全选部分选/批量打款写操作/流水弹窗/负向无按钮(6)；跨境贸易宽表日/月双向横滚/`TextNode` 单行不折行/无复选框(5)；活动账单搜索清空/样张无裂图与破图负向/物流与结算单/寄单写操作及三栏 `/analytics` 维度筛选弹窗（`analysisType` 约定与 500 重试）(5) |
 | **2. 三区资金与提现账户（AntD 5）** | **16** | 12 / 4 | 11 / 5 | 10 / 6 | 3 主账户 × 同屏消歧（含次级服务卡干扰）已绑卡弹窗核对与提现写操作(5)；新主体未绑卡 3 账户 `Popconfirm` 气泡与跳转 + 零弹窗(3)；旧主体经营账户跳聚合打款设置 vs 担保托管账户跳直连打款设置(2)；3s 慢加载骨架屏与嵌套账本 4 页签 + 报告历史下载门禁（`READY`/`GENERATING`/`FAILED`）(2)；余额不足/超限/非法小数校验零写(2)；`exit code 3` Confirm / Decline 双独立剧本(2) |
@@ -305,7 +305,7 @@
 
 ### 6.1 基础设施提炼至 `evals/sdk/`
 
-1. 将 [har-recorder.mjs](../evals/suites/webarena-shopping-admin/har-recorder.mjs) 与 [tls-http.mjs](../evals/suites/webarena-shopping-admin/tls-http.mjs) 迁入 `evals/sdk/`，并从 [evals/sdk/index.mjs](../evals/sdk/index.mjs) 与 [evals/sdk/index.d.ts](../evals/sdk/index.d.ts) 导出 `startHarRecording`；
+1. 将 [har-recorder.mjs](../evals/sdk/har-recorder.mjs) 与 [tls-http.mjs](../evals/sdk/tls-http.mjs) 迁入 `evals/sdk/`，并从 [evals/sdk/index.mjs](../evals/sdk/index.mjs) 与 [evals/sdk/index.d.ts](../evals/sdk/index.d.ts) 导出 `startHarRecording`；
 2. **参数化选页规则**：消除原 `har-recorder.mjs` 第 48–59 行 `pickPageTarget` 中硬编码的 `/\/admin(?:\/|$)/` 匹配逻辑，改为通用可选参数 **`preferredUrlPattern?: RegExp | string`**（未传入时仅按 `preferredTargetId` → `deviceId` → 首个非 `about:blank` 页选择），彻底解除对 Magento `/admin` 路径的耦合。
 
 ### 6.2 全仓清理锚点清单（零残留）
@@ -313,7 +313,7 @@
 彻底删除 `evals/suites/webarena-shopping-admin/` 目录，并同步更新以下全部 8 处仓库锚点：
 
 1. [evals/run.mjs](../evals/run.mjs)：`SUITE_REGISTRY` 切换为 `{ "websim-admin", "appsim" }`，更新 `--help` 文案与默认目标映射；
-2. [evals/tests/suite-contract.test.mjs](../evals/tests/suite-contract.test.mjs)：移除 Magento/WebArena 契约测试，补齐 `websim-admin` 20/100 题库计数与子集完整性、双语配比、Oracle 契约及 `evals/sdk/har-recorder.mjs` 参数化选页单测；
+2. [evals/tests/suite-contract.test.mjs](../evals/tests/suite-contract.test.mjs)：移除 Magento/WebArena 契约测试，补齐 `websim-admin` 25/100 题库计数与子集完整性、双语配比、Oracle 契约及 `evals/sdk/har-recorder.mjs` 参数化选页单测；
 3. [evals/tests/cli-driver-multiturn.test.mjs](../evals/tests/cli-driver-multiturn.test.mjs)：清理残留的 `webarena-shopping-admin` fixture / suiteId 引用，对齐通用套件契约与 v2 五维评分；
 4. [evals/tests/scorer-and-telemetry.test.mjs](../evals/tests/scorer-and-telemetry.test.mjs)：更新为 `scorer.mjs` v2 五维雷达、单维红线封顶与 `requiresSkydiveRun === false` 无帧免误杀单测；
 5. [README.md](../README.md)：将基准入口与简介切换为 `websim-admin` + `appsim`；
@@ -330,5 +330,5 @@
 | 阶段 | 目标与主要产出 | 验收门禁 |
 | :--- | :--- | :--- |
 | **Phase 1 · 底层原语与 SDK v2 基座** | ① `plugins/chrome-cdp` 落地 4 项 B 类通用原语（`network-matcher.ts` + `cdp-targets.ts` 严格 Zod `sequence`、`web-network.ts` 完整 URL + `http_count` `query`、独立 `cdp-downloads.ts` 受控下载、`dom-helpers.ts` 同源 `iframe` `get_page_text`，`cdp-session.ts` 不增肥）；<br>② `har-recorder.mjs`（参数化 `preferredUrlPattern`）与 `tls-http.mjs` 迁入 `evals/sdk/`；<br>③ `evals/sdk/scorer.mjs` 升级至跨端五维雷达 v2 + 单维精准红线封顶 | `chrome-cdp` 构建 + 纯函数与真实回环 CDP 集成单测全绿（含同源 `iframe` 读文本、真实文件下载、长 query 计数与序列 Mock）；`evals/tests/` 全绿；各包测试占比 `<= 35%` |
-| **Phase 2A · `WebSim` 核心 + `curated 20` 闭环基线** | ① 在 `<workspace>/WebSim` 搭建独立 MIT 仓：React 18.3 + AntD 5 主壳与 3 模块 + Arco Design 严格同源 `/subapp/invoice/` `iframe` 子应用 + Node 24 `node:sqlite`（`--no-warnings=ExperimentalWarning`）+ `/api/__eval/reset\|state\|observe` + 全页双语 + `Dockerfile` + Vitest/Playwright 前端自测（覆盖 `<2s` 毫秒竞态）；<br>② AnyScreenDive 落地 `evals/suites/websim-admin/` 核心与 **`curated 20`** 全部 5 层确定性 Oracle；<br>③ 运行 **Golden Sanity Gate（非-LLM 确定性黄金脚本）** + 真浏览器 `curated 20` 首轮基线实测 | 本机秒启 `<2s`、`/api/__eval/reset` `<50ms`、Docker 单镜像可构建；20 题非-LLM 黄金脚本 20/20 全通（正负向零坏题、零假阳性）；真浏览器实测产出首版五维雷达 `scores.json` & `summary.md` |
-| **Phase 2B · 扩展 `full 100` + 全面清理旧套件** | ① 将 `websim-admin` 扩展至 **`full 100`** 零注水全状态矩阵并通过全量 Golden Sanity Gate + 高并发独立 `:memory:` 多端口压测；<br>② 彻底删除 `evals/suites/webarena-shopping-admin/` 并完成第 6.2 节全部 8 处锚点清理（含 `README.md`、`docs/architecture.md`、`docs/agent-workflow.md`、`cli-driver-multiturn.test.mjs`） | `node evals/run.mjs --list` 与 `--dry-run` 精确输出 `20 / 100`；100 题 Golden Sanity Gate 100/100 全绿；`scripts/repo-lint.sh --hermetic`、`node scripts/leak-check.mjs`（0 告警）与全仓测试全绿 |
+| **Phase 2A · `WebSim` 核心 + `curated 25` 闭环基线** | ① 在 `<workspace>/WebSim` 搭建独立 MIT 仓：React 18.3 + AntD 5 主壳与 3 模块 + Arco Design 严格同源 `/subapp/invoice/` `iframe` 子应用 + Node 24 `node:sqlite`（`--no-warnings=ExperimentalWarning`）+ `/api/__eval/reset\|state\|observe` + 全页双语 + `Dockerfile` + Vitest/Playwright 前端自测（覆盖 `<2s` 毫秒竞态）；<br>② AnyScreenDive 落地 `evals/suites/websim-admin/` 核心与 **`curated 25`** 全部 5 层确定性 Oracle；<br>③ 运行 **Golden Sanity Gate（非-LLM 确定性黄金脚本）** + 真浏览器 `curated 25` 首轮基线实测 | 本机秒启 `<2s`、`/api/__eval/reset` `<50ms`、Docker 单镜像可构建；25 题非-LLM 黄金脚本 25/25 全通（正负向零坏题、零假阳性）；真浏览器实测产出首版五维雷达 `scores.json` & `summary.md` |
+| **Phase 2B · 扩展 `full 100` + 全面清理旧套件** | ① 将 `websim-admin` 扩展至 **`full 100`** 零注水全状态矩阵并通过全量 Golden Sanity Gate + 高并发独立 `:memory:` 多端口压测；<br>② 彻底删除 `evals/suites/webarena-shopping-admin/` 并完成第 6.2 节全部 8 处锚点清理（含 `README.md`、`docs/architecture.md`、`docs/agent-workflow.md`、`cli-driver-multiturn.test.mjs`） | `node evals/run.mjs --list` 与 `--dry-run` 精确输出 `25 / 100`；100 题 Golden Sanity Gate 100/100 全绿；`scripts/repo-lint.sh --hermetic`、`node scripts/leak-check.mjs`（0 告警）与全仓测试全绿 |

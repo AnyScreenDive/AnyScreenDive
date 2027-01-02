@@ -22,6 +22,7 @@ import {
   encodeKeyEvent,
   encodePixelFormatMessage,
   encodePointerEvent,
+  encodeRfbLatin1,
   encodeSetDesktopSizeMessage,
   isLoopbackHost,
   layoutResizedScreens,
@@ -132,7 +133,10 @@ describe("RFB auth & helpers", () => {
     const cut = encodeClientCutText("hello");
     assert.equal(cut[0], 6);
     assert.equal(cut.readUInt32BE(4), 5);
-    assert.equal(cut.subarray(8).toString("utf8"), "hello");
+    assert.equal(cut.subarray(8).toString("latin1"), "hello");
+    assert.deepEqual(Array.from(encodeClientCutText("café").subarray(8)), [0x63, 0x61, 0x66, 0xe9]);
+    assert.deepEqual(encodeRfbLatin1("hi中"), { buffer: Buffer.from("hi?"), hasNonLatin1: true });
+    assert.equal(encodeClientCutText("hi中").readUInt32BE(4), 3);
   });
 
   it("detects full-frame coverage across tiled rects without false positives", () => {
@@ -263,6 +267,11 @@ describe("KeySym mapping", () => {
     assert.deepEqual(systemKeyToKeySyms("app_switch"), [0xffe9, 0xff09]);
     assert.deepEqual(parseShortcut("Ctrl+Shift+T"), [0xffe3, 0xffe1, 0x54]);
     assert.deepEqual(parseShortcut("Alt+F4"), [0xffe9, 0xffc1]);
+    assert.deepEqual(parseShortcut("Ctrl+C"), [0xffe3, 0x43]);
+    assert.deepEqual(parseShortcut("Ctrl+Shift+V"), [0xffe3, 0xffe1, 0x56]);
+    for (const [sc, exp] of [["Ctrl++", [0xffe3, 0x2b]], ["Ctrl+Shift++", [0xffe3, 0xffe1, 0x2b]], ["Alt++", [0xffe9, 0x2b]], ["+", [0x2b]]] as const) {
+      assert.deepEqual(parseShortcut(sc), [...exp]);
+    }
     assert.equal(resolveBinaryKeyInput(3), "home");
     assert.equal(resolveBinaryKeyInput(4), "back");
     assert.equal(resolveBinaryKeyInput(66), "enter");
@@ -399,21 +408,19 @@ describe("ExtendedDesktopSize & SetDesktopSize", () => {
 
 describe("executeVncTool transport error boundary", () => {
   it("catches RFB transport errors and returns structured { ok: false, fatal: false }", async () => {
-    const res = await executeVncTool(
-      "clipboard_paste",
-      { text: "hello", paste: true },
-      {
-        ensureClient: async () => {
-          throw new Error("RFB socket closed");
-        },
-        reconnect: async () => {
-          throw new Error("RFB reconnect failed");
-        },
-      },
-    );
-    assert.equal(res.ok, false);
-    assert.equal(res.fatal, false);
-    assert.match(res.error ?? "", /RFB socket closed/);
+    const warnRes = await executeVncTool("clipboard_paste", { text: "hi中", paste: true }, {
+      ensureClient: async () => ({ sendClipboard: async () => {} }) as never,
+      reconnect: async () => ({ width: 1, height: 1 }),
+    });
+    assert.equal(warnRes.ok, true);
+    assert.match(String(warnRes.data?.warning ?? ""), /Latin-1/);
+    const errRes = await executeVncTool("clipboard_paste", { text: "hello", paste: true }, {
+      ensureClient: async () => { throw new Error("RFB socket closed"); },
+      reconnect: async () => { throw new Error("RFB reconnect failed"); },
+    });
+    assert.equal(errRes.ok, false);
+    assert.equal(errRes.fatal, false);
+    assert.match(errRes.error ?? "", /RFB socket closed/);
 
     await assert.rejects(
       () => executeVncTool("reconnect", {}, {
