@@ -5,6 +5,7 @@ import https from "node:https";
 import crypto from "node:crypto";
 import { execFileSync, execFile } from "node:child_process";
 import { promisify } from "node:util";
+import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -36,6 +37,15 @@ function main() {
       process.stdout.write(JSON.stringify({ session: { sessionId: sid, messages: [] } }));
       return 0;
     }
+    if (sid === "sess-mt-timeout") {
+      process.stdout.write(JSON.stringify({
+        session: {
+          sessionId: sid,
+          messages: [{ role: "assistant", tokenUsage: { input: 50, output: 10 }, toolCalls: [{ id: "t1", toolName: "osp_chrome_cdp_navigate", status: "done" }] }],
+        },
+      }));
+      return 0;
+    }
     process.stdout.write(JSON.stringify({ session: { sessionId: sid, messages: [{ role: "assistant", tokenUsage: { input: 10, output: 5, cached: 5 }, toolCalls: [] }] } }));
     return 0;
   }
@@ -48,8 +58,21 @@ function main() {
     const emit = (obj, code) => { process.stdout.write(JSON.stringify(obj)); return code; };
     if (sessionId) {
       const answer = answerFile && fs.existsSync(answerFile) ? fs.readFileSync(answerFile, "utf8") : "";
+      if (sessionId === "sess-mt-timeout") {
+        return emit({ status: "failed", sessionId, outcome: "timeout", error: "Timed out waiting 240s for task." }, 1);
+      }
       return emit({ status: "completed", sessionId, outcome: "pass", assistantText: "resumed:" + answer, args: argv }, 0);
     }
+    if (scenario === "sigterm_flush") {
+      process.on("SIGTERM", () => {
+        process.stdout.write(JSON.stringify({ status: "cancelled", sessionId: "sess-term", outcome: "fail", assistantText: "flushed-on-sigterm" }));
+        process.exit(1);
+      });
+      if (process.env.FAKE_CLI_READY) fs.writeFileSync(process.env.FAKE_CLI_READY, "ready");
+      setInterval(() => {}, 1000);
+      return;
+    }
+    if (scenario === "mt_timeout") return emit({ status: "needs_input", sessionId: "sess-mt-timeout", outcome: "needs_input", pendingQuestion: { id: "q1", prompt: "Continue?" }, assistantText: "waiting" }, 3);
     if (scenario === "exit1") return emit({ status: "failed", sessionId: "sess-1", outcome: "fail", error: "task failed deliberately", assistantText: "failed run" }, 1);
     if (scenario === "exit2") return emit({ status: "error", error: "bad arguments", outcome: "error" }, 2);
     if (scenario === "busy") return emit({ status: "failed", sessionId: "sess-busy", errorCode: "DEVICE_BUSY", error: "device busy", outcome: "fail" }, 1);
@@ -187,7 +210,7 @@ async function startHarCdpServer(t, { httpsOptions, pageUrl, discoveryRequests, 
   let port = 0;
   const handler = (req, res) => {
     discoveryRequests.push({ url: req.url, headers: req.headers });
-    if (req.url.includes("/devtools/json/list")) {
+    if (req.url.includes("/devtools/chrome/") && req.url.endsWith("/json/list")) {
       const scheme = httpsOptions ? "wss" : "ws";
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify([{
@@ -584,7 +607,7 @@ test("har-recorder captures long URLs, headers, POST body and 302 redirect into 
   assert.equal(recorder.target.deviceId, "dev-1");
   assert.ok(recorder.target.wsUrl.endsWith("/devtools/chrome/dev-1/devtools/page/page-1"));
   assert.equal(discoveryRequests.length, 1);
-  assert.ok(discoveryRequests[0].url.includes("/api/v1/devices/chrome-cdp/dev-1/devtools/json/list"));
+  assert.equal(discoveryRequests[0].url, "/devtools/chrome/dev-1/json/list");
   assert.equal(discoveryRequests[0].headers.authorization, "Bearer har-token");
   assert.equal(discoveryRequests[0].headers["x-anyscreendive-token"], "har-token");
   assert.equal(upgrades.length, 1);
@@ -778,13 +801,13 @@ test("evals/run.mjs exposes and accepts --retry-failed", async () => {
   );
   const plan = JSON.parse(dry.stdout);
   assert.equal(plan.dryRun, true);
-  assert.equal(plan.total, 24);
+  assert.equal(plan.total, 30);
 });
 
 test("har-recorder auto-attaches child page targets and merges mutations without requestId collision", async (t) => {
   const closedUrls = [];
   const server = http.createServer((req, res) => {
-    if (req.url.includes("/devtools/json/list")) {
+    if (req.url.includes("/devtools/chrome/") && req.url.endsWith("/json/list")) {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify([{ type: "page", id: "page-1", url: "http://127.0.0.1:7890/billing/rules", webSocketDebuggerUrl: `ws://127.0.0.1:${server.address().port}/devtools/page/page-1` }]));
       return;
@@ -845,4 +868,73 @@ test("runCliTask settles late-flushed ui.json on timeout instead of keeping empt
   assert.equal(res.sessionSource, "ui-json-fallback");
   assert.equal(res.sessionJson.messages[0].toolCalls.length, 1);
   assert.equal(res.sessionJson.messages[0].tokenUsage.input, 120);
+});
+
+test("runCliTask sends SIGTERM for graceful flush and fires best-effort /api/v1/tasks/stop on abort", async (t) => {
+  const { cliEntry, dir } = await makeFakeCli(t);
+  const readyFile = path.join(dir, "sigterm-ready");
+  const stopRequests = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      stopRequests.push({ method: req.method, url: req.url, headers: req.headers, body: JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => { server.closeAllConnections?.(); await new Promise((resolve) => server.close(resolve)); });
+  const ac = new AbortController();
+  const runPromise = runCliTask(
+    { id: "t-term", prompt: "SCENARIO:sigterm_flush" },
+    {
+      target: TARGET,
+      cliEntry,
+      coreUrl: `http://127.0.0.1:${server.address().port}`,
+      token: "stop-tok",
+      signal: ac.signal,
+      env: { FAKE_CLI_READY: readyFile },
+    },
+  );
+  await waitFor(() => fs.existsSync(readyFile));
+  ac.abort(new Error("eval abort"));
+  const res = await runPromise;
+  assert.equal(res.assistantText, "flushed-on-sigterm");
+  assert.equal(res.sessionId, "sess-term");
+  assert.equal(stopRequests.length, 1);
+  assert.equal(stopRequests[0].method, "POST");
+  assert.equal(stopRequests[0].url, "/api/v1/tasks/stop");
+  assert.equal(stopRequests[0].headers.authorization, "Bearer stop-tok");
+  assert.deepEqual(stopRequests[0].body, { pluginId: "chrome-cdp", deviceId: "dev-1" });
+});
+
+test("runCliTask polls ui.json until stable on multi-turn timeout even when Turn 1 already has activity", async (t) => {
+  const { cliEntry, dir } = await makeFakeCli(t);
+  const dataDir = path.join(dir, "data");
+  const piDir = path.join(dataDir, "pi-sessions");
+  await fsp.mkdir(piDir, { recursive: true });
+  const uiPath = path.join(piDir, "sess-mt-timeout.ui.json");
+  await fsp.writeFile(uiPath, JSON.stringify({
+    sessionId: "sess-mt-timeout",
+    messages: [{ role: "assistant", tokenUsage: { input: 50, output: 10 }, toolCalls: [{ id: "t1", toolName: "osp_chrome_cdp_navigate", status: "done" }] }],
+  }));
+  const flushTimer = setTimeout(() => {
+    void fsp.writeFile(uiPath, JSON.stringify({
+      sessionId: "sess-mt-timeout",
+      messages: [
+        { role: "assistant", tokenUsage: { input: 50, output: 10 }, toolCalls: [{ id: "t1", toolName: "osp_chrome_cdp_navigate", status: "done" }] },
+        { role: "assistant", tokenUsage: { input: 200, output: 40 }, toolCalls: [{ id: "t2", toolName: "osp_chrome_cdp_click", status: "done" }] },
+      ],
+    }));
+  }, 240);
+  t.after(() => clearTimeout(flushTimer));
+  const res = await runCliTask(
+    { id: "t-mt-to", prompt: "SCENARIO:mt_timeout" },
+    { target: TARGET, cliEntry, dataDir, answerPolicy: { mode: "static", answer: "yes" } },
+  );
+  assert.equal(res.timedOut, true);
+  assert.equal(res.sessionSource, "ui-json-fallback");
+  assert.equal(res.sessionJson.messages.length, 2);
+  assert.equal(res.sessionJson.messages[1].toolCalls[0].id, "t2");
 });

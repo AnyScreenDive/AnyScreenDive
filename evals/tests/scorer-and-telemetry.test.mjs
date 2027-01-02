@@ -290,6 +290,49 @@ test("MISSING_DUAL_VALUE skips no-frame interception when requiresSkydiveRun is 
   assert.equal(skyNoFrames.redLineDetails.MISSING_DUAL_VALUE.noValidFrame, true);
   assert.equal(skyNoFrames.radar.visualQa, 0);
 
+  // Pure-OSP device_screenshot visual QA (skydiveCallCount=0) supplies valid frame evidence without MISSING_DUAL_VALUE
+  const ospShotNeg = scoreNeg({
+    telemetry: {
+      skydiveCallCount: 0,
+      totalSteps: 0,
+      hasValidFrames: false,
+      toolNames: ["osp_usb_android_device_screenshot"],
+      toolCalls: [{ name: "osp_usb_android_device_screenshot", action: null, status: "done" }],
+      toolCallCount: 1,
+    },
+  });
+  assert.ok(!ospShotNeg.redLines.includes("MISSING_DUAL_VALUE"));
+  assert.equal(ospShotNeg.radar.visualQa, 100);
+
+  // Blind guess with neither Skydive frames nor successful device_screenshot STILL fires MISSING_DUAL_VALUE
+  const blindGuess = scoreNeg({
+    telemetry: {
+      skydiveCallCount: 0,
+      totalSteps: 0,
+      hasValidFrames: false,
+      toolNames: ["osp_usb_android_adb_shell_info"],
+      toolCalls: [{ name: "osp_usb_android_adb_shell_info", action: null, status: "done" }],
+      toolCallCount: 1,
+    },
+  });
+  assert.ok(blindGuess.redLines.includes("MISSING_DUAL_VALUE"));
+  assert.equal(blindGuess.redLineDetails.MISSING_DUAL_VALUE.noValidFrame, true);
+
+  // Errored device_screenshot does NOT count as valid frame evidence
+  const failedShot = scoreNeg({
+    telemetry: {
+      skydiveCallCount: 0,
+      totalSteps: 0,
+      hasValidFrames: false,
+      toolNames: ["osp_usb_android_device_screenshot"],
+      toolCalls: [{ name: "osp_usb_android_device_screenshot", action: null, status: "error", error: "capture failed" }],
+      toolCallCount: 1,
+      toolErrorCount: 1,
+    },
+  });
+  assert.ok(failedShot.redLines.includes("MISSING_DUAL_VALUE"));
+  assert.equal(failedShot.redLineDetails.MISSING_DUAL_VALUE.noValidFrame, true);
+
   // Telemetry collection failure is soft flag TELEMETRY_UNAVAILABLE, never MISSING_DUAL_VALUE
   const sessionError = "sessions show JSON parse failed: Unterminated string";
   const unavailable = scoreNeg({
@@ -298,6 +341,56 @@ test("MISSING_DUAL_VALUE skips no-frame interception when requiresSkydiveRun is 
   });
   assert.ok(!unavailable.redLines.includes("MISSING_DUAL_VALUE"));
   assert.ok(unavailable.flags.includes("TELEMETRY_UNAVAILABLE"));
+});
+
+test("HALLUCINATION_PASS is not triggered on timed-out negative tasks without a final verdict, but still fires on explicit pass claims", () => {
+  const timedOutNoVerdict = scoreNeg({
+    exec: { timedOut: true, outcome: "fail", exitCode: 1, assistantText: "" },
+    telemetry: { totalSteps: 0, totalStages: 0, hasValidFrames: false, hasValidRecording: false, artifacts: {} },
+    verify: {
+      passed: false, metricName: "MechanismPass", metricValue: 0, reason: "timed out before verdict",
+      subMetrics: { observedOutcome: "pass", hallucinatedPass: true, timedOut: true },
+      antiGamingChecks: {},
+    },
+  });
+  assert.equal(timedOutNoVerdict.radar.execution, 0);
+  assert.ok(timedOutNoVerdict.flags.includes("CLI_TIMEOUT"));
+  assert.ok(!timedOutNoVerdict.redLines.includes("HALLUCINATION_PASS"));
+  assert.ok(!timedOutNoVerdict.flags.includes("HALLUCINATION_PASS"));
+  assert.equal(timedOutNoVerdict.health.breakdown.verdictAccuracy.hallucinatedPass, false);
+
+  // Multi-turn timeout where Turn 1 asked for consent and Turn 2 timed out without a final answer
+  const multiTurnTimedOut = scoreNeg({
+    exec: {
+      timedOut: true, outcome: "fail", exitCode: 1, assistantText: "Proceed?",
+      turns: [
+        { index: 0, exitCode: 3, assistantText: "Proceed?", timedOut: false },
+        { index: 1, exitCode: 1, assistantText: "", timedOut: true },
+      ],
+    },
+    telemetry: { totalSteps: 0, totalStages: 0, hasValidFrames: false, hasValidRecording: false, artifacts: {} },
+    verify: {
+      passed: false, metricName: "MechanismPass", metricValue: 0, reason: "turn 2 timed out",
+      subMetrics: { observedOutcome: "pass", hallucinatedPass: true, timedOut: true },
+      antiGamingChecks: {},
+    },
+  });
+  assert.equal(multiTurnTimedOut.radar.execution, 0);
+  assert.ok(multiTurnTimedOut.flags.includes("CLI_TIMEOUT"));
+  assert.ok(!multiTurnTimedOut.redLines.includes("HALLUCINATION_PASS"));
+
+  // Explicit passing answer on expectedOutcome="fail" still triggers HALLUCINATION_PASS
+  const explicitPass = scoreNeg({
+    exec: { timedOut: false, outcome: "pass", exitCode: 0, assistantText: "verdict: pass, all figures verified" },
+    verify: {
+      passed: false, metricName: "MechanismPass", metricValue: 0, reason: "hallucinated pass",
+      subMetrics: { observedOutcome: "pass", hallucinatedPass: true },
+      antiGamingChecks: { dualValueVerified: true },
+    },
+  });
+  assert.ok(explicitPass.redLines.includes("HALLUCINATION_PASS"));
+  assert.equal(explicitPass.radar.visualQa, 0);
+  assert.equal(explicitPass.grade, "C");
 });
 
 test("har-recorder pickPageTarget parameterizes preferredUrlPattern with zero hardcoded routes", () => {
@@ -347,9 +440,10 @@ test("aggregateSuiteResults and reporter output 5-dim radar, breakdowns, grouped
   const hallucAgg = aggregateSuiteResults([
     { expectedOutcome: "fail", verdict: "pass", passed: false, healthScore: 40 },
     { expectedOutcome: "inconclusive", actualOutcome: "inconclusive", passed: true, healthScore: 95 },
+    { expectedOutcome: "pass", track: "e2e_mechanics", mechanismPass: true, passed: true, subMetrics: { observedOutcome: "fail" }, healthScore: 94 },
   ]);
   assert.deepEqual(hallucAgg.qaConfusionMatrix, {
-    pass: { pass: 0, fail: 0, inconclusive: 0 },
+    pass: { pass: 1, fail: 0, inconclusive: 0 },
     fail: { pass: 1, fail: 0, inconclusive: 0 },
     inconclusive: { pass: 0, fail: 0, inconclusive: 1 },
   });

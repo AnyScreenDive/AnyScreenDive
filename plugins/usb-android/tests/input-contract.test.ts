@@ -5,6 +5,8 @@ import { AndroidKeyCode, AndroidKeyEventMeta, ScrcpyControlMessageSerializer } f
 import { createScrcpyOptions } from "../src/framing.ts";
 import {
   ANDROID_INPUT_ERROR_CODES,
+  ANDROID_SCREENSHOT_ERROR_CODES,
+  classifyScreencapOutput,
   inputDispatchError,
   serializeClipboardPacket,
   unsupportedKeyError,
@@ -132,6 +134,35 @@ test("input errors expose structured errorCode and concrete messages", () => {
     "text",
   );
   assert.equal(packet[0], 9);
+});
+
+test("classifyScreencapOutput distinguishes empty FLAG_SECURE, invalid PNG, and non-zero exit failures", () => {
+  const validPng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]);
+  assert.equal(classifyScreencapOutput("dev-1", { exitCode: 0, stdout: validPng, stderr: "" }), null);
+
+  const emptyErr = classifyScreencapOutput("dev-1", { exitCode: 0, stdout: new Uint8Array(0), stderr: "" });
+  assert.ok(emptyErr instanceof OspPluginError);
+  assert.equal(emptyErr.status, 422);
+  assert.equal(emptyErr.errorCode, ANDROID_SCREENSHOT_ERROR_CODES.SCREEN_CAPTURE_EMPTY);
+  assert.match(emptyErr.message, /empty|FLAG_SECURE/i);
+
+  const invalidErr = classifyScreencapOutput("dev-1", {
+    exitCode: 0,
+    stdout: new TextEncoder().encode("not a png"),
+    stderr: "",
+  });
+  assert.ok(invalidErr instanceof OspPluginError);
+  assert.equal(invalidErr.errorCode, ANDROID_SCREENSHOT_ERROR_CODES.SCREEN_CAPTURE_INVALID_IMAGE);
+  assert.match(invalidErr.message, /not a png/);
+
+  const failedErr = classifyScreencapOutput("dev-1", {
+    exitCode: 1,
+    stdout: new Uint8Array(0),
+    stderr: "device offline\n",
+  });
+  assert.ok(failedErr instanceof OspPluginError);
+  assert.equal(failedErr.errorCode, ANDROID_SCREENSHOT_ERROR_CODES.SCREEN_CAPTURE_FAILED);
+  assert.match(failedErr.message, /device offline/);
 });
 
 test("usb-android toolkit separates writeAction metadata from readOnly and setup flags", () => {

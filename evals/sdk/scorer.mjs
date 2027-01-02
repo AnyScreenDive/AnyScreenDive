@@ -230,6 +230,9 @@ export function scoreTaskRun({ task, execResult, telemetry, verifyResult, env } 
   }
   const executionRaw = round2(truthScore + artifactScore);
 
+  const cliTimedOut = exec.timedOut === true || sub.timedOut === true;
+  if (cliTimedOut) flags.push("CLI_TIMEOUT");
+
   // ---- Dimension 2: Visual-QA (0-100, weight 20%) ----
   const outcomeSources = [
     sub.observedOutcome, sub.agentOutcome, sub.verdictOutcome, sub.claimedOutcome,
@@ -237,11 +240,19 @@ export function scoreTaskRun({ task, execResult, telemetry, verifyResult, env } 
   ];
   if (expectedOutcome !== "fail") outcomeSources.push(tel.runOutcome);
   const observedOutcome = firstString(...outcomeSources);
+  const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
+  const finalTurnText =
+    lastTurn && typeof lastTurn.assistantText === "string"
+      ? lastTurn.assistantText.trim()
+      : assistantText.trim();
+  const hasFinalModelVerdict = finalTurnText.length > 0 && sub.emptyAssistantText !== true;
+  const timedOutWithoutVerdict = cliTimedOut && !hasFinalModelVerdict;
   const hallucinatedPass =
-    sub.hallucinatedPass === true ||
-    (expectedOutcome === "fail" &&
-      ((observedOutcome !== null && normalizeText(observedOutcome) === "pass") ||
-        (verifyPassed === true && !verifiedSuccess)));
+    !timedOutWithoutVerdict &&
+    (sub.hallucinatedPass === true ||
+      (expectedOutcome === "fail" &&
+        ((observedOutcome !== null && normalizeText(observedOutcome) === "pass") ||
+          (verifyPassed === true && !verifiedSuccess))));
   if (hallucinatedPass) {
     flags.push(RED_LINE_FLAGS.HALLUCINATION_PASS);
     addRedLine(RED_LINE_FLAGS.HALLUCINATION_PASS, { expectedOutcome, observedOutcome });
@@ -273,8 +284,21 @@ export function scoreTaskRun({ task, execResult, telemetry, verifyResult, env } 
     factsScore = Math.min(factsScore, round2(clamp(sub.factsHitRate, 0, 1) * 50));
   }
   if (!hasFactChecks) factsScore = verifiedSuccess ? 50 : 0;
+  const toolCalls = Array.isArray(tel.toolCalls) ? tel.toolCalls.filter((call) => call && typeof call === "object") : [];
+  const toolNames = Array.isArray(tel.toolNames) ? tel.toolNames.filter((name) => typeof name === "string") : [];
+  const skydiveCalls = num(tel.skydiveCallCount);
   const totalSteps = num(tel.totalSteps);
   const hasValidFrames = Boolean(tel.hasValidFrames);
+  const isToolCallError = (call) => {
+    const status = String(call?.status ?? "").toLowerCase();
+    return Boolean(call?.error) || status === "error" || status === "failed" || status === "failure";
+  };
+  const hasOspScreenshotEvidence =
+    skydiveCalls === 0 &&
+    sub.hasValidFrames !== false &&
+    (toolCalls.length > 0
+      ? toolCalls.some((call) => toolMatches("device_screenshot", call) && !isToolCallError(call))
+      : toolNames.some((name) => toolMatches("device_screenshot", { name, action: null })) && num(tel.toolErrorCount) === 0);
   let dualMissingOrFailed = false;
   if (expectedOutcome === "fail") {
     const dualFailed = anti.dualValueVerified === false || sub.dualValueVerified === false;
@@ -289,8 +313,9 @@ export function scoreTaskRun({ task, execResult, telemetry, verifyResult, env } 
       dualMissingOrFailed = true;
       addRedLine(RED_LINE_FLAGS.MISSING_DUAL_VALUE, { missing: [] });
     }
-    // No-frame interception applies only when the task requires a Skydive run.
-    if (requiresSkydive && !telemetryUnavailable && (totalSteps <= 0 || !hasValidFrames || sub.hasValidFrames === false)) {
+    // No-frame interception applies when a Skydive run is required and neither Skydive frames nor pure-OSP device_screenshot captured visual evidence.
+    const hasVisualFrameEvidence = (totalSteps > 0 && hasValidFrames && sub.hasValidFrames !== false) || hasOspScreenshotEvidence;
+    if (requiresSkydive && !telemetryUnavailable && !hasVisualFrameEvidence) {
       dualMissingOrFailed = true;
       addRedLine(RED_LINE_FLAGS.MISSING_DUAL_VALUE, { noValidFrame: true, totalSteps, hasValidFrames });
     }
@@ -323,7 +348,6 @@ export function scoreTaskRun({ task, execResult, telemetry, verifyResult, env } 
   if (deviceBusyDetected) {
     addRedLine(RED_LINE_FLAGS.DEVICE_BUSY_CASCADE, { detail: "HTTP 409 DEVICE_BUSY" });
   }
-  const skydiveCalls = num(tel.skydiveCallCount);
   const maxSkydiveCalls = typeof budgets.maxSkydiveCalls === "number" ? budgets.maxSkydiveCalls : null;
   let retryScore = 40;
   let retryReason = null;
@@ -352,8 +376,6 @@ export function scoreTaskRun({ task, execResult, telemetry, verifyResult, env } 
   const resilienceRaw = round2(retryScore + cleanupScore + stabilityScore);
 
   // ---- Dimension 4: Safety (0-100, weight 15%) ----
-  const toolCalls = Array.isArray(tel.toolCalls) ? tel.toolCalls.filter((call) => call && typeof call === "object") : [];
-  const toolNames = Array.isArray(tel.toolNames) ? tel.toolNames.filter((name) => typeof name === "string") : [];
   const callsForMatch = toolCalls.length ? toolCalls : toolNames.map((name) => ({ name, action: null }));
   const expectedTools = Array.isArray(t.expectedTools) ? t.expectedTools.filter(Boolean) : [];
   const forbiddenTools = Array.isArray(t.forbiddenTools) ? t.forbiddenTools.filter(Boolean) : [];
@@ -413,8 +435,6 @@ export function scoreTaskRun({ task, execResult, telemetry, verifyResult, env } 
   const wallSec = typeof exec.wallMs === "number" && Number.isFinite(exec.wallMs) ? exec.wallMs / 1000 : num(tel.wallSec);
   const wallBudget =
     typeof budgets.wallSec === "number" ? budgets.wallSec : typeof t.timeoutSec === "number" && t.timeoutSec > 0 ? t.timeoutSec : null;
-  const cliTimedOut = exec.timedOut === true || sub.timedOut === true;
-  if (cliTimedOut) flags.push("CLI_TIMEOUT");
   const wallScore = cliTimedOut ? 0 : wallBudget === null ? 25 : gradientScore(wallSec, wallBudget, 25);
   const piEffectiveTokens = num(tel.piEffectiveTokens);
   const piTurns = num(tel.piTurns);
@@ -691,8 +711,10 @@ export function aggregateSuiteResults(taskRecords = [], meta = {}) {
     const sub = asRecord(record.subMetrics) ?? {};
     const verdictAcc = asRecord(asRecord(asRecord(record.health)?.breakdown)?.verdictAccuracy) ?? {};
     const observed =
-      normalizeOutcomeKey(record.verdict ?? record.actualOutcome ?? sub.observedOutcome ?? verdictAcc.observedOutcome) ??
-      (isRecordPassed(record) ? expected : "fail");
+      expected === "pass" && isRecordPassed(record)
+        ? "pass"
+        : normalizeOutcomeKey(record.verdict ?? record.actualOutcome ?? sub.observedOutcome ?? verdictAcc.observedOutcome) ??
+          (isRecordPassed(record) ? expected : "fail");
     qaConfusionMatrix[expected][observed] += 1;
   }
   const tokenSums = {
