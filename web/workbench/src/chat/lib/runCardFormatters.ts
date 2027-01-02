@@ -27,7 +27,7 @@ const PY_TRACEBACK_RE = /Traceback \(most recent call last\)|",\s*line\s+\d+,\s*
 const PY_FRAME_LINE_RE = /^(?:File "|Traceback \(most recent call last\))|",\s*line\s+\d+,\s*in\s+/;
 const PY_CARET_LINE_RE = /^[\s~^]+$/;
 const PRESET_LABEL_RE =
-  /^(?:(?:点击|双击|长按|悬停)\s*\(|点击「|双击「|长按「|悬停「|反思：|正在反思规划|返回上一页|返回桌面|回车确认|等待页面加载|坐标点击|双击坐标|悬停目标|拖拽操作|滚动页面|输入文本|清空文本|确认步骤完成|启动应用|重启应用|打开目标链接|登录账号|切换环境|执行组合操作|调用工具|导入 Cookie|注入请求头|启用接口 Mock|定位页面元素|任务无法达成|步骤失败)/;
+  /^(?:(?:点击|双击|长按|悬停)\s*\(|点击「|双击「|长按「|悬停「|输入「|输入\s*"|反思：|正在反思规划|返回上一页|返回桌面|回车确认|等待页面加载|坐标点击|双击坐标|悬停目标|拖拽操作|滚动页面|输入文本|清空文本|确认步骤完成|启动应用|重启应用|打开目标链接|登录账号|切换环境|执行组合操作|调用工具|导入 Cookie|注入请求头|启用接口 Mock|定位页面元素|任务无法达成|步骤失败)/;
 const PRESS_ACTION_RE = /^press[\s_]+(back|home|enter)$/i;
 const MODEL_PROVIDER_PREFIX_RE = /^(?:openai|anthropic|deepseek|ollama)\//gi;
 const COMPILING_EFFORT_SUFFIX_RE =
@@ -87,15 +87,36 @@ export const stripInconclusiveSuffix = (raw?: string | null): string =>
 
 export const normalizeChineseEllipsis = (raw: string): string => raw.replace(/\.{3,}/g, "…");
 
+const BUDGET_EXHAUSTED_RE = /\bwall_budget_exceeded\b|\bBUDGET_EXHAUSTED\b|wall[_\s-]*budget\s*(?:exhausted|exceeded)/i;
+
+function formatBudgetErrorText(text: string): string | null {
+  if (!BUDGET_EXHAUSTED_RE.test(text)) return null;
+  if (/\bsplitter\b/i.test(text)) {
+    return chatPick("Task planning time budget reached", "任务规划阶段耗时达到预算上限");
+  }
+  if (/\breplan\b/i.test(text)) {
+    return chatPick("Re-planning time budget reached", "重新规划阶段耗时达到预算上限");
+  }
+  if (/\baudit\b/i.test(text)) {
+    return chatPick("Verification time budget reached", "断言核验阶段耗时达到预算上限");
+  }
+  if (/\b(?:fast\s+action|reflection)\b/i.test(text)) {
+    return chatPick("Step reasoning time budget reached", "步骤推理耗时达到预算上限");
+  }
+  return chatPick("Execution time budget reached", "执行总耗时达到预算上限");
+}
+
 export function formatRunErrorText(raw: string): string {
   const trimmed = raw.trim();
   if (/parent_stdin_eof/i.test(trimmed)) return chatPick("Stopped by user", "已手动停止");
+  const directBudget = formatBudgetErrorText(trimmed);
+  if (directBudget) return directBudget;
   if (!trimmed || !PY_TRACEBACK_RE.test(trimmed)) return trimmed;
   const lines = trimmed.split(/\r?\n/);
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i]!.trim();
     if (!line || PY_FRAME_LINE_RE.test(line) || PY_CARET_LINE_RE.test(line)) continue;
-    return line;
+    return formatBudgetErrorText(line) ?? line;
   }
   return trimmed;
 }
@@ -208,6 +229,10 @@ const RAW_SCROLL_VEC_RE = /^scroll\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?
 const RAW_SWIPE_VEC_RE = /^swipe\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)(?:\s.*)?$/i;
 const RAW_WAIT_MS_RE = /^wait(?:\s+|_?)(\d+(?:\.\d+)?)(?:\s*ms)?$/i;
 const RAW_DRAG_COORDS_RE = /^drag\s+-?\d+(?:\.\d+)?(?:\s+-?\d+(?:\.\d+)?)+(?:\s.*)?$/i;
+const RAW_TYPE_ACTION_RE = /^type\s+(?:"[\s\S]*"|'[\s\S]*'|\S[\s\S]*)$/i;
+const RAW_LOWER_VERB_PAYLOAD_RE = /^(click|tap|double_click|long_press|hover|type)\s+([\s\S]+)$/;
+const RAW_QUOTED_VERB_PAYLOAD_RE = /^(click|tap|double_click|long_press|hover|type)\s+(?:"([\s\S]*)"|'([\s\S]*)')$/i;
+const RAW_HUD_VERB_PAYLOAD_RE = /^(?:type\s+\S|(?:click|tap|double_click|long_press|hover)\s+["'])/;
 const RAW_RUN_ECHO_RE = /^Run\s+[A-Za-z]+\s*·\s*\d+\/\d+\s+stage/i;
 const REFLECT_DEBUG_RE = /\s*(?:\(\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*\)|\b(?:page_changed|scroll_moved)\s*=\s*(?:true|false)\b|\bd[xy]\s*=\s*-?\d+(?:\.\d+)?)/gi;
 
@@ -269,6 +294,10 @@ export function formatHudActionSummary(
   }
   if (/^(?:scroll|swipe)\s+(?:up|down|left|right)\b/i.test(stripped)) {
     const verb = /^([a-z_]+)\b/i.exec(stripped)?.[1] ?? "swipe";
+    return formatActionLabel(verb, stripped);
+  }
+  if (RAW_HUD_VERB_PAYLOAD_RE.test(stripped) || RAW_QUOTED_VERB_PAYLOAD_RE.test(stripped)) {
+    const verb = /^([a-z_]+)\b/i.exec(stripped)?.[1] ?? "type";
     return formatActionLabel(verb, stripped);
   }
   return normalizeLiveLine(stripped);
@@ -337,15 +366,27 @@ export function formatActionLabel(verb: string, summary: string): string {
         ? chatPick("Swipe right", "向右滑动")
         : isUp ? chatPick("Swipe up", "向上滑动") : isDown ? chatPick("Swipe down", "向下滑动") : chatPick("Swipe page", "滑动页面");
   }
-  if (/^(?:Click|Double-click|Long-press|Hover|Type|Scroll|Swipe)\s+\S/i.test(cleaned)) {
+  const quotedVerbMatch = RAW_QUOTED_VERB_PAYLOAD_RE.exec(cleaned);
+  if (/^(?:Click|Double-click|Long-press|Hover|Type|Scroll|Swipe)\s+\S/.test(cleaned) && !quotedVerbMatch) {
     return cleaned.length > 36 ? `${cleaned.slice(0, 35)}…` : cleaned;
   }
-  const target = cleaned.toLowerCase() === v ? "" : cleaned;
+  const lowerVerbMatch = RAW_LOWER_VERB_PAYLOAD_RE.exec(cleaned);
+  const parsedVerb = (quotedVerbMatch?.[1] ?? lowerVerbMatch?.[1] ?? "").toLowerCase();
+  const canAdoptParsedVerb =
+    Boolean(parsedVerb) &&
+    (!v || v === "act" || v === parsedVerb || (v === "tap" && parsedVerb === "click") || (v === "click" && parsedVerb === "tap"));
+  const effectiveVerb = canAdoptParsedVerb ? parsedVerb : v;
+  const rawPayload = canAdoptParsedVerb
+    ? (quotedVerbMatch ? (quotedVerbMatch[2] ?? quotedVerbMatch[3] ?? "") : (lowerVerbMatch?.[2] ?? "")).trim()
+    : cleaned;
+  const unquoted = rawPayload.replace(/^(?:"([\s\S]*)"|'([\s\S]*)')$/, "$1$2").trim();
+  const target = unquoted.toLowerCase() === effectiveVerb ? "" : unquoted;
   const short = target.length > 14 ? `${target.slice(0, 13)}…` : target;
-  if (v === "tap" || v === "click") return short ? chatPick(`Click "${short}"`, `点击「${short}」`) : chatPick("Tap coordinates", "点击页面元素");
-  if (v === "double_click") return short ? chatPick(`Double-click "${short}"`, `双击「${short}」`) : chatPick("Double-click target", "双击目标元素");
-  if (v === "long_press") return short ? chatPick(`Long-press "${short}"`, `长按「${short}」`) : chatPick("Long-press target", "长按目标元素");
-  if (v === "type") return short ? chatPick(`Type "${short}"`, `输入「${short}」`) : chatPick("Type text", "输入文本");
+  if (effectiveVerb === "tap" || effectiveVerb === "click") return short ? chatPick(`Click "${short}"`, `点击「${short}」`) : chatPick("Tap coordinates", "点击页面元素");
+  if (effectiveVerb === "double_click") return short ? chatPick(`Double-click "${short}"`, `双击「${short}」`) : chatPick("Double-click target", "双击目标元素");
+  if (effectiveVerb === "long_press") return short ? chatPick(`Long-press "${short}"`, `长按「${short}」`) : chatPick("Long-press target", "长按目标元素");
+  if (effectiveVerb === "hover") return short ? chatPick(`Hover "${short}"`, `悬停「${short}」`) : chatPick("Hover target", "悬停目标元素");
+  if (effectiveVerb === "type") return short ? chatPick(`Type "${short}"`, `输入 "${short}"`) : chatPick("Type text", "输入文本");
   if (v === "reflect") {
     const r = cleaned
       .replace(/^reflect\s*[:：]?\s*/i, "")
@@ -363,6 +404,7 @@ export function formatActionLabel(verb: string, summary: string): string {
           RAW_DRAG_COORDS_RE.test(r) ||
           RAW_WAIT_MS_RE.test(r) ||
           RAW_APP_TOOL_RE.test(r) ||
+          RAW_TYPE_ACTION_RE.test(r) ||
           PRESS_ACTION_RE.test(r) ||
           RAW_COORD_KV_RE.test(r) ||
           /^(?:scroll|swipe)\s+(?:up|down|left|right)$/i.test(r)
@@ -375,7 +417,7 @@ export function formatActionLabel(verb: string, summary: string): string {
     const truncated = humanized.length > 48 ? `${humanized.slice(0, 47)}…` : humanized;
     return chatPick(`Reflect: ${truncated}`, `反思：${truncated}`);
   }
-  return FIXED_VERBS[v]?.() ?? (short || v);
+  return FIXED_VERBS[effectiveVerb]?.() ?? (short || effectiveVerb);
 }
 
 export const formatTickDurationMs = (ms?: number | null): string | null =>

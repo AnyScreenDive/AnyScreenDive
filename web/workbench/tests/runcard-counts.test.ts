@@ -9,7 +9,7 @@ import {
 } from "../src/report-viewer/timeline-math.ts";
 import { normalizeRunCard } from "../src/chat/lib/evidenceNormalizer.ts";
 import {
-  formatRunFailureKind, formatStageFailureBadge, formatTickDurationMs, localizeLiveRunProgressLine,
+  formatRunErrorText, formatRunFailureKind, formatStageFailureBadge, formatTickDurationMs, localizeLiveRunProgressLine,
   localizedRunStatusToken, normalizeRunStatusToken,
 } from "../src/chat/lib/runCardFormatters.ts";
 import { collapseAppTransitions, hasMultipleDistinctApps } from "../src/chat/lib/toolSummaryFormatters.ts";
@@ -318,7 +318,7 @@ describe("run card stage verification, status, failure, and asset normalization"
     assert.equal(localizedRunStatusToken("passed", (_en, zh) => zh), "已通过");
   });
 
-  it("distinguishes failure kinds with labels and tones", () => {
+  it("distinguishes failure kinds with labels and tones and humanizes budget errors", async () => {
     assert.equal(formatRunFailureKind("assertion_failed")?.tone, "error");
     assert.equal(formatRunFailureKind("execution_error")?.tone, "error");
     assert.equal(formatRunFailureKind("timeout")?.tone, "warn");
@@ -326,6 +326,40 @@ describe("run card stage verification, status, failure, and asset normalization"
     assert.equal(formatRunFailureKind("wall_budget_exceeded")?.tone, "warn");
     assert.equal(formatRunFailureKind("interrupted")?.tone, "neutral");
     assert.equal(formatRunFailureKind(null), null);
+
+    try {
+      setAppLanguage("en");
+      await i18n.changeLanguage("en");
+      assert.equal(formatRunErrorText("wall_budget_exceeded"), "Execution time budget reached");
+      assert.equal(
+        formatRunErrorText("BUDGET_EXHAUSTED: Splitter LLM wall budget exhausted (remaining <= 0.5s)"),
+        "Task planning time budget reached",
+      );
+      assert.equal(
+        formatRunErrorText("Traceback (most recent call last):\n  File \"a.py\", line 1, in <module>\nTimeoutError: wall_budget_exceeded"),
+        "Execution time budget reached",
+      );
+
+      setAppLanguage("zh-CN");
+      await i18n.changeLanguage("zh-CN");
+      assert.equal(formatRunErrorText("wall_budget_exceeded"), "执行总耗时达到预算上限");
+      assert.equal(
+        formatRunErrorText("BUDGET_EXHAUSTED: Splitter LLM wall budget exhausted (remaining <= 0.5s)"),
+        "任务规划阶段耗时达到预算上限",
+      );
+      assert.equal(
+        formatRunErrorText("Audit LLM wall budget exhausted"),
+        "断言核验阶段耗时达到预算上限",
+      );
+      assert.equal(
+        formatRunErrorText("Replan LLM wall budget exhausted before attempt"),
+        "重新规划阶段耗时达到预算上限",
+      );
+      assert.equal(formatRunErrorText("Network reset by peer"), "Network reset by peer");
+    } finally {
+      setAppLanguage("en");
+      await i18n.changeLanguage("en");
+    }
   });
 
   it("normalizes replay run cards with isTerminal, statusLabel, and report artifact URLs", () => {

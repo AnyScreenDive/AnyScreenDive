@@ -10,7 +10,6 @@ import {
   formatHumanOspTool,
   isAskUserConfirmationPause,
   isNoisyRawToolOutput,
-  stripHostFilesystemPaths,
   stripToolErrorMetadataPrefix,
 } from "../lib/toolSummaryFormatters";
 import { cx } from "../lib/ui";
@@ -66,6 +65,61 @@ const CAT_PILL: Record<ToolCallCategory, string> = {
 };
 
 const MAX_OUTPUT_FORMAT_CHARS = 4500;
+const IMAGE_PLACEHOLDER_RE = /\[image[:/][a-z0-9.+-]+\]/gi;
+const HOST_PATH_OR_URL_RE =
+  /https?:\/\/[^\s"'`<>()[\]]+|(?:^|(?<=[\s"'`(=:]))(?:[A-Za-z]:\\(?:[^\\\s"'`<>()[\],;:]+\\){2,}[^\\\s"'`<>()[\],;:]+|\/(?:[^/\s"'`<>()[\],;:]+\/){2,}[^/\s"'`<>()[\],;:]+)/g;
+const NON_HOST_URL_PREFIXES = ["/api/", "/chat-media/", "/runs/"];
+const HOST_USER_ROOTS = new Set(["home", "users"]);
+
+function foldHostPath(rawPath: string): string {
+  if (/^https?:\/\//i.test(rawPath)) return rawPath;
+  const isWin = /^[A-Za-z]:\\/.test(rawPath);
+  if (!isWin && NON_HOST_URL_PREFIXES.some((p) => rawPath.startsWith(p))) return rawPath;
+  const sep = isWin ? "\\" : "/";
+  const parts = rawPath.split(sep).filter(Boolean);
+  const startIdx = isWin ? 1 : 0;
+  const root = (parts[startIdx] ?? "").toLowerCase();
+  const next = (parts[startIdx + 1] ?? "").toLowerCase();
+  let dropCount = 0;
+  if (!isWin && root === "data00" && next === "home" && parts.length > 3) dropCount = 3;
+  else if (!isWin && root === "data00" && parts.length > 2) dropCount = 2;
+  else if (HOST_USER_ROOTS.has(root) && parts.length > startIdx + 2) dropCount = startIdx + 2;
+  else if (parts.length < 4 && root !== "root") return rawPath;
+  const visible = parts.slice(dropCount);
+  const tail = visible.slice(-3);
+  return tail.length > 0 ? `...${sep}${tail.join(sep)}` : rawPath;
+}
+
+function redactHostPathsForDisplay(text: string): string {
+  if (!text) return "";
+  return text
+    .replace(IMAGE_PLACEHOLDER_RE, "")
+    .replace(HOST_PATH_OR_URL_RE, foldHostPath)
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+function redactJsonValuePaths(value: unknown): unknown {
+  if (typeof value === "string") return value.replace(HOST_PATH_OR_URL_RE, foldHostPath);
+  if (Array.isArray(value)) return value.map(redactJsonValuePaths);
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) out[k] = redactJsonValuePaths(v);
+    return out;
+  }
+  return value;
+}
+
+function formatRedactedArgsJson(raw?: string | null): string {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (!trimmed) return "";
+  try {
+    return JSON.stringify(redactJsonValuePaths(JSON.parse(trimmed)), null, 2);
+  } catch {
+    const pretty = formatPrettyJson(trimmed) ?? trimmed;
+    return pretty.replace(HOST_PATH_OR_URL_RE, foldHostPath);
+  }
+}
 const DIAGNOSE_SCOPE_LABELS: Record<string, [string, string]> = {
   summary: ["Summary", "摘要"], full: ["Full", "完整"], dom: ["DOM", "DOM"], console: ["Console", "控制台"], network: ["Network", "网络"],
 };
@@ -231,7 +285,7 @@ export const ToolCallCard = memo(function ToolCallCard({
     else if (isMerged) setExpanded(false);
   }, [shouldAutoExpand, isMerged]);
   const bashCommand = useMemo(() => extractSingleBashCommand(item.toolName, item.argsJson), [item.toolName, item.argsJson]);
-  const formattedArgs = useMemo(() => (bashCommand ? "" : formatPrettyJson(item.argsJson)), [bashCommand, item.argsJson]);
+  const formattedArgs = useMemo(() => (bashCommand ? "" : formatRedactedArgsJson(item.argsJson)), [bashCommand, item.argsJson]);
   const output = (item.outputPreview ?? "").trim();
   const formattedOutput = useMemo(() => {
     if (!expanded || !output) return "";
@@ -301,7 +355,7 @@ export const ToolCallCard = memo(function ToolCallCard({
     ? probeFallback.label
     : humanOsp
       ? humanOsp.summary
-      : stripToolErrorMetadataPrefix(stripHostFilesystemPaths(rawLocalizedArgs));
+      : stripToolErrorMetadataPrefix(redactHostPathsForDisplay(rawLocalizedArgs));
   const mediaUrl = resolvedMedia;
   const tuckRawOutput = Boolean(output && (probeFallback || isNoisyRawToolOutput(output)));
   const crispSummary = probeFallback ? probeFallback.label : (tuckRawOutput ? extractCrispToolSummary(output) : null);

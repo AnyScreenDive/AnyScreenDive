@@ -264,6 +264,9 @@ describe("DiveHUD live intent derivation", () => {
     try {
       setAppLanguage("en");
       await i18n.changeLanguage("en");
+      assert.equal(formatActionLabel("type", 'type "2026-12-01"'), 'Type "2026-12-01"');
+      assert.equal(formatHudActionSummary('type "2026-12-01"'), 'Type "2026-12-01"');
+      assert.equal(formatActionLabel("reflect", 'reflect: type "2026-12-01"'), 'Reflect: Type "2026-12-01"');
       assert.equal(formatActionLabel("scroll", "scroll 800 620 -400 0"), "Scroll left");
       assert.equal(formatActionLabel("scroll", "scroll 800 620 400 0"), "Scroll right");
       assert.equal(formatActionLabel("scroll", "scroll 500 500 0 320"), "Scroll down");
@@ -278,6 +281,10 @@ describe("DiveHUD live intent derivation", () => {
 
       setAppLanguage("zh-CN");
       await i18n.changeLanguage("zh-CN");
+      assert.equal(formatActionLabel("type", 'type "2026-12-01"'), '输入 "2026-12-01"');
+      assert.equal(formatHudActionSummary('type "2026-12-01"'), '输入 "2026-12-01"');
+      assert.equal(formatActionLabel("type", '输入 "2026-12-01"'), '输入 "2026-12-01"');
+      assert.equal(formatActionLabel("reflect", 'reflect: type "2026-12-01"'), '反思：输入 "2026-12-01"');
       assert.equal(formatActionLabel("scroll", "scroll 800 620 -400 0"), "向左滚动表格");
       assert.equal(formatActionLabel("scroll", "scroll 500 500 0 320"), "向下滚动列表");
       assert.equal(formatActionLabel("swipe", "swipe up"), "向上滑动");

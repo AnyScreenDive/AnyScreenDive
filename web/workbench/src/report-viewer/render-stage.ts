@@ -11,6 +11,18 @@ import { pickVideoSource, retryVideo, seekVideoMs, videoEl } from "./video-sync.
 
 let lastLiveHudKey: string | null = null;
 
+const BUDGET_EXHAUSTED_RE = /\bwall_budget_exceeded\b|\bBUDGET_EXHAUSTED\b|wall[_\s-]*budget\s*(?:exhausted|exceeded)/i;
+
+function formatReportBudgetReason(raw: string): string {
+  const text = raw.trim();
+  if (!text || !BUDGET_EXHAUSTED_RE.test(text)) return text;
+  if (/\bsplitter\b/i.test(text)) return L("Task planning time budget reached", "任务规划阶段耗时达到预算上限");
+  if (/\breplan\b/i.test(text)) return L("Re-planning time budget reached", "重新规划阶段耗时达到预算上限");
+  if (/\baudit\b/i.test(text)) return L("Verification time budget reached", "断言核验阶段耗时达到预算上限");
+  if (/\b(?:fast\s+action|reflection)\b/i.test(text)) return L("Step reasoning time budget reached", "步骤推理耗时达到预算上限");
+  return L("Execution time budget reached", "执行总耗时达到预算上限");
+}
+
 export function buildAnnotationSvg(action?: Rec | null, isThumb = false): string {
   const anno = action?.annotation;
   if (!action || !anno) return "";
@@ -103,13 +115,14 @@ export function renderContextBar(): void {
         const tone = st?.inconclusive ? "is-inconclusive" : "is-fail";
         const glyph = st?.inconclusive ? "?" : "✕";
         const lbl = st ? L(`Stage ${st.index}`, `阶段 ${st.index}`) : L("Run", "运行");
-        const reason = detailTxt || L("Interrupted before assertions completed.", "任务在断言完成前已中断。");
+        const reason = formatReportBudgetReason(detailTxt) || L("Interrupted before assertions completed.", "任务在断言完成前已中断。");
+        const statusText = formatReportBudgetReason(statusFallback) || L("Interrupted", "执行中断");
         setBar(
           tone,
           glyph,
           "",
           lbl,
-          `<div class="ctx-kv"><span class="k ${tone}">${esc(statusFallback || L("Interrupted", "执行中断"))}:</span><span class="clamp2 ${st?.inconclusive ? "warn" : "err"}" title="${esc(reason)}">${esc(reason)}</span></div>`,
+          `<div class="ctx-kv"><span class="k ${tone}">${esc(statusText)}:</span><span class="clamp2 ${st?.inconclusive ? "warn" : "err"}" title="${esc(reason)}">${esc(reason)}</span></div>`,
           effectiveStageView(st).actions.length ? btn("top-btn press", L("Actions", "查看动作"), 'id="ctxJumpActionsTab"') : "",
         );
         on("ctxJumpActionsTab", () => {
@@ -126,7 +139,7 @@ export function renderContextBar(): void {
     const [diff, inc] = [kpr?.agrees === false, !a.ok && !!a.inconclusive];
     const [cls, glyph] = toneOf(a.ok, inc, diff);
     const pt = assertionPoint(a);
-    const baseEv = assertionEvidence(a);
+    const baseEv = formatReportBudgetReason(assertionEvidence(a));
     const ev = state.filmOverride?.label ? `[${state.filmOverride.label}] ${baseEv}` : baseEv;
     const obs = a.observed && a.observed !== a.evidence && a.observed !== baseEv ? `<span class="k">${L("Observed:", "所见：")}</span><span class="clamp2 muted" title="${esc(a.observed)}">${esc(a.observed)}</span>` : "";
     const diffRow = diff && kpr ? `<span class="k is-diff">${L("Final review:", "终审分歧：")}</span><span class="clamp2 warn">→ ${kpr.reviewedPassed ? L("Pass", "通过") : L("Fail", "未通过")}: ${esc(kpr.reason || "")}${kpr.observed ? L(` (Observed: ${esc(kpr.observed)})`, `（终审所见：${esc(kpr.observed)}）`) : ""}</span>` : "";
