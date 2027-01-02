@@ -168,7 +168,7 @@ Plugin (H.264 / JPEG / 0x30 DirtyRectTile[REFRESH|BATCH_END])
   node evals/run.mjs --suite websim-admin --preset curated \
     --device chrome-cdp:<CHROME_DEVICE_ID> --check-env
   ```
-- **Mobile 旗舰 `OmniLife-AppSim v2.3`（`appsim`：`curated 34 / full 106`）**：6-APK 组合（`OmniLife` + 伴随 OAuth 宿主 `dev.omnilife.authsim` + 上游 Top-4），含 6 道确定性跨应用协同任务（`OL-MA-01`..`OL-MA-06`）、`106/106` 八字段分层预算与 `appTransitions` / `distinctAppsVisited` 遥测。
+- **Mobile 旗舰 `OmniLife-AppSim v2.3.1`（`appsim`：`curated 34 / full 106`）**：6-APK Redroid 13 组合（`OmniLife-AppSim v2.3.1` `dev.omnilife.app` + 伴随 OAuth 宿主 `AuthSim v2.3.1` `dev.omnilife.authsim` + 上游 Top-4，`OMNILIFE_APK_VERSION=2.3.1`），含 6 道确定性跨应用协同任务（`OL-MA-01`..`OL-MA-06`）、`106/106` 八字段分层预算与 `appTransitions` / `distinctAppsVisited` 遥测。
   ```bash
   node evals/run.mjs --suite appsim --preset curated \
     --device usb-android:<ANDROID_SERIAL> --check-env
@@ -201,17 +201,17 @@ AnyScreenDive/
 │   ├── engine-evolution-constitution.md# 执行引擎复盘与演进宪法（防打地鼠六条铁律）
 │   ├── evaluation-architecture.md      # 统一评测体系架构与五维雷达 v2 双轨计分规范
 │   ├── websim-admin-benchmark-rfc.md   # websim-admin 现代双栈 SPA 与五维计分 v2 RFC
-│   ├── omnilife-appsim-benchmark-rfc.md# OmniLife-AppSim 跨平台基准与 appsim v2.3 RFC
+│   ├── omnilife-appsim-benchmark-rfc.md# OmniLife-AppSim v2.3.1 跨平台基准与 appsim RFC
 │   ├── benchmarks.md                   # WebSim Admin + AppSim 新机可部署基准指南
 │   ├── plugin-authoring.md             # 第三方设备插件开发实操指南
 │   └── remote-https.md                 # 四级自动 HTTPS、ACME 与远端部署运维指南
 │
 ├── evals/                              # 零编译纯 ESM 统一评测框架（Node 24 标准库）
-│   ├── run.mjs                         # 统一评测 CLI（--suite / --preset / --check-env / --resume）
+│   ├── run.mjs                         # 统一评测 CLI（--suite / --preset / --host-tools / --retry-failed / --check-env / --core-url / --data-dir / --local-apk / --resume）
 │   ├── sdk/                            # 可被外部仓库直接 ESM import 复用的核心测试 SDK、HAR 录制与五维计分 v2
 │   ├── suites/
 │   │   ├── websim-admin/               # Web 主套件：AnyScreenDive/WebSim 双栈 SPA (curated 25 / full 100 + Golden Sanity Gate)
-│   │   └── appsim/                     # Android/iOS 主套件：appsim v2.3 6-APK（OmniLife + AuthSim + 上游 Top-4，curated 34 / full 106）
+│   │   └── appsim/                     # Android/iOS 主套件：appsim 6-APK（OmniLife-AppSim v2.3.1 + AuthSim v2.3.1 + 上游 Top-4，curated 34 / full 106）
 │   └── tests/                          # 纯函数计分、多轮 CLI 状态机与回环 HAR 录制契约单测
 │
 ├── packages/

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Deterministic non-LLM Golden Sanity Gate for websim-admin (curated 20 + 6 negative anti-gaming checks).
+// Deterministic non-LLM Golden Sanity Gate for websim-admin (curated 25 + 6 negative anti-gaming checks).
 // Drives real headless Chromium against a live WebSim server and invokes the real websimAdminSuite.verifyTask().
 import { spawn } from "node:child_process";
 import fs from "node:fs";

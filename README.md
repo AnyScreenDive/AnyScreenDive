@@ -126,7 +126,7 @@ node core/dist/cli.mjs task run \
   --json
 ```
 
-Pass `--app <app>` to resolve target identifiers via the configured `appCatalog` and `--host-tools <full|artifacts-only|none>` (default `full`) to sandbox Pi host tools during evaluations.
+Pass `--app <app>` to resolve target identifiers via the configured `appCatalog` and `--host-tools <full|artifacts-only|none>` (`task run` defaults to `full`; `evals/run.mjs` defaults to `artifacts-only`) to sandbox Pi host tools during evaluations.
 
 ## Remote Auto-HTTPS
 
@@ -170,6 +170,8 @@ Run both independent open-source evaluation suites strictly through the public C
 
 ### 1. Web: `WebSim` (`websim-admin`: `curated 25 / full 100`)
 
+16 simulated server/static-asset fault tasks are injected and cleaned via `POST`/`DELETE /api/__eval/fault` (with hit counts read from `GET /api/__eval/state` `faultSummary`; only `WS-C03` declares `mockTarget: "browser"`). `curated` 25 tasks (`14 official + 11 e2e_mechanics`; `18 en + 7 zh`; `18 RO + 7 write`; `pass: 22 / fail: 2 / inconclusive: 1`) and `full` 100 tasks (`80 official + 20 e2e_mechanics`; `65 en + 35 zh`; `71 RO + 29 write`; `pass: 90 / fail: 6 / inconclusive: 4`). Evaluation runs default to `--host-tools artifacts-only` (`task run` defaults to `full`).
+
 ```bash
 git clone https://github.com/AnyScreenDive/WebSim.git ~/.cache/anyscreendive-benchmarks/WebSim
 (cd ~/.cache/anyscreendive-benchmarks/WebSim && npm install && npm run build)
@@ -182,9 +184,9 @@ node evals/run.mjs --suite websim-admin --preset curated \
   --device chrome-cdp:<CHROME_DEVICE_ID> --out-dir ./temp_data/eval-runs/websim-curated
 ```
 
-### 2. Mobile: `OmniLife-AppSim v2.3` (`appsim`: `curated 34 / full 106`)
+### 2. Mobile: `OmniLife-AppSim v2.3.1` (`appsim`: `curated 34 / full 106`)
 
-Uses a 6-APK setup (`OmniLife` + companion `dev.omnilife.authsim` OAuth host + cleaned upstream Top-4 AppSim breadth apps), including 6 deterministic cross-App collaboration tasks (`OL-MA-01`..`OL-MA-06`), `106/106` 8-field tiered budgets, and `appTransitions` / `distinctAppsVisited` telemetry.
+Uses a 6-APK Redroid 13 setup (`OmniLife-AppSim v2.3.1` `dev.omnilife.app` + companion `AuthSim v2.3.1` `dev.omnilife.authsim` OAuth host + cleaned upstream Top-4 AppSim breadth apps, `OMNILIFE_APK_VERSION=2.3.1`): `curated` 34 tasks (`24` single-app + `4` cross-app `OL-MA-01/02/03/06` + `6` upstream Top-4; `18 official + 16 e2e_mechanics`; `27 zh + 7 en`; `11 RO + 23 write`; `pass: 30 / fail: 2 / inconclusive: 2`) and `full` 106 tasks (`60` single-app + `6` cross-app `OL-MA-01..06` + `40` upstream Top-4; `71 official + 35 e2e_mechanics`; `89 zh + 17 en`; `53 RO + 53 write`; `pass: 94 / fail: 8 / inconclusive: 4`), with `106/106` 8-field tiered budgets and `appTransitions` / `distinctAppsVisited` telemetry.
 
 ```bash
 node evals/run.mjs --suite appsim --preset curated \

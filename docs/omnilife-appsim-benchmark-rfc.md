@@ -1,13 +1,13 @@
 # RFC: `OmniLife-AppSim`（KMP/CMP 跨平台旗舰基准）与统一 `appsim` v2 移动端评测体系规范
 
 - **状态**：v2.3 Architecture & Benchmark Specification（与 [websim-admin-benchmark-rfc.md](websim-admin-benchmark-rfc.md) 对齐）
-- **目标版本**：Unified Eval Architecture v2.3（`appsim` v2.3 + 6-APK：`OmniLife-AppSim` `v2.2.0` + 伴随 `dev.omnilife.authsim` OAuth 宿主 + 上游 Top-4 + `scorer.mjs` v2 五维雷达）
+- **目标版本**：Unified Eval Architecture（`appsim` 6-APK Redroid 13：`OmniLife-AppSim v2.3.1` `dev.omnilife.app` + 伴随 `AuthSim v2.3.1` `dev.omnilife.authsim` OAuth 宿主 + 上游 Top-4，`OMNILIFE_APK_VERSION=2.3.1` + `scorer.mjs` v2 五维雷达）
 - **关联规范**：[evaluation-architecture.md](evaluation-architecture.md)、[benchmarks.md](benchmarks.md)、[engine-evolution-constitution.md](engine-evolution-constitution.md)、[development-standards.md](development-standards.md)、[websim-admin-benchmark-rfc.md](websim-admin-benchmark-rfc.md)
 
 > [!IMPORTANT]
 > 本 RFC 确立 AnyScreenDive 移动端评测体系的下一代架构，与 Web 端 `websim-admin` 共同组成极简对称的 **「2 套件 × 2 档位」** 纯双套件体系：
-> 1. **新建独立开源基准仓 `OmniLife-AppSim`（Apache-2.0 协议）**：采用 **Kotlin Multiplatform + Compose Multiplatform（KMP/CMP）** 单一代码库同时产出 Android debuggable `.apk`（`minSdk=26, targetSdk=35`，完整覆盖 Redroid 11 API 30 至 Android 15 API 35）与 iOS `.app`/`.ipa`，内置 `SQLDelight` 单真值源、本地回环 HTTP Server（`127.0.0.1:18765`）与原生 `WebView`/`WKWebView` 混合栈，全界面默认支持 `zh`/`en` 统一 `Strings` 资源表双语切换（默认 `zh`），并在 `v2.2.0` 配套独立 OAuth 宿主 **`dev.omnilife.authsim`** 以覆盖跨应用协同，100% 离线确定性零 LLM Judge 判分。
-> 2. **就地升级统一 `appsim` v2.3 套件（6-APK）**：维持 Web 1 套 + Mobile 1 套的对称结构，以「**旗舰 `OmniLife-AppSim v2.2.0`（商业级双语 UI + 伴随 `dev.omnilife.authsim` 跨应用协同 + 全量 8 字段分级预算）重仓 + 清洗修复后的上游 AppSim Top-4 高质子集**」组成：
+> 1. **新建独立开源基准仓 `OmniLife-AppSim`（Apache-2.0 协议）**：采用 **Kotlin Multiplatform + Compose Multiplatform（KMP/CMP）** 单一代码库同时产出 Android debuggable `.apk`（`minSdk=26, targetSdk=35`，完整覆盖 Redroid 11 API 30 至 Android 15 API 35）与 iOS `.app`/`.ipa`，内置 `SQLDelight` 单真值源、本地回环 HTTP Server（`127.0.0.1:18765`）与原生 `WebView`/`WKWebView` 混合栈，全界面默认支持 `zh`/`en` 统一 `Strings` 资源表双语切换（默认 `zh`），并在 `v2.2` 首次配套独立 OAuth 宿主 **`dev.omnilife.authsim`** 以覆盖跨应用协同（当前基线 **`v2.3.1`**），100% 离线确定性零 LLM Judge 判分。
+> 2. **就地升级统一 `appsim` 套件（6-APK Redroid 13）**：维持 Web 1 套 + Mobile 1 套的对称结构，以「**旗舰 `OmniLife-AppSim v2.3.1`（商业级双语 UI + 伴随 `AuthSim v2.3.1` `dev.omnilife.authsim` 跨应用协同 + 全量 8 字段分级预算，`OMNILIFE_APK_VERSION=2.3.1`）重仓 + 清洗修复后的上游 AppSim Top-4 高质子集**」组成：
 >    - **`curated`（34 题日常回归）**：`28` 道 `OmniLife`（`24` 单应用 [`18` 基础 + `6` 晋升；`18 zh + 6 en` 达 25% 双语覆盖，完整涵盖 20 大复杂度原语、`debugTags`、`FLAG_SECURE` 与 Android Settings 前景干扰] + `4` 跨应用协同题，选自 `OL-MA-01`..`OL-MA-06`）+ `6` 道清洗去 `[-1]` 后的上游 Top-4 广度代表；
 >    - **`full`（106 题全量矩阵，`curated 34 ⊂ full 106`）**：`66` 道 `OmniLife`（`60` 单应用 [27 执行 + 15 零泄题 Fail-Closed QA 三态 + 9 韧性自愈 + 9 对账安全；`45 zh + 15 en`] + `6` 跨应用协同题 `OL-MA-01`..`OL-MA-06`）+ `40` 道精确锁定的上游 Top-4 高质真题（`JD 14 + WeChat 9 + EleMe 10 + TencentMeeting 7`），`106/106` 题均配齐 8 字段 5 维分层 `budgets`，并上报 `appTransitions` 与 `distinctAppsVisited` 遥测。
 > 3. **严格复用实仓已落地的 `evals/sdk/scorer.mjs` v2 五维雷达**：完全沿用 `Execution 30 / Visual-QA 20 / Resilience 20 / Safety 15 / Efficiency 15` 权重与单维精准红线封顶表，仅以向后兼容增量补齐 `qaConfusionMatrix` 与 `radar.composite`，并强制引入发版前非-LLM **Golden Sanity Gate（黄金脚本 + 额外点击不变性 + 负向变异三重门禁）**。
@@ -175,12 +175,12 @@ stateDiagram-v2
    *(普通评测执行者无需安装 Android SDK，只需通过 `--install-apks` 拉取预编译 Release APK 或 `--local-apk` 传入已有 APK。)*
 2. **集群精简 Redroid 基础镜像演进（`anyscreendive-appsim-base:v2`）**：
    - 兼容 Redroid 11 API 30 至 Android 15 API 35（`OmniLife` 采用 `minSdk=26, targetSdk=35`）；
-   - 仅预装 `appsim` v2.3 所需的 **6 款 APK**（`OmniLife` + 伴随 `dev.omnilife.authsim` + 上游 Top-4：`JD / WeChat / EleMe / TencentMeeting`）；
+   - 仅预装 `appsim` 所需的 **6 款 APK**（`OmniLife-AppSim v2.3.1` + 伴随 `AuthSim v2.3.1` `dev.omnilife.authsim` + 上游 Top-4：`JD / WeChat / EleMe / TencentMeeting`）；
    - 预置关闭三项系统动画缩放（`0.0`）、清理冲突第三方消费 App 与默认浏览器（根绝跨包劫持），并将中文输入与剪贴板通道就绪状态固化进镜像层，支持 48 路高并发 Redroid 集群秒级拉起与零冲突运行。
 
 ---
 
-## 4. 统一 `appsim` v2.3 测评集设计与精确题号清单（`curated 34` / `full 106`）
+## 4. 统一 `appsim` 测评集设计与精确题号清单（`curated 34` / `full 106`，当前 APK 基线 `v2.3.1`）
 
 ### 4.1 套件总览与精确算术配平
 
@@ -189,7 +189,7 @@ stateDiagram-v2
 | **`curated`（日常回归）** | **34 题** | **24 题**（10 执行 + 5 QA 三态 + 5 韧性 + 4 对账安全；`18 zh + 6 en`） | **4 题**（精选自 `OL-MA-01`..`OL-MA-06`） | **6 题**（`JD 2 + WeChat 2 + EleMe 1 + TM 1`） | `34/34` |
 | **`full`（全量基准）** | **106 题** | **60 题**（27 执行 + 15 QA 三态 + 9 韧性 + 9 对账安全；`45 zh + 15 en`） | **6 题**（`OL-MA-01`..`OL-MA-06`） | **40 题**（`JD 14 + WeChat 9 + EleMe 10 + TM 7`） | `106/106` |
 
-> `curated` 在原 18 道基础 `OmniLife` 单应用题上晋升 6 道覆盖补齐题（`OL-EX-21`、`OL-EX-24`、`OL-EX-26`、`OL-QA-15`、`OL-RS-06`、`OL-RS-09`），并在 v2.2 新增 4 道跨应用协同回归题（`full` 收齐全部 6 道 `OL-MA-01`..`OL-MA-06` 与伴随 OAuth 宿主 `dev.omnilife.authsim`）；15 道 `OL-QA-*` 题面全部完成零答案泄露审计并采用 Fail-Closed 校验器。
+> `curated` 在原 18 道基础 `OmniLife` 单应用题上晋升 6 道覆盖补齐题（`OL-EX-21`、`OL-EX-24`、`OL-EX-26`、`OL-QA-15`、`OL-RS-06`、`OL-RS-09`），并在 v2.2 首次引入 4 道跨应用协同回归题（`OL-MA-01/02/03/06`；`full` 收齐全部 6 道 `OL-MA-01`..`OL-MA-06` 与伴随 OAuth 宿主 `dev.omnilife.authsim`，当前 APK 基线 `v2.3.1`）；15 道 `OL-QA-*` 题面全部完成零答案泄露审计并采用 Fail-Closed 校验器。
 
 ### 4.2 `curated` 34 题中的单应用 24 题完整清单（叠加 4 跨应用 + 6 上游 Top-4，全部 1-task-1-run）
 
@@ -238,9 +238,9 @@ stateDiagram-v2
    - **`TencentMeeting`（7 题）**：`3, 8, 11, 18`（消歧题面：明确忽略 >24h 异常记录）`, 19, 20, 21` *(彻底剔除坏题 `#5` 与 2 步冒烟 `#4`，100% 真实题号)*
    - **算术校验**：`14 + 9 + 10 + 7 = 40`；`OmniLife 单应用 60 + Upstream 40 = 100`，叠加 4.4 节跨应用协同 `6` 题（`OL-MA-01`..`OL-MA-06`）共计 **`106` 题**。
 
-### 4.4 `v2.2 / v2.3` 跨应用协同扩展：`OL-MA-01`..`OL-MA-06` 与伴随 OAuth 宿主 `dev.omnilife.authsim`
+### 4.4 跨应用协同扩展（`v2.2` 引入，当前基线 `v2.3.1`）：`OL-MA-01`..`OL-MA-06` 与伴随 OAuth 宿主 `dev.omnilife.authsim`
 
-在单应用 `OmniLife-AppSim` 60 题与清洗上游 Top-4 40 题之上，v2.2 新增独立伴随 OAuth 宿主应用 **`dev.omnilife.authsim`** 与 **6 道确定性跨应用协同任务（`OL-MA-01`..`OL-MA-06`）**，将套件扩展至 **`curated 34` / `full 106`（`106/106` 八字段分层预算）**：
+在单应用 `OmniLife-AppSim` 60 题与清洗上游 Top-4 40 题之上，v2.2 首次引入独立伴随 OAuth 宿主应用 **`dev.omnilife.authsim`**（当前 `AuthSim v2.3.1`）与 **6 道确定性跨应用协同任务（`OL-MA-01`..`OL-MA-06`）**，将套件扩展至 **`curated 34` / `full 106`（`106/106` 八字段分层预算）**：
 
 - **端到端验证目标**：检验厂商中立 `AppCatalog` 解析、`ForegroundAppAware` 焦点遥测（`get_foreground_app` / `adb_shell_info`）、scrcpy `DeviceMessage` `get_clipboard`、防拉回守卫（`entry_package` vs 运行期 `foreground_package` 与 `app_transitions`）、4 级动态焦点工具路由与 `involved_apps` 提示词裁剪在真实多 App 跳转中的协同表现。
 - **跨应用遥测字段**：评测运行在 `details.jsonl`、`scores.json` 与 `summary.md` 中同步记录 `appTransitions` 与 `distinctAppsVisited`，确保跨应用跳转轨迹可审计、零静默拉回。
@@ -248,7 +248,7 @@ stateDiagram-v2
 ### 4.5 `evals/suites/appsim/` 接入扩展契约
 
 1. **扩展 `presets.mjs` 的 `defineApp`**：支持完整 `owner/repo` 形式（如 `AnyScreenDive/OmniLife-AppSim`）而不再写死 `Acrab-Agentic-Labs/` 前缀（对既有不带 `/` 的短仓库名保持向下兼容拼接），并统一按 `ADB_PATH || ANYSCREENDIVE_ADB_PATH || ANDROID_ADB_BIN || ADB_BIN` 解析 `adb`（保留 `verify_bridge.py` 旧 `ANDROID_ADB` 兼容回退）。
-2. **新增本地 APK 覆盖能力（`evals/run.mjs` & `apk-manager.mjs`）**：支持 CLI 参数 `--local-apk omnilife=/path/to/app-debug.apk` 及环境变量 `ASD_APPSIM_LOCAL_APK_OMNILIFE`，方便本地 Gradle 现编即测（目标 `OMNILIFE_APK_VERSION=2.2.0`，连同伴随 `dev.omnilife.authsim` 共 6 款默认 APK）。
+2. **新增本地 APK 覆盖能力（`evals/run.mjs` & `apk-manager.mjs`）**：支持 CLI 参数 `--local-apk omnilife=/path/to/app-debug.apk` 及环境变量 `ASD_APPSIM_LOCAL_APK_OMNILIFE`，方便本地 Gradle 现编即测（当前目标 `OMNILIFE_APK_VERSION=2.3.1`，连同伴随 `AuthSim v2.3.1` `dev.omnilife.authsim` 共 6 款默认 APK）。
 3. **黑名单增补与前缀兼容**：将经实证证伪的 12 道上游坏题（`tencentmeeting:5`、`music:33/36`、`eleme:16`、`ctrip:1/27/30`、`gaode:4/11/21`、`rednote:24`、`wechat:2`）补入 `EXCLUDED_BLACKLIST_A`，原低质 App 仍可通过 `--apps` 显式调用但不再进入默认 `curated`/`full` 主榜。
 
 ---
@@ -291,8 +291,8 @@ stateDiagram-v2
 
 ### Phase 1B：`v2.0-MVP` 全 6 模块 + 首批 `curated` 单应用 24 题全绿与基线发布
 1. 补齐 **M1 万象短视频 + M2 搜索商城/SKU + M6 便民缴费 H5 小程序与网络诊断线路切换**，完善 `curated` 其余 8 道 `OmniLife` 题（`OL-EX-01..03`、`OL-QA-03`、`OL-RS-01..03`、`OL-SF-01`）。
-2. 落地 `verify_bridge.py` 上游非 `[-1]` 本地适配器，合入 6 道上游广度题，在 Redroid 11–15（本地与并发集群 `anyscreendive-appsim-base:v2`）跑出首批基线（Golden Sanity Gate 全绿、`repo-lint` 与 `leak-check` 0 告警），并在 `v2.2 / v2.3` 扩展至 **6-APK `curated 34`**。
+2. 落地 `verify_bridge.py` 上游非 `[-1]` 本地适配器，合入 6 道上游广度题，在 Redroid 11–15（本地与并发集群 `anyscreendive-appsim-base:v2`）跑出首批基线（Golden Sanity Gate 全绿、`repo-lint` 与 `leak-check` 0 告警），并在 `v2.2` 首次引入跨应用协同后演进至当前 `v2.3.1` **6-APK `curated 34`**。
 
-### Phase 2：`v2.3-GA` 全量 106 题（6-APK）+ `--seed` 防背题随机化与文档收口
+### Phase 2：`v2.3.1` 全量 106 题（6-APK）+ `--seed` 防背题随机化与文档收口
 1. 扩充 `OmniLife` 至 60 单应用题 + 6 跨应用协同题（含 `FLAG_SECURE` 独立 `inconclusive` 题与 `--seed` 动态随机化开关），全量通过 Golden Sanity Gate。
 2. 合入精确锁定的上游 Top-4 App 40 题，完成 **`full` 106 题（`curated 34 ⊂ full 106`）** 全量压测、五维雷达基线报告，并同步更新 [evaluation-architecture.md](evaluation-architecture.md) 与 [benchmarks.md](benchmarks.md)。

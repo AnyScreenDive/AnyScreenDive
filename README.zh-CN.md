@@ -124,7 +124,7 @@ node core/dist/cli.mjs task run \
   --json
 ```
 
-可通过 `--app <app>` 经 `appCatalog` 解析目标应用标识，并通过 `--host-tools <full|artifacts-only|none>`（默认 `full`）控制评测期 Pi 宿主机工具沙箱权限。
+可通过 `--app <app>` 经 `appCatalog` 解析目标应用标识，并通过 `--host-tools <full|artifacts-only|none>`（`task run` 默认 `full`，`evals/run.mjs` 默认 `artifacts-only`）控制评测期 Pi 宿主机工具沙箱权限。
 
 ## 远程自动 HTTPS
 
@@ -168,6 +168,8 @@ AnyScreenDive 在不向开源核心写入任何特定应用规则的前提下，
 
 ### 1. Web 旗舰：`WebSim`（`websim-admin`：`curated 25 / full 100`）
 
+16 道模拟服务端/静态资源故障题经 `POST`/`DELETE /api/__eval/fault` 注入与清理（由 `GET /api/__eval/state` `faultSummary` 采集命中数，仅 `WS-C03` 标记 `mockTarget: "browser"`）。`curated` 25 题（`14 official + 11 e2e_mechanics`、`18 en + 7 zh`、`18 RO + 7 write`、`pass: 22 / fail: 2 / inconclusive: 1`），`full` 100 题（`80 official + 20 e2e_mechanics`、`65 en + 35 zh`、`71 RO + 29 write`、`pass: 90 / fail: 6 / inconclusive: 4`）。评测运行默认 `--host-tools artifacts-only`（直接执行 `task run` 默认 `full`）。
+
 ```bash
 git clone https://github.com/AnyScreenDive/WebSim.git ~/.cache/anyscreendive-benchmarks/WebSim
 (cd ~/.cache/anyscreendive-benchmarks/WebSim && npm install && npm run build)
@@ -180,9 +182,9 @@ node evals/run.mjs --suite websim-admin --preset curated \
   --device chrome-cdp:<CHROME_DEVICE_ID> --out-dir ./temp_data/eval-runs/websim-curated
 ```
 
-### 2. Mobile 旗舰：`OmniLife-AppSim v2.3`（`appsim`：`curated 34 / full 106`）
+### 2. Mobile 旗舰：`OmniLife-AppSim v2.3.1`（`appsim`：`curated 34 / full 106`）
 
-采用 6-APK 组合（`OmniLife` + 伴随 `dev.omnilife.authsim` OAuth 宿主 + 清洗后的上游 Top-4 AppSim 子集），包含 6 道确定性跨应用协同任务（`OL-MA-01`..`OL-MA-06`）、`106/106` 八字段分层预算与 `appTransitions` / `distinctAppsVisited` 遥测。
+采用 6-APK Redroid 13 组合（`OmniLife-AppSim v2.3.1` `dev.omnilife.app` + 伴随 `AuthSim v2.3.1` `dev.omnilife.authsim` OAuth 宿主 + 清洗后的上游 Top-4 AppSim 子集，`OMNILIFE_APK_VERSION=2.3.1`）：`curated` 34 题（24 单应用 + 4 跨应用 `OL-MA-01/02/03/06` + 6 上游 Top-4；`18 official + 16 e2e_mechanics`；`27 zh + 7 en`；`11 RO + 23 write`；`pass: 30 / fail: 2 / inconclusive: 2`），`full` 106 题（60 单应用 + 6 跨应用 `OL-MA-01..06` + 40 上游 Top-4；`71 official + 35 e2e_mechanics`；`89 zh + 17 en`；`53 RO + 53 write`；`pass: 94 / fail: 8 / inconclusive: 4`），含 `106/106` 八字段分层预算与 `appTransitions` / `distinctAppsVisited` 遥测。
 
 ```bash
 node evals/run.mjs --suite appsim --preset curated \
