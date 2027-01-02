@@ -4,6 +4,7 @@ import { normalizeBrowserUrl } from "./browser-discovery.ts";
 import type { ChromeCdpSession } from "./cdp-session.ts";
 import { DEFAULT_PAGE_TEXT_MAX_CHARS, MAX_PAGE_TEXT_CHARS } from "./dom-helpers.ts";
 import {
+  capString,
   CookieInputSchema,
   HeaderRuleSchema,
   HttpMockRuleSchema,
@@ -71,6 +72,7 @@ const HttpCountArgs = z.object({
   method: z.string().optional(),
   status: z.number().int().optional(),
   mocked: z.boolean().optional(),
+  query: z.record(z.string(), z.string()).optional(),
   minCount: z.number().int().min(0).optional(),
   min_count: z.number().int().min(0).optional(),
 });
@@ -167,7 +169,7 @@ export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
   },
   {
     name: "http_count",
-    description: "Count captured HTTP responses matching urlPattern, method, status, or mocked flag.",
+    description: "Count captured HTTP responses matching urlPattern, method, status, mocked flag, or query parameter subset.",
     params: toJsonSchema(HttpCountArgs),
     timeoutMs: 10_000,
     readOnly: true,
@@ -204,7 +206,7 @@ export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
   },
   {
     name: "page_diagnostics",
-    description: "Return DOM readiness, inflight network requests, HTTP errors, console errors/warnings, recent auto-handled JS dialogs, and mock hit summary.",
+    description: "Return DOM readiness, inflight network requests, HTTP errors, console errors/warnings, recent auto-handled JS dialogs, recent downloads summary, and mock hit summary.",
     params: toJsonSchema(z.object({ sinceMs: z.number().finite().nonnegative().optional() })),
     timeoutMs: 10_000,
     readOnly: true,
@@ -392,12 +394,23 @@ export async function executeChromeTool(
           method,
           status: parsed.data.status,
           mocked: parsed.data.mocked,
+          query: parsed.data.query,
         });
         const ok = matched.length >= minCount;
+        const records: typeof matched = [];
+        let approxBytes = 256 + urlPattern.length + method.length + JSON.stringify(parsed.data.query ?? {}).length;
+        for (let i = matched.length - 1; i >= 0 && records.length < 20; i -= 1) {
+          const rec = { ...matched[i]!, url: capString(matched[i]!.url, 200) };
+          const size = JSON.stringify(rec).length + 1;
+          if (records.length > 0 && approxBytes + size > 3_800) break;
+          records.push(rec);
+          approxBytes += size;
+        }
+        records.reverse();
         return {
           ok,
           summary: `${matched.length} matching HTTP response(s)${ok ? "" : `, expected at least ${minCount}`}`,
-          data: { count: matched.length, minCount, urlPattern, method, records: matched.slice(-20) },
+          data: { count: matched.length, minCount, urlPattern, method, ...(parsed.data.query ? { query: parsed.data.query } : {}), records },
           error: ok ? null : "HTTP_COUNT_BELOW_MINIMUM",
           fatal: false,
         };

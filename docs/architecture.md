@@ -167,17 +167,18 @@ AnyScreenDive/
 │   ├── open-screen-protocol.md         # OSP v1 完整线缆协议与插件清单参考
 │   ├── development-standards.md        # 编码规范、进程治理、Skydive 宪法与验收门禁
 │   ├── engine-evolution-constitution.md# 执行引擎复盘与演进宪法（防打地鼠六条铁律）
-│   ├── evaluation-architecture.md      # 统一评测体系架构与双轨计分规范
-│   ├── benchmarks.md                   # WebArena Shopping Admin + AppSim 新机可部署基准指南
+│   ├── evaluation-architecture.md      # 统一评测体系架构与五维雷达 v2 双轨计分规范
+│   ├── websim-admin-benchmark-rfc.md   # websim-admin 现代双栈 SPA 与五维计分 v2 RFC
+│   ├── benchmarks.md                   # WebSim Admin + AppSim 新机可部署基准指南
 │   ├── plugin-authoring.md             # 第三方设备插件开发实操指南
 │   └── remote-https.md                 # 四级自动 HTTPS、ACME 与远端部署运维指南
 │
 ├── evals/                              # 零编译纯 ESM 统一评测框架（Node 24 标准库）
 │   ├── run.mjs                         # 统一评测 CLI（--suite / --preset / --check-env / --resume）
-│   ├── sdk/                            # 可被外部仓库直接 ESM import 复用的核心测试 SDK 与 .d.ts
+│   ├── sdk/                            # 可被外部仓库直接 ESM import 复用的核心测试 SDK、HAR 录制与五维计分 v2
 │   ├── suites/
-│   │   ├── webarena-shopping-admin/    # Web 主套件：ServiceNow/webarena-verified (curated 18 / full 100)
-│   │   └── appsim/                     # Android 主套件：Acrab-Agentic-Labs/AppSim 黑名单清洗版 (18 / 100)
+│   │   ├── websim-admin/               # Web 主套件：AnyScreenDive/WebSim 双栈 SPA (curated 20 + Golden Sanity Gate)
+│   │   └── appsim/                     # Android/iOS 主套件：Acrab-Agentic-Labs/AppSim 黑名单清洗版 (18 / 100)
 │   └── tests/                          # 纯函数计分、多轮 CLI 状态机与回环 HAR 录制契约单测
 │
 ├── packages/

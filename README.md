@@ -28,7 +28,7 @@ AnyScreenDive treats every interactive screen target—USB Android phones, manag
 - `plugins/` — Official built-in OSP v1 plugins: `usb-android`, `chrome-cdp`, `vnc-remote-desktop`
 - `web/workbench/` — React 19 workbench with `MediaWorker` (`OffscreenCanvas` WebCodecs / JPEG / DirtyRect) and `en` / `zh-CN` UI
 - `skydive/` — Python >=3.12 engine (`upstream/` subtree + `skydive_ext/` + `cases/` + `tests/`)
-- `evals/` — Zero-build ESM evaluation harness (`evals/sdk/` + `webarena-shopping-admin` / `appsim` suites, 2 suites × `curated`/`full` presets; see [docs/evaluation-architecture.md](docs/evaluation-architecture.md))
+- `evals/` — Zero-build ESM evaluation harness (`evals/sdk/` + `websim-admin` / `appsim` suites, 2 suites × `curated`/`full` presets; see [docs/evaluation-architecture.md](docs/evaluation-architecture.md) and [docs/benchmarks.md](docs/benchmarks.md))
 - `skills/anyscreendive/SKILL.md` — CLI automation skill for external AI agents
 - `scripts/` — Static governance, leak checks, CLI-skill sync verification, and end-to-end harness
 

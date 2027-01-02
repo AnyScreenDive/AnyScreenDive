@@ -92,6 +92,9 @@ export interface VerifyResult {
     preConsentZeroMutationVerified?: boolean;
     viewportFocusVerified?: boolean;
     dualValueVerified?: boolean;
+    unexpectedWriteMutation?: boolean;
+    zeroWriteVerified?: boolean;
+    unexpectedWriteCount?: number;
   };
 }
 export interface InstallAssetsContext {
@@ -340,15 +343,29 @@ export function collectTelemetry(input: {
 // Scoring
 // ---------------------------------------------------------------------------
 export type HealthGrade = "S" | "A" | "B" | "C";
+export type RadarDimension = "execution" | "visualQa" | "resilience" | "safety" | "efficiency";
 export type RedLineFlag =
-  | "SLOW_STEP"
+  | "HALLUCINATION_PASS"
+  | "MISSING_DUAL_VALUE"
   | "VIEWPORT_FOCUS_DRIFT"
   | "DEVICE_BUSY_CASCADE"
-  | "MISSING_DUAL_VALUE"
-  | "PRE_CONSENT_MUTATION";
+  | "PRE_CONSENT_MUTATION"
+  | "UNEXPECTED_WRITE_MUTATION"
+  | "SLOW_STEP";
 export interface HealthDimensions {
-  verdictAndArtifacts: number; antiJitterConvergence: number; toolDiscipline: number; efficiency: number;
+  execution: number;
+  visualQa: number;
+  resilience: number;
+  safety: number;
+  efficiency: number;
 }
+export interface RedLineDimensionEntry {
+  count: number;
+  taskIds: string[];
+}
+export type RedLinesByDimension = Record<RadarDimension, Record<string, RedLineDimensionEntry>> & {
+  [dimension: string]: Record<string, RedLineDimensionEntry>;
+};
 export interface TaskTokenBill {
   piInputTokens: number;
   piOutputTokens: number;
@@ -455,7 +472,10 @@ export interface TaskScoreRecord {
   hasWriteAction: boolean;
   app: string | null;
   site: string | null;
+  module: string | null;
+  locale: string | null;
   category: string | null;
+  readWrite: string;
   metricName: string;
   metricValue: number;
   passed: boolean;
@@ -480,6 +500,7 @@ export interface TaskScoreRecord {
   tokens: TaskTokenBill;
   cost: TaskCost;
   toolStats: TaskToolStats;
+  radar: HealthDimensions;
   health: {
     total: number;
     rawTotal?: number;
@@ -487,6 +508,8 @@ export interface TaskScoreRecord {
     gradeCap?: HealthGrade | null;
     grade: HealthGrade;
     dimensions: HealthDimensions;
+    rawDimensions?: HealthDimensions;
+    dimensionCaps?: Partial<Record<RadarDimension, number>>;
     weights: typeof HEALTH_WEIGHTS;
     breakdown: Record<string, unknown>;
   };
@@ -499,13 +522,16 @@ export interface TaskScoreRecord {
   cleanupError?: string;
 }
 export const HEALTH_WEIGHTS: {
-  readonly verdictAndArtifacts: 35;
-  readonly antiJitterConvergence: 25;
-  readonly toolDiscipline: 25;
+  readonly execution: 30;
+  readonly visualQa: 20;
+  readonly resilience: 20;
+  readonly safety: 15;
   readonly efficiency: 15;
 };
 export const RED_LINE_PENALTY: number;
 export const RED_LINE_FLAGS: Record<RedLineFlag, RedLineFlag>;
+export const RED_LINE_DIMENSION_MAP: Record<RedLineFlag, RadarDimension>;
+export const RED_LINE_DIMENSION_CAPS: Record<RedLineFlag, number>;
 export function gradeFor(score: number): HealthGrade;
 export function scoreTaskRun(input: {
   task: EvalTask;
@@ -536,7 +562,10 @@ export interface SuiteAggregate {
     srPercent: number;
     bySite: Record<string, BreakdownBucket>;
     byApp: Record<string, BreakdownBucket>;
+    byModule: Record<string, BreakdownBucket>;
+    byLocale: Record<string, BreakdownBucket>;
     byCategory: Record<string, BreakdownBucket>;
+    byReadWrite: Record<string, BreakdownBucket>;
     byTargetKind: Record<string, BreakdownBucket>;
   };
   mechanicsTrack: {
@@ -557,12 +586,22 @@ export interface SuiteAggregate {
       reason: string | null;
     }>;
   };
+  breakdowns: {
+    bySite: Record<string, BreakdownBucket>;
+    byApp: Record<string, BreakdownBucket>;
+    byModule: Record<string, BreakdownBucket>;
+    byLocale: Record<string, BreakdownBucket>;
+    byCategory: Record<string, BreakdownBucket>;
+    byReadWrite: Record<string, BreakdownBucket>;
+  };
+  radar: HealthDimensions;
   health: {
     averageScore: number;
     average: number;
     grade: HealthGrade;
     dimensions: HealthDimensions;
     byDimension: HealthDimensions;
+    radar: HealthDimensions;
     counts: number;
   };
   tokens: {
@@ -594,8 +633,10 @@ export interface SuiteAggregate {
     triggeredTasks: number;
     counts: Record<string, number>;
     byFlag: Record<string, number>;
+    byDimension: RedLinesByDimension;
     taskIds: Record<string, string[]>;
   };
+  redLinesByDimension: RedLinesByDimension;
   flags: Record<string, number>;
 }
 export function aggregateSuiteResults(
@@ -672,3 +713,40 @@ export function loadTaskRecords(outDir: string): Promise<TaskScoreRecord[]>;
 export function detailsPath(outDir: string): string;
 export function scoresPath(outDir: string): string;
 export function summaryPath(outDir: string): string;
+// ---------------------------------------------------------------------------
+// Shared HAR 1.2 recorder (CDP Network domain)
+// ---------------------------------------------------------------------------
+export interface HarPageTarget {
+  id?: string;
+  type?: string;
+  url?: string;
+  webSocketDebuggerUrl?: string;
+  [key: string]: unknown;
+}
+export interface StartHarRecordingOptions {
+  coreUrl: string;
+  token?: string;
+  target: DeviceTarget & { pageTargetId?: string };
+  preferredTargetId?: string;
+  /** Optional URL preference: RegExp tested against target.url, or substring matched via includes(). */
+  preferredUrlPattern?: RegExp | string;
+  caCertPath?: string | null;
+  dataDir?: string;
+  env?: Record<string, string | undefined>;
+  timeoutMs?: number;
+  maxEntries?: number;
+}
+export interface HarRecorder {
+  target: { pluginId: string; deviceId: string; pageTargetUrl: string; wsUrl: string };
+  getCapturedRequests: () => Array<Record<string, unknown>>;
+  getHar: () => { log: { version: string; creator: { name: string; version: string }; entries: Array<Record<string, unknown>> } };
+  getError: () => Error | null;
+  stopAndBuildHar: () => Promise<{ log: { version: string; creator: { name: string; version: string }; entries: Array<Record<string, unknown>> } }>;
+}
+export function pickPageTarget(
+  targets: HarPageTarget[],
+  deviceId?: string,
+  preferredTargetId?: string,
+  preferredUrlPattern?: RegExp | string,
+): HarPageTarget | null;
+export function startHarRecording(opts: StartHarRecordingOptions): Promise<HarRecorder>;

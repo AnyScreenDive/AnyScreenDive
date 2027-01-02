@@ -46,6 +46,7 @@ import {
   type CachedJpegFrame,
   type StreamEventCallbacks,
 } from "./cdp-stream-ops.ts";
+import { CdpDownloadManager } from "./cdp-downloads.ts";
 import { type CdpCookieInput } from "./cookie-import.ts";
 import { type LocatedElement, type PageTextResult } from "./dom-helpers.ts";
 import {
@@ -151,6 +152,7 @@ export class ChromeCdpSession {
   private cachedScreenshotFrame: CachedJpegFrame | null = null;
   private lastInputAtMs = 0;
   private tabs: ChromeTabInfo[] = [];
+  private readonly downloads: CdpDownloadManager;
   private storageSeedScriptId: string | null = null;
 
   constructor(opts: {
@@ -167,6 +169,7 @@ export class ChromeCdpSession {
     writeRuntime: (runtime: ManagedChromeRuntime | null) => Promise<void>;
   }) {
     this.record = opts.record;
+    this.downloads = new CdpDownloadManager(opts.record.id);
     this.logger = opts.logger;
     this.pluginDataDir = opts.pluginDataDir;
     this.backend = opts.streamBackend ?? "screencast";
@@ -260,6 +263,9 @@ export class ChromeCdpSession {
   get height(): number { return this.viewportHeight; }
   get encodedWidth(): number { return this.streamWidth; }
   get encodedHeight(): number { return this.streamHeight; }
+  get downloadDir(): string | null { return this.downloads.downloadDir; }
+  getDownloads() { return this.downloads.getRecords(); }
+  clearNetworkLog(): void { this.network.clearAll(); this.downloads.clear(); }
   get isReady(): boolean { return this.state.phase === "attached"; }
   get cdpPort(): number { return this.state.phase === "attached" ? this.state.cdpPort : 0; }
   get activeTargetId(): string | null { return this.state.phase === "attached" ? this.state.targetId : null; }
@@ -401,6 +407,7 @@ export class ChromeCdpSession {
       }
       this.wireClientEvents(client, cdpPort, targetId);
       await enableCdpDomains(client);
+      await this.downloads.applyToClient(client);
       await this.syncFetchInterception();
       const list = await listDebuggableTabs(cdpPort, targetId);
       if (list) this.tabs = list;
@@ -421,6 +428,7 @@ export class ChromeCdpSession {
       cdpPort,
       targetId,
       network: this.network,
+      downloads: this.downloads,
       isCurrentClient: () => this.isCurrentClient(client),
       onScreencastFrame: (params) => {
         if (this.state.phase !== "attached" || this.state.client !== client || this.state.screencast !== "running") return;
@@ -903,7 +911,7 @@ export class ChromeCdpSession {
     const attached = this.getAttached();
     if (!attached) throw new Error("CDP client unavailable");
     return {
-      ...(await diagnoseSessionHealth({ client: attached.client, network: this.network, currentUrl: this.currentUrl, generation: this.generation, sinceMs })),
+      ...(await diagnoseSessionHealth({ client: attached.client, network: this.network, downloads: this.downloads, currentUrl: this.currentUrl, generation: this.generation, sinceMs })),
       activeTargetId: attached.targetId,
     };
   }
@@ -918,10 +926,6 @@ export class ChromeCdpSession {
   async clearHttpMocks(): Promise<void> {
     this.network.clearMocks();
     if (this.state.phase === "attached") await this.syncFetchInterception();
-  }
-
-  clearNetworkLog(): void {
-    this.network.clearAll();
   }
 
   async setCookies(cookies: readonly CookieInput[], clear = false) {
@@ -976,13 +980,9 @@ export class ChromeCdpSession {
         if (processToHandle.proc) for (let i = 0; i < 15 && isChildAlive(processToHandle.proc, process.platform); i += 1) await new Promise((r) => setTimeout(r, 100));
       }
       if (stackToDispose) await stackToDispose.disposeAsync().catch(() => {});
-      if (processToHandle && shouldKill) {
-        await this.terminateProcess(processToHandle, 2_000);
-        await this.stopSelkies();
-      }
-      if (!processToHandle || shouldKill) {
-        await this.writeRuntime(null).catch(() => {});
-      }
+      if (processToHandle && shouldKill) { await this.terminateProcess(processToHandle, 2_000); await this.stopSelkies(); }
+      if (!processToHandle || shouldKill) await this.writeRuntime(null).catch(() => {});
+      await this.downloads.cleanup();
     } finally {
       this.state = finishClosed(this.state);
       resolveStop();

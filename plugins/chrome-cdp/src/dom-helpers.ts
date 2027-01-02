@@ -768,9 +768,53 @@ const maxChars=${maxChars}, offset=${offset}, wantControls=${includeControls ? "
 let root=document.body||document.documentElement;
 if(sel){try{root=document.querySelector(sel);}catch{return {error:"INVALID_SELECTOR",selector:sel};}}
 if(!root)return {error:"SELECTOR_NOT_FOUND",selector:sel};
-const raw=root.innerText!==undefined?root.innerText:(root.textContent||"");
-let formFacts={controls:[],truncated:false};
-if(wantControls){try{formFacts=extractPageFormControls(root);}catch{}}
+const MAX_IFRAME_DEPTH = 4;
+const textParts=[];
+const rawControls=[];
+let rawControlsTruncated=false;
+const visitedDocs=new Set();
+if(root.ownerDocument)visitedDocs.add(root.ownerDocument);
+const textOf=(n)=>{const t=n&&n.innerText!==undefined?n.innerText:(n&&n.textContent)||"";return String(t);};
+const isVisibleFrame=(el)=>{
+  try{
+    const win=(el.ownerDocument&&el.ownerDocument.defaultView)||window;
+    const cs=win.getComputedStyle(el);
+    return cs.display!=='none'&&cs.visibility!=='hidden';
+  }catch{return true;}
+};
+const pushNode=(node,depth,isRoot)=>{
+  if(!node||depth>MAX_IFRAME_DEPTH)return;
+  const tag=node.tagName?String(node.tagName).toUpperCase():"";
+  if(tag!=="IFRAME"||!isRoot){
+    const txt=textOf(node);
+    if(txt&&txt.trim())textParts.push(txt);
+    if(wantControls){
+      try{
+        const facts=extractPageFormControls(node);
+        if(facts.controls&&facts.controls.length){
+          for(let i=0;i<facts.controls.length;i+=1)rawControls.push(facts.controls[i]);
+        }
+        if(facts.truncated)rawControlsTruncated=true;
+      }catch{}
+    }
+  }
+  if(depth>=MAX_IFRAME_DEPTH)return;
+  const frames=tag==="IFRAME"?[node]:(node.querySelectorAll?node.querySelectorAll("iframe"):[]);
+  for(let i=0;i<frames.length;i+=1){
+    const fr=frames[i];
+    if(!fr||!isVisibleFrame(fr))continue;
+    if(fr.hasAttribute&&(fr.hasAttribute("inert")||fr.getAttribute("aria-hidden")==="true"))continue;
+    try{
+      const fd=fr.contentDocument;
+      if(!fd||!fd.body||visitedDocs.has(fd))continue;
+      visitedDocs.add(fd);
+      pushNode(fd.body,depth+1,false);
+    }catch{}
+  }
+};
+pushNode(root,0,true);
+const raw=textParts.join("\\n");
+const formFacts={controls:rawControls,truncated:rawControlsTruncated};
 let bounded={controls:[],truncated:false};
 let controlsJsonLen=0;
 if(wantControls&&formFacts.controls.length){

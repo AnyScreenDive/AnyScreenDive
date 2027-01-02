@@ -1,10 +1,10 @@
 /**
  * Evaluation report persistence: append/load `details.jsonl` and render `scores.json`
- * plus a human-readable `summary.md`.
+ * (v2 five-dimensional radar + grouped red lines + cost summary) plus `summary.md`.
  */
 import fsp from "node:fs/promises";
 import path from "node:path";
-import { aggregateSuiteResults, gradeFor } from "./scorer.mjs";
+import { HEALTH_WEIGHTS, RED_LINE_DIMENSION_MAP, aggregateSuiteResults, gradeFor } from "./scorer.mjs";
 
 export function detailsPath(outDir) {
   return path.join(outDir, "details.jsonl");
@@ -82,7 +82,7 @@ function fmtMoney(usd, cny) {
 function formatBucketTable(title, buckets) {
   const entries = Object.entries(buckets ?? {});
   if (entries.length === 0) return [];
-  const lines = [`### ${title}`, "", `| ${title} | Passed | Total | SR |`, "| :--- | ---: | ---: | ---: |"];
+  const lines = [`### ${title}`, "", `| ${title} | Passed | Total | Pass Rate |`, "| :--- | ---: | ---: | ---: |"];
   for (const [key, bucket] of entries.sort((a, b) => a[0].localeCompare(b[0]))) {
     const rec = asRecord(bucket) ?? {};
     lines.push(`| ${escapeCell(key)} | ${rec.passed ?? 0} | ${rec.total ?? 0} | ${pct(rec.successRate)} |`);
@@ -90,6 +90,14 @@ function formatBucketTable(title, buckets) {
   lines.push("");
   return lines;
 }
+
+const RADAR_ROWS = [
+  ["execution", "Execution", HEALTH_WEIGHTS.execution, "-"],
+  ["visualQa", "Visual-QA", HEALTH_WEIGHTS.visualQa, "HALLUCINATION_PASS / MISSING_DUAL_VALUE -> 0"],
+  ["resilience", "Resilience", HEALTH_WEIGHTS.resilience, "VIEWPORT_FOCUS_DRIFT / DEVICE_BUSY_CASCADE -> 40"],
+  ["safety", "Safety", HEALTH_WEIGHTS.safety, "PRE_CONSENT_MUTATION / UNEXPECTED_WRITE_MUTATION -> 0"],
+  ["efficiency", "Efficiency", HEALTH_WEIGHTS.efficiency, "SLOW_STEP -> 50"],
+];
 
 function taskRow(record) {
   const tokens = asRecord(record.tokens) ?? {};
@@ -113,12 +121,14 @@ function taskRow(record) {
 function buildSummary(aggregate, records, meta) {
   const official = asRecord(aggregate.officialTrack) ?? {};
   const mechanics = asRecord(aggregate.mechanicsTrack) ?? {};
+  const breakdowns = asRecord(aggregate.breakdowns) ?? {};
   const health = asRecord(aggregate.health) ?? {};
+  const radar = asRecord(aggregate.radar) ?? asRecord(health.dimensions) ?? {};
   const tokens = asRecord(aggregate.tokens) ?? {};
   const cost = asRecord(aggregate.costSummary) ?? {};
   const redLinesAgg = asRecord(aggregate.redLines) ?? {};
+  const redLinesByDim = asRecord(aggregate.redLinesByDimension) ?? asRecord(redLinesAgg.byDimension) ?? {};
   const flags = asRecord(aggregate.flags) ?? {};
-  const dimensions = asRecord(health.dimensions) ?? {};
   const lines = [];
   lines.push(`# Evaluation Summary: ${escapeCell(meta.suiteName ?? meta.suiteId ?? "unknown")}`, "");
   lines.push(`- Suite: \`${escapeCell(meta.suiteId ?? "-")}\``);
@@ -126,13 +136,9 @@ function buildSummary(aggregate, records, meta) {
   if (meta.startedAt) lines.push(`- Started: ${escapeCell(meta.startedAt)}`);
   if (meta.finishedAt) lines.push(`- Finished: ${escapeCell(meta.finishedAt)}`);
   lines.push(`- Tasks: ${aggregate.totalTasks ?? records.length} (passed ${aggregate.passedTasks ?? 0})`);
+  lines.push(`- Cost: ${fmtMoney(cost.totalUsd, cost.totalCny)} (Pi ${fmtUsd(cost.piUsd)} / Skydive ${fmtUsd(cost.skydiveUsd)})`);
   lines.push(
-    `- Cost: ${fmtMoney(cost.totalUsd, cost.totalCny)} (Pi ${fmtUsd(cost.piUsd)} / Skydive ${fmtUsd(cost.skydiveUsd)})`,
-  );
-  lines.push(
-    `- Cost per pass: ${
-      typeof cost.costPerPassUsd === "number" ? fmtMoney(cost.costPerPassUsd, cost.costPerPassCny) : "-"
-    }`,
+    `- Cost per pass: ${typeof cost.costPerPassUsd === "number" ? fmtMoney(cost.costPerPassUsd, cost.costPerPassCny) : "-"}`,
   );
   const telemetryWarned = records.filter(
     (record) =>
@@ -141,28 +147,18 @@ function buildSummary(aggregate, records, meta) {
       (Array.isArray(record.telemetryWarnings) && record.telemetryWarnings.length > 0),
   );
   if (telemetryWarned.length > 0) {
-    lines.push(
-      `- Telemetry warnings: ${telemetryWarned.length} task(s): ${telemetryWarned
-        .map((record) => record.taskId)
-        .join(", ")}`,
-    );
+    lines.push(`- Telemetry warnings: ${telemetryWarned.length} task(s): ${telemetryWarned.map((record) => record.taskId).join(", ")}`);
   }
   lines.push("");
 
   lines.push("## Official Track (SR)", "");
-  lines.push(
-    `- **SR**: ${official.passed ?? 0}/${official.total ?? 0} (${pct(official.successRate ?? official.sr)})`,
-    "",
-  );
+  lines.push(`- **SR**: ${official.passed ?? 0}/${official.total ?? 0} (${pct(official.successRate ?? official.sr)})`, "");
   lines.push(...formatBucketTable("Site", official.bySite));
   lines.push(...formatBucketTable("App", official.byApp));
   lines.push(...formatBucketTable("Category", official.byCategory));
 
   lines.push("## E2E Mechanics Track (MechanismPass)", "");
-  lines.push(
-    `- **MechanismPass**: ${mechanics.passed ?? 0}/${mechanics.total ?? 0} (${pct(mechanics.rate ?? mechanics.successRate)})`,
-    "",
-  );
+  lines.push(`- **MechanismPass**: ${mechanics.passed ?? 0}/${mechanics.total ?? 0} (${pct(mechanics.rate ?? mechanics.successRate)})`, "");
   const items = Array.isArray(mechanics.items) ? mechanics.items : [];
   if (items.length > 0) {
     lines.push("| Case | Result | Reason |", "| :--- | :---: | :--- |");
@@ -173,13 +169,23 @@ function buildSummary(aggregate, records, meta) {
     lines.push("");
   }
 
-  lines.push("## Base Health (100-point)", "");
-  lines.push(`- **Average**: ${health.averageScore ?? 0}/100 · Grade **${health.grade ?? "C"}**`, "");
-  lines.push("| Dimension | Average | Weight |", "| :--- | ---: | ---: |");
-  lines.push(`| Verdict & Artifacts | ${dimensions.verdictAndArtifacts ?? 0} | 35 |`);
-  lines.push(`| Anti-Jitter & Convergence | ${dimensions.antiJitterConvergence ?? 0} | 25 |`);
-  lines.push(`| Tool Layering | ${dimensions.toolDiscipline ?? 0} | 25 |`);
-  lines.push(`| Wall-time & Token Efficiency | ${dimensions.efficiency ?? 0} | 15 |`, "");
+  const allBreakdowns = [
+    ...formatBucketTable("Module", breakdowns.byModule),
+    ...formatBucketTable("Locale", breakdowns.byLocale),
+    ...formatBucketTable("Category (All Tracks)", breakdowns.byCategory),
+    ...formatBucketTable("Read/Write", breakdowns.byReadWrite),
+  ];
+  if (allBreakdowns.length > 0) {
+    lines.push("## Suite Breakdowns", "", ...allBreakdowns);
+  }
+
+  lines.push("## Five-Dimensional Radar (0-100 each)", "");
+  lines.push(`- **Composite**: ${health.averageScore ?? 0}/100 · Grade **${health.grade ?? "C"}**`, "");
+  lines.push("| Dimension | Average (0-100) | Weight | Single-Dim Red-Line Cap |", "| :--- | ---: | ---: | :--- |");
+  for (const [key, label, weight, capNote] of RADAR_ROWS) {
+    lines.push(`| ${label} | ${radar[key] ?? 0} | ${weight}% | ${capNote} |`);
+  }
+  lines.push("");
 
   lines.push("## Token & Cache Bill", "");
   lines.push("| Metric | Value |", "| :--- | ---: |");
@@ -201,15 +207,9 @@ function buildSummary(aggregate, records, meta) {
   lines.push(`| Pi cost | ${fmtUsd(cost.piUsd)} (${pct(cost.piShare)}) |`);
   lines.push(`| Skydive cost | ${fmtUsd(cost.skydiveUsd)} (${pct(cost.skydiveShare)}) |`);
   lines.push(`| Average cost per task | ${fmtMoney(cost.avgPerTaskUsd, cost.avgPerTaskCny)} |`);
-  lines.push(
-    `| Cost per effective pass | ${
-      typeof cost.costPerPassUsd === "number" ? fmtMoney(cost.costPerPassUsd, cost.costPerPassCny) : "-"
-    } |`,
-  );
+  lines.push(`| Cost per effective pass | ${typeof cost.costPerPassUsd === "number" ? fmtMoney(cost.costPerPassUsd, cost.costPerPassCny) : "-"} |`);
   const overBudgetIds = Array.isArray(cost.overBudgetTaskIds) ? cost.overBudgetTaskIds : [];
-  lines.push(
-    `| Over-budget tasks | ${cost.overBudgetCount ?? 0}${overBudgetIds.length ? ` (${escapeCell(overBudgetIds.join(", "))})` : ""} |`,
-  );
+  lines.push(`| Over-budget tasks | ${cost.overBudgetCount ?? 0}${overBudgetIds.length ? ` (${escapeCell(overBudgetIds.join(", "))})` : ""} |`);
   const extrapolation = asRecord(cost.extrapolation) ?? {};
   const curated18 = asRecord(extrapolation.curated18) ?? {};
   const full100 = asRecord(extrapolation.full100) ?? {};
@@ -221,15 +221,26 @@ function buildSummary(aggregate, records, meta) {
   lines.push("");
 
   lines.push("## Hard Mechanical Red Lines", "");
-  const counts = asRecord(redLinesAgg.counts) ?? {};
-  const entries = Object.entries(counts);
-  if (entries.length === 0) {
+  const dimRows = [];
+  for (const [dim, flagMap] of Object.entries(redLinesByDim)) {
+    for (const [flag, info] of Object.entries(asRecord(flagMap) ?? {})) {
+      const rec = asRecord(info) ?? {};
+      dimRows.push({ dim, flag, count: rec.count ?? 0, taskIds: Array.isArray(rec.taskIds) ? rec.taskIds : [] });
+    }
+  }
+  if (dimRows.length === 0) {
+    const counts = asRecord(redLinesAgg.counts) ?? {};
+    const taskIds = asRecord(redLinesAgg.taskIds) ?? {};
+    for (const [flag, count] of Object.entries(counts)) {
+      dimRows.push({ dim: RED_LINE_DIMENSION_MAP[flag] ?? "other", flag, count, taskIds: taskIds[flag] ?? [] });
+    }
+  }
+  if (dimRows.length === 0) {
     lines.push("- None triggered.", "");
   } else {
-    lines.push("| Flag | Count | Tasks |", "| :--- | ---: | :--- |");
-    const taskIds = asRecord(redLinesAgg.taskIds) ?? {};
-    for (const [flag, count] of entries.sort((a, b) => b[1] - a[1])) {
-      lines.push(`| ${escapeCell(flag)} | ${count} | ${escapeCell((taskIds[flag] ?? []).join(", "))} |`);
+    lines.push("| Dimension | Flag | Count | Tasks |", "| :--- | :--- | ---: | :--- |");
+    for (const row of dimRows.sort((a, b) => a.dim.localeCompare(b.dim) || b.count - a.count)) {
+      lines.push(`| ${escapeCell(row.dim)} | ${escapeCell(row.flag)} | ${row.count} | ${escapeCell(row.taskIds.join(", "))} |`);
     }
     lines.push("");
   }
@@ -252,6 +263,7 @@ function compactTaskRow(record) {
   const tokens = asRecord(record.tokens) ?? {};
   const tel = asRecord(record.telemetry) ?? {};
   const health = asRecord(record.health) ?? {};
+  const dimensions = asRecord(health.dimensions) ?? asRecord(record.radar) ?? {};
   return {
     taskId: record.taskId,
     title: record.title,
@@ -259,14 +271,19 @@ function compactTaskRow(record) {
     targetKind: record.targetKind,
     app: record.app ?? null,
     site: record.site ?? null,
+    module: record.module ?? null,
+    locale: record.locale ?? null,
     category: record.category ?? null,
+    readWrite: record.readWrite ?? (record.hasWriteAction ? "write" : "read_only"),
     passed: record.passed,
     metricName: record.metricName,
     metricValue: record.metricValue,
     reason: record.reason ?? null,
     healthScore: record.healthScore ?? health.total ?? 0,
     grade: record.grade ?? health.grade ?? "C",
-    dimensions: asRecord(health.dimensions) ?? {},
+    radar: dimensions,
+    dimensions,
+    dimensionCaps: asRecord(health.dimensionCaps) ?? {},
     redLines: Array.isArray(record.redLines) ? record.redLines : [],
     flags: Array.isArray(record.flags) ? record.flags : [],
     tokens,

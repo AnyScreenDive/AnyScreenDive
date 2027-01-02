@@ -43,15 +43,31 @@ function targetIdFromWsUrl(rawUrl) {
   }
 }
 
-function pickPageTarget(targets, deviceId, preferredTargetId) {
-  const pages = targets.filter(isPageTarget);
+function matchesUrlPattern(url, pattern) {
+  if (typeof url !== "string" || !url) return false;
+  if (pattern instanceof RegExp) {
+    const flags = pattern.flags.replace(/[gy]/g, "");
+    return new RegExp(pattern.source, flags).test(url);
+  }
+  if (typeof pattern === "string" && pattern.length > 0) return url.includes(pattern);
+  return false;
+}
+
+/**
+ * Selects a recordable page target by priority:
+ * preferredTargetId -> preferredUrlPattern -> deviceId -> first non-about:blank page -> pages[0].
+ */
+export function pickPageTarget(targets, deviceId, preferredTargetId, preferredUrlPattern) {
+  const pages = (Array.isArray(targets) ? targets : []).filter(isPageTarget);
   if (!pages.length) return null;
   if (preferredTargetId) {
     const exact = pages.find((t) => t.id === preferredTargetId);
     if (exact) return exact;
   }
-  const admin = pages.find((t) => typeof t.url === "string" && /\/admin(?:\/|$)/.test(t.url));
-  if (admin) return admin;
+  if (preferredUrlPattern) {
+    const matched = pages.find((t) => matchesUrlPattern(t.url, preferredUrlPattern));
+    if (matched) return matched;
+  }
   const named = pages.find((t) => t.id === deviceId);
   if (named) return named;
   const live = pages.find((t) => typeof t.url === "string" && t.url !== "about:blank");
@@ -157,6 +173,8 @@ export async function startHarRecording({
   coreUrl,
   token,
   target,
+  preferredTargetId,
+  preferredUrlPattern,
   caCertPath,
   dataDir,
   env,
@@ -183,7 +201,12 @@ export async function startHarRecording({
         discoveryErrors.push(`${url} -> HTTP ${res.status}`);
         continue;
       }
-      pageTarget = pickPageTarget(normalizeTargetList(res.body), deviceId, target.pageTargetId);
+      pageTarget = pickPageTarget(
+        normalizeTargetList(res.body),
+        deviceId,
+        preferredTargetId ?? target.pageTargetId,
+        preferredUrlPattern,
+      );
       if (pageTarget) break;
       discoveryErrors.push(`${url} -> no page target`);
     } catch (err) {

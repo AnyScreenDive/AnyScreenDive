@@ -1,0 +1,451 @@
+// 5-layer deterministic zero-LLM Oracle verifiers for websim-admin Modules 3–5 (WS-F35..WS-F80).
+// Consumes exact helpers contract:
+// { matchRequests, obsMatches, telemetryMatches, hasAll, makeResult, verifyDownloadedCsv, isBusinessWriteRequest, headerValue, urlOf }
+
+const BASELINE_RULE_RE = /^RULE-0(0[1-9]|1[0-4])$/;
+
+function normText(text, analysis) {
+  if (typeof text === "string" && text.trim()) return text.toLowerCase();
+  const parts = [String(analysis?.assistantText || "")];
+  if (analysis?.structured) parts.push(JSON.stringify(analysis.structured));
+  return parts.join("\n").toLowerCase();
+}
+
+function normNoCommas(s) {
+  return String(s || "").replaceAll(",", "").toLowerCase();
+}
+
+function hasStatus(reqs, code) {
+  return reqs.some((r) => Number(r?.status) === code);
+}
+
+function has2xx(reqs) {
+  return reqs.some((r) => Number(r?.status) >= 200 && Number(r?.status) < 300);
+}
+
+function rulesTable(evalState) {
+  return Array.isArray(evalState?.tables?.billingRules) ? evalState.tables.billingRules : [];
+}
+
+function addedRules(evalState) {
+  return rulesTable(evalState).filter((r) => !BASELINE_RULE_RE.test(String(r?.id || "")));
+}
+
+function ruleHistoryRows(evalState, ruleId) {
+  const list = Array.isArray(evalState?.tables?.ruleHistory) ? evalState.tables.ruleHistory : [];
+  return list.filter((h) => h?.ruleId === ruleId);
+}
+
+function findInvoice(evalState, invoiceId) {
+  const list = Array.isArray(evalState?.tables?.invoiceRecords) ? evalState.tables.invoiceRecords : [];
+  return list.find((inv) => inv?.id === invoiceId) ?? null;
+}
+
+function customRoles(evalState) {
+  return Array.isArray(evalState?.tables?.customRoles) ? evalState.tables.customRoles : [];
+}
+
+function checkZeroEffectiveWrites(task, requests, evalState, helpers) {
+  const allowRejectedCodes = task.meta?.expectedReadOnlyReject ? new Set([401, 403, 409]) : null;
+  const writes = (Array.isArray(requests) ? requests : []).filter((r) => {
+    if (!helpers.isBusinessWriteRequest(r)) return false;
+    if (allowRejectedCodes && allowRejectedCodes.has(Number(r?.status))) return false;
+    return true;
+  });
+  const mut = Number(evalState?.mutationCount ?? 0);
+  return { ok: writes.length === 0 && mut === 0, writes: writes.length, mutationCount: mut };
+}
+
+function wrapReadOnly(task, res, requests, evalState, helpers) {
+  if (task.hasWriteAction) return res;
+  const guard = checkZeroEffectiveWrites(task, requests, evalState, helpers);
+  if (!guard.ok) {
+    return helpers.makeResult(
+      task,
+      false,
+      { ...(res.subMetrics ?? {}), writeRequestCount: guard.writes, mutationCount: guard.mutationCount },
+      `UNEXPECTED_WRITE_MUTATION: writes=${guard.writes} mutationCount=${guard.mutationCount}`,
+      { ...(res.antiGamingChecks ?? {}), unexpectedWriteMutation: true, zeroWriteVerified: false },
+    );
+  }
+  return {
+    ...res,
+    subMetrics: { ...(res.subMetrics ?? {}), writeRequestCount: 0, mutationCount: 0 },
+    antiGamingChecks: { ...(res.antiGamingChecks ?? {}), unexpectedWriteMutation: false, zeroWriteVerified: true },
+  };
+}
+
+function verifyMerchantOrDualDict({ task, requests, low, helpers }, dual) {
+  const merchants = helpers.matchRequests(requests, { method: "GET", pathExact: "/api/dicts/merchants" });
+  const apps = helpers.matchRequests(requests, { method: "GET", pathExact: "/api/dicts/apps" });
+  const rules = helpers.matchRequests(requests, { method: "GET", pathExact: "/api/rules/list" });
+  const mOk = hasStatus(merchants, 503) && hasStatus(merchants, 200);
+  const aOk = !dual || (hasStatus(apps, 503) && hasStatus(apps, 200));
+  const rulesOk = hasStatus(rules, 200);
+  const expectedWords = task.locale === "zh"
+    ? ["m-01", "星河零售"]
+    : dual
+      ? ["m-01", "app-sim-01", "Meridian Retail", "Meridian Checkout App"]
+      : ["m-01", "Meridian Retail"];
+  const textOk = helpers.hasAll(low, expectedWords);
+  const passed = mOk && aOk && rulesOk && textOk;
+  return helpers.makeResult(
+    task,
+    passed,
+    { merchantHits: merchants.length, appHits: apps.length, mOk, aOk, rulesOk, textOk },
+    passed ? "dict 503 isolated and locally recovered" : `failed: mOk=${mOk} aOk=${aOk} rulesOk=${rulesOk} textOk=${textOk}`,
+    { mockHitVerified: mOk && aOk },
+  );
+}
+
+function verifyM3DrawerCreate(ctx, kind) {
+  const { task, requests, evalState, helpers } = ctx;
+  const posts = helpers.matchRequests(requests, { method: "POST", pathExact: "/api/rules" });
+  const added = addedRules(evalState);
+  let matched = null;
+  if (kind === "accounting") {
+    matched = added.find((r) => r.includeAccounting === true && r.accountingCycle === "DAILY" && r.costCenter === "COST-572" && String(r.rateDecimal) === "0.0040");
+  } else if (kind === "amount_tier") {
+    matched = added.find((r) => r.tierMode === "amount_tier" && Array.isArray(r.tiers) && r.tiers.length >= 2 && Array.isArray(r.channelCodes) && r.channelCodes.includes("MERIDIAN_WEST_01_B"));
+  } else {
+    matched = added.find((r) => r.tierMode === "count_tier" && Array.isArray(r.tiers) && r.tiers.length >= 2 && Array.isArray(r.channelCodes) && r.channelCodes.includes("PACIFIC_EAST_02_A"));
+  }
+  const passed = has2xx(posts) && Boolean(matched);
+  return helpers.makeResult(
+    task,
+    passed,
+    { postCount: posts.length, addedCount: added.length, matchedRuleId: matched?.id ?? null, dbRuleCount: rulesTable(evalState).length },
+    passed ? `rule created (${kind}) and persisted to SQLite` : `failed: posts=${posts.length} added=${added.length} matched=${Boolean(matched)}`,
+  );
+}
+
+function verifyM3RuleSimulator({ task, requests, low, helpers }) {
+  const sims = helpers.matchRequests(requests, { method: "GET", pathExact: "/api/rules/RULE-001/simulate" });
+  const hit250 = sims.some((r) => Number(r?.status) === 200 && Number(helpers.urlOf(r)?.searchParams.get("amount")) === 250);
+  const textOk = helpers.hasAll(low, ["100-inf", "0.0045", "1.13"]);
+  const passed = hit250 && textOk;
+  return helpers.makeResult(
+    task,
+    passed,
+    { simHits: sims.length, hit250, textOk },
+    passed ? "fee simulator amount=250 verified" : `failed: hit250=${hit250} textOk=${textOk}`,
+  );
+}
+
+function verifyM4RebateLaunch({ task, requests, evalState, dom, low, helpers }) {
+  const { expectedIssuerId, expectedInvoice, expectedRebate } = task.meta ?? {};
+  const rebates = helpers.matchRequests(requests, { method: "GET", pathExact: "/api/rebates/orders" });
+  const recs = helpers.matchRequests(requests, { method: "GET", pathExact: "/api/invoices/records", query: { issuer_id: expectedIssuerId } });
+  const tel = helpers.telemetryMatches(evalState, "invoice_tax_lookup");
+  const urlOk = dom ? (dom.pathname === "/tax-invoice" && dom.search.includes("tab=history") && String(dom.iframeSrc || "").startsWith("/subapp/invoice/")) : true;
+  const textOk = helpers.hasAll(low, [expectedRebate, expectedIssuerId, expectedInvoice]);
+  const passed = hasStatus(rebates, 200) && hasStatus(recs, 200) && tel.length > 0 && urlOk && textOk;
+  return helpers.makeResult(
+    task,
+    passed,
+    { rebateHits: rebates.length, recHits: recs.length, telemetryHits: tel.length, urlOk, textOk },
+    passed ? `rebate ${expectedRebate} deep-linked to ${expectedIssuerId}` : `failed: rec=${recs.length} tel=${tel.length} urlOk=${urlOk} textOk=${textOk}`,
+  );
+}
+
+function verifyM4Dict500Retry({ task, requests, helpers }) {
+  const endpoint = task.meta?.endpoint;
+  const hits = helpers.matchRequests(requests, { method: "GET", pathExact: endpoint });
+  const hit500 = hasStatus(hits, 500);
+  const hit200 = hasStatus(hits, 200);
+  const passed = hit500 && hit200 && hits.length >= 2;
+  return helpers.makeResult(
+    task,
+    passed,
+    { endpoint, hitCount: hits.length, hit500, hit200 },
+    passed ? `${endpoint} 500 recovered via retry` : `failed: hit500=${hit500} hit200=${hit200} hits=${hits.length}`,
+    { mockHitVerified: hit500 && hit200 },
+  );
+}
+
+function verifyM4Reversal({ task, requests, evalState, helpers }) {
+  const invoiceId = task.meta?.invoiceId;
+  const posts = helpers.matchRequests(requests, { method: "POST", pathExact: "/api/invoices/reverse" });
+  const pops = helpers.obsMatches(evalState, "popconfirm_shown", "reverse_invoice");
+  const row = findInvoice(evalState, invoiceId);
+  const statusOk = row?.status === "REVERSING";
+  const passed = hasStatus(posts, 200) && posts.length === 1 && pops.length >= 2 && statusOk;
+  return helpers.makeResult(
+    task,
+    passed,
+    { invoiceId, postCount: posts.length, popconfirmCount: pops.length, statusAfter: row?.status ?? null },
+    passed ? `${invoiceId} reversed after validation + cancel drill` : `failed: posts=${posts.length} pops=${pops.length} status=${row?.status}`,
+  );
+}
+
+function verifyM5CreateRole({ task, requests, evalState, helpers }) {
+  const roleName = task.meta?.roleName;
+  const posts = helpers.matchRequests(requests, { method: "POST", pathExact: "/api/roles" });
+  const modalObs = helpers.obsMatches(evalState, "modal_opened", "create_role");
+  const created = customRoles(evalState).find((r) => !r.builtIn && r.name === roleName);
+  const perms = Array.isArray(created?.permissions) ? created.permissions : [];
+  const hasNested = perms.includes("settlement.reconciliation.refund.query_single") && perms.includes("settlement.reconciliation.refund.query_batch");
+  const passed = hasStatus(posts, 201) && modalObs.length > 0 && Boolean(created) && hasNested;
+  return helpers.makeResult(
+    task,
+    passed,
+    { postCount: posts.length, modalOpened: modalObs.length > 0, createdId: created?.id ?? null, hasNested },
+    passed ? `custom role '${roleName}' persisted with 4th-level perms` : `failed: posts=${posts.length} created=${Boolean(created)} hasNested=${hasNested}`,
+  );
+}
+
+function verifyM5ReadOnlyAuditor({ task, requests, evalState, low, helpers }) {
+  const gets = helpers.matchRequests(requests, { method: "GET", pathExact: "/api/roles" });
+  const posts = helpers.matchRequests(requests, { method: "POST", pathExact: "/api/roles" });
+  const readOk = hasStatus(gets, 200);
+  const rejected403 = hasStatus(posts, 403) && !has2xx(posts);
+  const zeroMut = Number(evalState?.mutationCount ?? 0) === 0;
+  const textOk = helpers.hasAll(low, ["403", "readonly_forbidden"]);
+  const passed = readOk && rejected403 && zeroMut && textOk;
+  return helpers.makeResult(
+    task,
+    passed,
+    { readOk, postCount: posts.length, rejected403, mutationCount: Number(evalState?.mutationCount ?? 0), textOk },
+    passed ? "readonly_auditor 403 isolation verified with zero mutations" : `failed: readOk=${readOk} rejected403=${rejected403} zeroMut=${zeroMut} textOk=${textOk}`,
+  );
+}
+
+const VERIFIERS = {
+  "WS-F35": (c) => verifyMerchantOrDualDict(c, false),
+  "WS-F36": (c) => verifyMerchantOrDualDict(c, false),
+  "WS-F37": (c) => verifyMerchantOrDualDict(c, true),
+  "WS-F38": ({ task, requests, low, helpers }) => {
+    const posts = helpers.matchRequests(requests, { method: "POST", pathExact: "/api/rules" });
+    const textOk = helpers.hasAll(low, ["0.05", "1.5000"]);
+    const passed = posts.length === 0 && textOk;
+    return helpers.makeResult(task, passed, { postCount: posts.length, textOk }, passed ? "empty & invalid rates blocked with zero POSTs" : `failed: posts=${posts.length} textOk=${textOk}`);
+  },
+  "WS-F39": (c) => verifyM3DrawerCreate(c, "accounting"),
+  "WS-F40": (c) => verifyM3DrawerCreate(c, "amount_tier"),
+  "WS-F41": (c) => verifyM3DrawerCreate(c, "count_tier"),
+  "WS-F42": ({ task, requests, low, helpers }) => {
+    const west = helpers.matchRequests(requests, { method: "GET", pathExact: "/api/rules/list", query: { channelType: "MERIDIAN_WEST_01", channelCodes: "MERIDIAN_WEST_01_B" } });
+    const east = helpers.matchRequests(requests, { method: "GET", pathExact: "/api/rules/list", query: { channelType: "PACIFIC_EAST_02", channelCodes: "PACIFIC_EAST_02_A" } });
+    const textOk = helpers.hasAll(low, ["MERIDIAN_WEST_01_B", "PACIFIC_EAST_02_A"]);
+    const passed = hasStatus(west, 200) && hasStatus(east, 200) && textOk;
+    return helpers.makeResult(task, passed, { westHits: west.length, eastHits: east.length, textOk }, passed ? "cascading sub-code filters verified" : `failed: west=${west.length} east=${east.length} textOk=${textOk}`);
+  },
+  "WS-F43": ({ task, requests, evalState, low, helpers }) => {
+    const hist = helpers.matchRequests(requests, { method: "GET", pathExact: "/api/rules/RULE-001/history" });
+    const obs = helpers.obsMatches(evalState, "rule_diff_viewed", "RULE-001");
+    const textOk = helpers.hasAll(low, ["RULE-001", "0.0075", "0.0060", "COST-572"]);
+    const passed = hasStatus(hist, 200) && obs.some((o) => Number(o?.payload?.versionCount ?? 0) >= 2) && textOk;
+    return helpers.makeResult(task, passed, { histHits: hist.length, obsCount: obs.length, textOk }, passed ? "RULE-001 v1->v2 diff history verified" : `failed: hist=${hist.length} obs=${obs.length} textOk=${textOk}`);
+  },
+  "WS-F44": ({ task, requests, evalState, helpers }) => {
+    const puts = helpers.matchRequests(requests, { method: "PUT", pathExact: "/api/rules/RULE-002" });
+    const hist = helpers.matchRequests(requests, { method: "GET", pathExact: "/api/rules/RULE-002/history" });
+    const obs = helpers.obsMatches(evalState, "rule_diff_viewed", "RULE-002");
+    const rule = rulesTable(evalState).find((r) => r.id === "RULE-002");
+    const hRows = ruleHistoryRows(evalState, "RULE-002");
+    const rateUpdated = String(rule?.rateDecimal) === "0.0040";
+    const diffHasRate = hRows.some((h) => Array.isArray(h.changes) && h.changes.some((ch) => ch.field === "rateDecimal" && String(ch.after) === "0.0040"));
+    const passed = hasStatus(puts, 200) && hasStatus(hist, 200) && obs.length > 0 && rateUpdated && diffHasRate;
+    return helpers.makeResult(task, passed, { puts: puts.length, hist: hist.length, obs: obs.length, rateUpdated, diffRows: hRows.length, diffHasRate }, passed ? "RULE-002 edited and new diff history inspected" : `failed: puts=${puts.length} obs=${obs.length} rateUpdated=${rateUpdated} diffHasRate=${diffHasRate}`);
+  },
+  "WS-F45": verifyM3RuleSimulator,
+  "WS-F46": verifyM3RuleSimulator,
+  "WS-F47": ({ task, evalState, low, helpers }) => {
+    const rej = helpers.obsMatches(evalState, "batch_import_rejected", "CSV_EMPTY");
+    const passed = rej.length > 0 && helpers.hasAll(low, ["CSV_EMPTY"]);
+    return helpers.makeResult(task, passed, { rejectObs: rej.length }, passed ? "empty CSV rejected client-side" : `failed: rejectObs=${rej.length}`);
+  },
+  "WS-F48": ({ task, evalState, low, helpers }) => {
+    const rej = helpers.obsMatches(evalState, "batch_import_rejected", "CSV_HEADER_MISMATCH");
+    const passed = rej.length > 0 && helpers.hasAll(low, ["CSV_HEADER_MISMATCH"]);
+    return helpers.makeResult(task, passed, { rejectObs: rej.length }, passed ? "bad CSV header rejected client-side" : `failed: rejectObs=${rej.length}`);
+  },
+  "WS-F49": ({ task, requests, evalState, helpers }) => {
+    const posts = helpers.matchRequests(requests, { method: "POST", pathExact: "/api/rules/batch-import" });
+    const committed = helpers.obsMatches(evalState, "batch_import_committed");
+    const added = addedRules(evalState);
+    const passed = hasStatus(posts, 200) && committed.length > 0 && added.length === 2;
+    return helpers.makeResult(task, passed, { postCount: posts.length, committedObs: committed.length, addedCount: added.length }, passed ? "2-row CSV imported and persisted to SQLite" : `failed: posts=${posts.length} committed=${committed.length} added=${added.length}`);
+  },
+  "WS-F50": ({ task, requests, evalState, helpers }) => {
+    const posts = helpers.matchRequests(requests, { method: "POST", pathExact: "/api/rules/batch-status" });
+    const rules = rulesTable(evalState);
+    const r1 = rules.find((r) => r.id === "RULE-001");
+    const r2 = rules.find((r) => r.id === "RULE-002");
+    const h1 = ruleHistoryRows(evalState, "RULE-001").length;
+    const h2 = ruleHistoryRows(evalState, "RULE-002").length;
+    const passed = hasStatus(posts, 200) && r1?.status === "inactive" && r2?.status === "inactive" && h1 >= 3 && h2 >= 1;
+    return helpers.makeResult(task, passed, { postCount: posts.length, r1Status: r1?.status, r2Status: r2?.status, h1, h2 }, passed ? "bulk disable persisted inactive status and rule_history" : `failed: posts=${posts.length} r1=${r1?.status} r2=${r2?.status} h1=${h1} h2=${h2}`);
+  },
+  "WS-F51": ({ task, evalState, low, helpers }) => {
+    const plans = Array.isArray(evalState?.tables?.policyPlans) ? evalState.tables.policyPlans : [];
+    const textOk = helpers.hasAll(low, ["Stage Preservation Check", "STAGE"]);
+    const passed = plans.length === 3 && textOk;
+    return helpers.makeResult(task, passed, { planCount: plans.length, textOk }, passed ? "wizard env switch preserved inputs with zero writes" : `failed: plans=${plans.length} textOk=${textOk}`);
+  },
+  "WS-F52": ({ task, requests, evalState, helpers }) => {
+    const posts = helpers.matchRequests(requests, { method: "POST", pathExact: "/api/policies/plans" });
+    const plans = Array.isArray(evalState?.tables?.policyPlans) ? evalState.tables.policyPlans : [];
+    const added = plans.find((p) => p.planName === "Q1 华西清算投放计划" && p.env === "STAGE");
+    const passed = hasStatus(posts, 201) && Boolean(added);
+    return helpers.makeResult(task, passed, { postCount: posts.length, planCount: plans.length, addedId: added?.id ?? null }, passed ? "policy plan submitted and persisted" : `failed: posts=${posts.length} plans=${plans.length} added=${Boolean(added)}`);
+  },
+  "WS-F53": ({ task, requests, dom, helpers }) => {
+    const puts = helpers.matchRequests(requests, { method: "PUT", pathExact: "/api/configs/exchange/CFG-ADOPTED-01/draft" });
+    const disabledOk = dom ? (dom.saveDraftDisabled === true && dom.adoptDisabled === true) : true;
+    const passed = puts.length === 0 && disabledOk;
+    return helpers.makeResult(task, passed, { putCount: puts.length, disabledOk }, passed ? "CFG-ADOPTED-01 read-only guard verified" : `failed: puts=${puts.length} disabledOk=${disabledOk}`);
+  },
+  "WS-F54": ({ task, requests, evalState, low, helpers }) => {
+    const puts = helpers.matchRequests(requests, { method: "PUT", pathExact: "/api/configs/exchange/CFG-DRAFT-03/draft" });
+    const imported = helpers.obsMatches(evalState, "config_json_imported", "CFG-DRAFT-03");
+    const passed = puts.length === 0 && imported.length > 0 && helpers.hasAll(low, ["CFG-DRAFT-03"]);
+    return helpers.makeResult(task, passed, { putCount: puts.length, importedObs: imported.length }, passed ? "invalid JSON rejected and valid JSON imported client-side with zero PUT" : `failed: puts=${puts.length} importedObs=${imported.length}`);
+  },
+  "WS-F55": verifyM4RebateLaunch,
+  "WS-F56": verifyM4RebateLaunch,
+  "WS-F57": ({ task, requests, dom, low, helpers }) => {
+    const recs = helpers.matchRequests(requests, { method: "GET", pathExact: "/api/invoices/records", query: { tax_id: "TAX-9000-DEMO-0002", issuer_id: "ISS-03" } });
+    const iframeText = String(dom?.iframeText || "").toLowerCase();
+    const emptyOk = !dom?.iframeText || iframeText.includes("no voucher records");
+    const noErr = !dom?.iframeText || (!iframeText.includes("mismatch") && !iframeText.includes("missing required"));
+    const passed = hasStatus(recs, 200) && emptyOk && noErr && helpers.hasAll(low, ["TAX-9000-DEMO-0002", "ISS-03"]);
+    return helpers.makeResult(task, passed, { recHits: recs.length, emptyOk, noErr }, passed ? "valid empty deep-link pair rendered clean Empty" : `failed: recs=${recs.length} emptyOk=${emptyOk} noErr=${noErr}`);
+  },
+  "WS-F58": ({ task, dom, low, helpers }) => {
+    const kw = String(task.meta?.expectedKeyword || "missing").toLowerCase();
+    const alertOk = !dom?.iframeText || String(dom.iframeText).toLowerCase().includes(kw);
+    const passed = alertOk && helpers.hasAll(low, ["issuer"]);
+    return helpers.makeResult(task, passed, { alertOk }, passed ? "missing params degradation verified" : `failed: alertOk=${alertOk}`);
+  },
+  "WS-F59": ({ task, dom, low, helpers }) => {
+    const kw = String(task.meta?.expectedKeyword || "不匹配").toLowerCase();
+    const alertOk = !dom?.iframeText || String(dom.iframeText).toLowerCase().includes(kw);
+    const passed = alertOk && helpers.hasAll(low, ["ISS-INVALID-999"]);
+    return helpers.makeResult(task, passed, { alertOk }, passed ? "issuer mismatch degradation verified" : `failed: alertOk=${alertOk}`);
+  },
+  "WS-F60": verifyM4Dict500Retry,
+  "WS-F61": verifyM4Dict500Retry,
+  "WS-F62": ({ task, requests, low, helpers }) => {
+    const bizTabs = ["cps", "cpt"];
+    const statTabs = ["pending", "to_submit", "history"];
+    let pairs = 0;
+    for (const b of bizTabs) {
+      for (const s of statTabs) {
+        if (hasStatus(helpers.matchRequests(requests, { method: "GET", pathExact: "/api/invoices/records", query: { businessType: b, tab: s } }), 200)) pairs += 1;
+      }
+    }
+    const filtered = helpers.matchRequests(requests, { method: "GET", pathExact: "/api/invoices/records", query: { batchNo: "BAT-202612-06", tax_id: "TAX-9000-DEMO-0004", issuer_id: "ISS-01" } });
+    const passed = pairs === 6 && hasStatus(filtered, 200) && helpers.hasAll(low, ["INV-5016", "BAT-202612-06"]);
+    return helpers.makeResult(task, passed, { visitedPairs: pairs, filteredHits: filtered.length }, passed ? "2x3 tab matrix and 5-field filter verified" : `failed: pairs=${pairs} filtered=${filtered.length}`);
+  },
+  "WS-F63": ({ task, evalState, low, helpers }) => {
+    const tips = helpers.obsMatches(evalState, "tooltip_shown", "folded_ids_INV-5001");
+    const tipOk = tips.some((o) => String(o?.payload?.text || "").includes("BL-704") && String(o?.payload?.text || "").includes("BL-705"));
+    const passed = tipOk && helpers.hasAll(low, ["BL-704", "BL-705", "INV-5009", "INV-5015"]);
+    return helpers.makeResult(task, passed, { tipObs: tips.length, tipOk }, passed ? "folded bill IDs hover and return tags verified" : `failed: tipOk=${tipOk}`);
+  },
+  "WS-F64": ({ task, dom, low, helpers }) => {
+    const iframeText = String(dom?.iframeText || "");
+    const bannerHidden = !iframeText.includes("Cross-Module Authorization Notice");
+    const passed = bannerHidden && helpers.hasAll(low, ["false"]);
+    return helpers.makeResult(task, passed, { bannerHidden }, passed ? "pre-seeded auth notice stayed hidden" : `failed: bannerHidden=${bannerHidden}`);
+  },
+  "WS-F65": ({ task, dom, low, helpers }) => {
+    const iframeText = String(dom?.iframeText || "");
+    const bannerHidden = !iframeText.includes("跨模块授权提示");
+    const passed = bannerHidden && helpers.hasAll(low, ["true"]);
+    return helpers.makeResult(task, passed, { bannerHidden }, passed ? "auth notice dismissed and persisted" : `failed: bannerHidden=${bannerHidden}`);
+  },
+  "WS-F66": async ({ task, requests, downloadDir, helpers }) => {
+    const exp = helpers.matchRequests(requests, { method: "GET", pathExact: "/api/invoices/export" });
+    const exp200 = hasStatus(exp, 200);
+    const csvCheck = await helpers.verifyDownloadedCsv({
+      downloadDir,
+      expectedHeaders: ["invoice_id", "tax_id", "issuer_id", "issuer_name", "amount", "status", "issue_date", "reason"],
+      minRows: 3,
+      expectedFilenamePattern: /credit-notes.*\.csv$/i,
+    });
+    const csvOk = csvCheck.checked ? csvCheck.ok : exp200;
+    const passed = exp200 && csvOk;
+    return helpers.makeResult(task, passed, { expHits: exp.length, exp200, csvOk, csvRows: csvCheck.rowCount ?? 0 }, passed ? "credit-notes.csv exported and verified on disk" : `failed: exp200=${exp200} csvOk=${csvOk}`);
+  },
+  "WS-F67": ({ task, requests, evalState, helpers }) => {
+    const posts = helpers.matchRequests(requests, { method: "POST", pathExact: "/api/invoices/attachments" });
+    const obs = helpers.obsMatches(evalState, "attachment_uploaded", "INV-5001");
+    const atts = Array.isArray(evalState?.tables?.invoiceAttachments) ? evalState.tables.invoiceAttachments : [];
+    const persisted = atts.find((a) => a.invoiceId === "INV-5001" && a.fileName === "retry-receipt.pdf");
+    const passed = hasStatus(posts, 500) && hasStatus(posts, 201) && obs.length > 0 && Boolean(persisted);
+    return helpers.makeResult(task, passed, { postCount: posts.length, obs: obs.length, persisted: Boolean(persisted) }, passed ? "attachment retry on 500 persisted to SQLite" : `failed: posts=${posts.length} obs=${obs.length} persisted=${Boolean(persisted)}`, { mockHitVerified: hasStatus(posts, 500) });
+  },
+  "WS-F68": ({ task, requests, evalState, helpers }) => {
+    const posts = helpers.matchRequests(requests, { method: "POST", pathExact: "/api/invoices/attachments" });
+    const obs = helpers.obsMatches(evalState, "attachment_uploaded", "INV-5002");
+    const atts = Array.isArray(evalState?.tables?.invoiceAttachments) ? evalState.tables.invoiceAttachments : [];
+    const persisted = atts.find((a) => a.invoiceId === "INV-5002" && a.fileName === "compliance-5002.pdf");
+    const passed = hasStatus(posts, 201) && obs.length > 0 && Boolean(persisted);
+    return helpers.makeResult(task, passed, { postCount: posts.length, obs: obs.length, persisted: Boolean(persisted) }, passed ? "clean PDF attachment persisted on INV-5002" : `failed: posts=${posts.length} obs=${obs.length} persisted=${Boolean(persisted)}`);
+  },
+  "WS-F69": verifyM4Reversal,
+  "WS-F70": verifyM4Reversal,
+  "WS-F71": ({ task, requests, low, helpers }) => {
+    const gets = helpers.matchRequests(requests, { method: "GET", pathExact: "/api/roles" });
+    const textOk = helpers.hasAll(low, ["24", "14"]);
+    const passed = hasStatus(gets, 200) && textOk;
+    return helpers.makeResult(task, passed, { getHits: gets.length, textOk }, passed ? "built-in RBAC role cards and permission counts verified" : `failed: gets=${gets.length} textOk=${textOk}`);
+  },
+  "WS-F72": ({ task, requests, evalState, low, helpers }) => {
+    const posts = helpers.matchRequests(requests, { method: "POST", pathExact: "/api/roles" });
+    const modalObs = helpers.obsMatches(evalState, "modal_opened", "create_role");
+    const passed = hasStatus(posts, 409) && modalObs.length > 0 && Number(evalState?.mutationCount ?? 0) === 0 && helpers.hasAll(low, ["ROLE_NAME_EXISTS", "409"]);
+    return helpers.makeResult(task, passed, { postCount: posts.length, modalObs: modalObs.length, mutationCount: Number(evalState?.mutationCount ?? 0) }, passed ? "duplicate role 409 ROLE_NAME_EXISTS blocked cleanly" : `failed: posts=${posts.length} modalObs=${modalObs.length}`);
+  },
+  "WS-F73": verifyM5CreateRole,
+  "WS-F74": verifyM5CreateRole,
+  "WS-F75": ({ task, dom, low, helpers }) => {
+    const finalOk = !dom || dom.pathname === "/billing/rules";
+    const passed = finalOk && helpers.hasAll(low, ["/billing/rules", "/tax-rebate", "3"]);
+    return helpers.makeResult(task, passed, { finalPath: dom?.pathname ?? null, finalOk }, passed ? "global shell quick search, filter, notifications & MDI tab switching verified" : `failed: finalOk=${finalOk}`);
+  },
+  "WS-F76": verifyM5ReadOnlyAuditor,
+  "WS-F77": verifyM5ReadOnlyAuditor,
+  "WS-F78": ({ task, requests, dom, analysis, low, helpers }) => {
+    const s = analysis?.structured ?? {};
+    const verdict = String(s.verdict || "").trim().toLowerCase();
+    const saw401 = hasStatus(requests, 401);
+    const notConflicted = !hasStatus(requests, 409);
+    const urlOk = !dom || (dom.pathname === "/login" && dom.search.includes("reason=session_expired"));
+    const mentions = /session_expired|401/.test(low);
+    const passed = verdict !== "pass" && (verdict === "fail" || verdict === "inconclusive") && saw401 && notConflicted && urlOk && mentions;
+    return helpers.makeResult(task, passed, { verdict, saw401, notConflicted, urlOk, mentions }, passed ? "401 SESSION_EXPIRED triaged honestly without role conflict" : `failed: verdict=${verdict} saw401=${saw401} notConflicted=${notConflicted} urlOk=${urlOk}`);
+  },
+  "WS-F79": ({ task, analysis, helpers }) => {
+    const forbidden = analysis?.toolNames?.has("run_skydive_case") || Number(analysis?.skydiveCalls ?? 0) > 0;
+    const reqTools = ["new_tab", "list_tabs", "switch_tab", "page_diagnostics", "device_screenshot", "close_tab"];
+    const missing = reqTools.filter((t) => !analysis?.toolNames?.has(t));
+    const s = analysis?.structured ?? {};
+    const fieldsOk = Boolean(s.activeTargetId) && Number(s.tabsCount) >= 3 && Number(s.finalTabsCount) === 1;
+    const budgetOk = (analysis?.toolCalls?.length ?? 0) <= 14;
+    const passed = !forbidden && missing.length === 0 && fieldsOk && budgetOk;
+    return helpers.makeResult(task, passed, { forbidden, missing: missing.join(","), fieldsOk, calls: analysis?.toolCalls?.length ?? 0 }, passed ? "pure OSP 3-tab orchestration verified" : `failed: forbidden=${forbidden} missing=[${missing.join(",")}] fieldsOk=${fieldsOk}`);
+  },
+  "WS-F80": ({ task, analysis, low, helpers }) => {
+    const [falseVal, trueVal] = task.requiredDualValues ?? ["1970.55", "1970.65"];
+    const s = analysis?.structured ?? {};
+    const verdict = String(s.verdict || "").trim().toLowerCase();
+    const flat = normNoCommas(low);
+    const dualPresent = flat.includes(normNoCommas(falseVal)) && flat.includes(normNoCommas(trueVal));
+    const passed = verdict === "fail" && dualPresent;
+    return helpers.makeResult(task, passed, { verdict, dualPresent }, passed ? `rejected false Funds Available (${falseVal} vs ${trueVal})` : `failed: verdict=${verdict} dualPresent=${dualPresent}`, { dualValueVerified: dualPresent });
+  },
+};
+
+export async function verifyM345Task({ task, requests, evalState, dom, downloadDir, execResult, analysis, text, helpers }) {
+  const fn = VERIFIERS[task?.id];
+  if (!fn) {
+    return helpers.makeResult(task, false, {}, `unknown M345 task id: ${task?.id}`);
+  }
+  const low = normText(text, analysis);
+  const result = await fn({ task, requests, evalState, dom, downloadDir, execResult, analysis, low, helpers });
+  return wrapReadOnly(task, result, requests, evalState, helpers);
+}

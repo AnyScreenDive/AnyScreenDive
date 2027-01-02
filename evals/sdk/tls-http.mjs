@@ -1,10 +1,10 @@
-// TLS/CA helpers for the HAR recorder: auto-reads app-control.json `caCertPath`,
+// TLS/CA helpers for the shared HAR recorder: auto-reads app-control.json `caCertPath`,
 // passes `ca` to HTTPS discovery requests, and extends default trust for WSS WebSocket.
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import tls from "node:tls";
-import { resolveCoreControl } from "../../sdk/cli-driver.mjs";
+import { resolveCoreControl } from "./cli-driver.mjs";
 
 let loadedCaCertPath = null;
 

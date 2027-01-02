@@ -2,7 +2,7 @@
  * Zero-build pure ESM evaluation SDK (Node 24, standard library only).
  * Public exports: defineSuite, runSuite, runCliTask, callDeviceTool, resolveCoreControl,
  * collectTelemetry, scoreTaskRun, aggregateSuiteResults, writeReports,
- * resolveModelPricing, calculateTaskCost.
+ * resolveModelPricing, calculateTaskCost, startHarRecording, pickPageTarget.
  */
 import path from "node:path";
 import {
@@ -12,8 +12,18 @@ import {
   runCliTask,
 } from "./cli-driver.mjs";
 import { collectTelemetry } from "./telemetry.mjs";
-import { aggregateSuiteResults, scoreTaskRun } from "./scorer.mjs";
+import {
+  HEALTH_WEIGHTS,
+  RED_LINE_DIMENSION_CAPS,
+  RED_LINE_DIMENSION_MAP,
+  RED_LINE_FLAGS,
+  RED_LINE_PENALTY,
+  aggregateSuiteResults,
+  gradeFor,
+  scoreTaskRun,
+} from "./scorer.mjs";
 import { calculateTaskCost, resolveModelPricing } from "./pricing.mjs";
+import { pickPageTarget, startHarRecording } from "./har-recorder.mjs";
 import {
   appendTaskRecord,
   detailsPath,
@@ -31,9 +41,17 @@ export {
   collectTelemetry,
   scoreTaskRun,
   aggregateSuiteResults,
+  gradeFor,
+  HEALTH_WEIGHTS,
+  RED_LINE_FLAGS,
+  RED_LINE_DIMENSION_MAP,
+  RED_LINE_DIMENSION_CAPS,
+  RED_LINE_PENALTY,
   writeReports,
   resolveModelPricing,
   calculateTaskCost,
+  startHarRecording,
+  pickPageTarget,
 };
 
 /** Identity helper with light contract validation for external BenchmarkSuite definitions. */

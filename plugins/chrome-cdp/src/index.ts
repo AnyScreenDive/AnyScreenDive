@@ -80,13 +80,28 @@ export {
   probeLiveManagedChrome,
 } from "./process-safety.ts";
 export {
+  CdpDownloadManager,
+  MAX_DIAGNOSTIC_DOWNLOADS,
+  MAX_DOWNLOAD_RECORDS,
+  resolveDownloadDirTarget,
+  type DownloadDiagnosticSummary,
+  type DownloadRecord,
+  type DownloadState,
+} from "./cdp-downloads.ts";
+export {
   buildFetchPatterns,
   matchHttpMock,
+  MockSequenceStepSchema,
   NetworkResponseLog,
   normalizeMockRules,
   partitionCookiesForCdp,
+  resolveMockPayload,
+  resolveMockStep,
   urlMatchesPattern,
+  urlQueryMatches,
   WebNetworkState,
+  type MockSequenceStep,
+  type ResolvedMockStep,
 } from "./web-network.ts";
 export {
   clampViewportSize,
@@ -116,6 +131,8 @@ export interface ChromeDebugEndpoint {
   readonly cdpPort: number;
   readonly activeTargetId: string | null;
   readonly isScreencasting: boolean;
+  readonly downloadDir?: string | null;
+  readonly downloads?: readonly import("./cdp-downloads.ts").DownloadRecord[];
 }
 
 export interface ChromeCdpPluginOptions {
@@ -603,6 +620,8 @@ export const createPlugin = async (
         cdpPort: session.cdpPort,
         activeTargetId: session.activeTargetId,
         isScreencasting: session.isScreencasting,
+        downloadDir: session.downloadDir,
+        downloads: session.getDownloads(),
       };
     },
   };

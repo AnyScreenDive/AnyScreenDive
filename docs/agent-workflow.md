@@ -14,7 +14,7 @@ AnyScreenDive is an **open-source, plugin-first cross-platform AI screen-automat
    - **Typed host-injected `CoreExtensionHooks`** (`core/src/server/extension-types.ts`, always behind default-deny auth, zero `authProvider` override),
    - **Typed compile-time `WorkbenchExtensionPack`** (`web/workbench/src/extensions/types.ts`, zero dynamic runtime external JS UI plugin loaders),
    - **Zero-build ESM `evals/sdk/`** (`import { defineSuite, runSuite }` for external evaluation suites).
-3. **Model-First general capability, never scenario patchwork**: Evolution moves forward strictly by fixing objective physical/contract bugs (perception, input, observability, telemetry), adding high-leverage cross-platform primitives, and validating on real-world benchmarks (`webarena-shopping-admin` + `appsim`).
+3. **Model-First general capability, never scenario patchwork**: Evolution moves forward strictly by fixing objective physical/contract bugs (perception, input, observability, telemetry), adding high-leverage cross-platform primitives, and validating on real-world benchmarks (`websim-admin` + `appsim`).
 
 ---
 
@@ -24,7 +24,7 @@ When proposing or implementing changes, follow this priority ladder:
 
 1. **Deterministic Physical & Contract Fidelity (Highest Priority)**: Broken eyes (clipped/stale frames, coordinate mismatch), broken hands (missing standard keys, broken `clear_text`, swallowed `/input` errors), or broken feedback loops (lost observations, duplicated ledger, false write-locks, missing CSS theme tokens).
 2. **General Cross-Platform Primitives**: Only add a new tool or primitive when it passes all three criteria in [docs/engine-evolution-constitution.md](engine-evolution-constitution.md) (works across 10+ unfamiliar sites/apps, cannot be done reliably in 1–2 steps with existing primitives, returns objective facts with zero business heuristics).
-3. **Deterministic Benchmark & E2E Hardening**: Keep `evals/` clean-machine reproducible, blacklist-audited, dual-track scored (`SR` / `MechanismPass` isolated from 100-point health & red lines), and free of host-specific scratch paths.
+3. **Deterministic Benchmark & E2E Hardening**: Keep `evals/` clean-machine reproducible, blacklist-audited, dual-track scored (`SR` / `MechanismPass` isolated from the Five-Dimensional Radar v2 & single-dimension red-line caps), validated by the non-LLM Golden Sanity Gate, and free of host-specific scratch paths.
 4. **Prompt & Skill Subtraction**: Never fix a failure by adding app-, site-, control-, or task-specific prompt clauses. Only simplify or remove conflicting generic rules.
 
 ---
