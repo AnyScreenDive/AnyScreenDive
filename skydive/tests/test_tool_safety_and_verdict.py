@@ -542,6 +542,26 @@ def test_remote_toolkit_and_executor_use_observation_frame_screen_size() -> None
             res2 = await ex.call_app_tool("locate_elements", {"text": "Orders"})
             assert res2.ok is True
             assert seen[-1]["screenSize"] == {"width": 1470, "height": 827}
+            # Normalized coord_space (0..1000) aligns RemoteHttpToolkit, CompositeMobileExecutor, and OspDeviceBackend click feedback.
+            dev.coord_space = "normalized"  # type: ignore[attr-defined]
+            res_norm_tk = await tk.call("locate_elements", {"text": "Orders"}, dev)
+            assert seen[-1]["screenSize"] == {"width": 1000, "height": 1000} and res_norm_tk.data["elements"][0]["fx"] == 500
+            ex_norm = CompositeMobileExecutor(dev, toolkit=tk, coord_space="normalized", settle_after_action=False)  # type: ignore[arg-type]
+            res_norm_ex = await ex_norm.call_app_tool("locate_elements", {"text": "Orders"}, frame=obs)
+            assert seen[-1]["screenSize"] == {"width": 1000, "height": 1000} and res_norm_ex.data["elements"][0]["fy"] == 250
+            from skydive_ext.devices._feedback import resolve_dom_element_xy
+            from skydive_ext.devices.osp_device import OspDeviceBackend
+
+            osp_dev = OspDeviceBackend(base_url=base, plugin_id="chrome-cdp", device_id="web-1", platform="web", coord_space="normalized")
+            osp_dev.web_toolkit = tk
+            osp_dev._latest_frame = DeviceFrame(_jpeg_bytes(), 1470, 882, seq=3)
+            try:
+                await osp_dev._inspect_click_target(0.85, 0.338)
+                assert seen[-1]["screenSize"] == {"width": 1000, "height": 1000}
+                assert "@(500,250)" in osp_dev.last_click_feedback and "click(850,338)" in osp_dev.format_recent_click_diagnostics()
+                assert resolve_dom_element_xy({"fx": 1250, "fy": 298}, 0, 0, cw=1000, ch=1000, fw=1470, fh=882, vw=1280, vh=720, rescale_fx=True) == (850, 338)
+            finally:
+                await osp_dev.stop()
         finally:
             await tk.close()
 

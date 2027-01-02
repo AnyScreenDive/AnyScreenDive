@@ -254,10 +254,14 @@ class RemoteHttpToolkit:
 
         url = build_tool_call_url(self.base_url, self.plugin_id, self.device_id, tk.toolkit_id, spec.name)
         frame = device.get_latest_frame() if device is not None else None
-        screen_w = int(frame.width) if frame is not None and frame.width > 0 else 0
-        screen_h = int(frame.height) if frame is not None and frame.height > 0 else 0
+        is_norm = device is not None and str(getattr(device, "coord_space", "") or "").strip().lower() == "normalized"
         if screen_size is not None and int(screen_size[0]) > 0 and int(screen_size[1]) > 0:
             screen_w, screen_h = int(screen_size[0]), int(screen_size[1])
+        elif is_norm:
+            screen_w, screen_h = 1000, 1000
+        else:
+            screen_w = int(frame.width) if frame is not None and frame.width > 0 else 0
+            screen_h = int(frame.height) if frame is not None and frame.height > 0 else 0
         gen = getattr(device, "active_target_generation", None) if device is not None else None
         body: dict[str, Any] = {"args": dict(args or {})}
         if screen_w > 0 and screen_h > 0:

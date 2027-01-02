@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable, Coroutine, Sequence
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -449,11 +449,10 @@ async def _cmd_run(args: argparse.Namespace) -> int:
             if isinstance(device, OspDeviceBackend):
                 device.web_toolkit = toolkit
                 device.set_app_toolkit(toolkit)
-            cur_device_url = str(getattr(device, "current_url", "") or "").strip()
-            if device.platform == "web" and args.direct and eff_nav_url and not has_web_fixtures and cur_device_url == eff_nav_url:
+            if device.platform == "web" and eff_nav_url and not has_web_fixtures and await _try_skip_same_url_prenav(device, eff_nav_url):
                 return eff_nav_url, None
             need_direct_prenav = bool(
-                device.platform == "web" and args.direct and eff_nav_url and not has_web_fixtures and cur_device_url != eff_nav_url and not goal_mentions_url
+                device.platform == "web" and args.direct and eff_nav_url and not has_web_fixtures and not goal_mentions_url
             )
             if eff_backend == "osp" and toolkit is not None and (has_web_fixtures or (device.platform == "web" and (need_direct_prenav or (eff_nav_url and not args.direct)))):
                 from skydive_ext.devices.osp_fixtures import apply_osp_web_fixtures
@@ -765,6 +764,45 @@ async def _cmd_tool(args: argparse.Namespace) -> int:
         return 0 if res.ok else 1
     finally:
         await tk.close()
+
+
+async def _try_skip_same_url_prenav(device: Any, eff_nav_url: str) -> bool:
+    """Return True if web `device` is already at `eff_nav_url` without reloading, ensuring a valid initial frame."""
+    from . import _url_tools
+
+    norm_target = _url_tools.normalize_url_for_compare(eff_nav_url)
+    if not norm_target:
+        return False
+
+    def _read_cur_url() -> str:
+        cur = str(getattr(device, "current_url", "") or "").strip()
+        if not cur and callable(get_fr := getattr(device, "get_latest_frame", None)):
+            latest = get_fr()
+            fmeta = getattr(latest, "meta", None) if latest is not None else None
+            if isinstance(fmeta, Mapping):
+                cur = str(fmeta.get("currentUrl") or fmeta.get("current_url") or "").strip()
+        return cur
+
+    cur_url = _read_cur_url()
+    if not cur_url and callable(diag_fn := getattr(device, "diagnose_page_health", None)):
+        with contextlib.suppress(Exception):
+            diag = await diag_fn(timeout=1.5)
+            if isinstance(diag, Mapping):
+                cur_url = str(diag.get("currentUrl") or diag.get("current_url") or diag.get("url") or "").strip() or _read_cur_url()
+    if not cur_url and callable(cap_fn := getattr(device, "capture_screen_frame", None)):
+        with contextlib.suppress(Exception):
+            await cap_fn(seq=0)
+            cur_url = _read_cur_url()
+    if _url_tools.normalize_url_for_compare(cur_url) != norm_target:
+        return False
+    if (
+        callable(get_fr := getattr(device, "get_latest_frame", None))
+        and get_fr() is None
+        and callable(cap_fn := getattr(device, "capture_screen_frame", None))
+    ):
+        with contextlib.suppress(Exception):
+            await cap_fn(seq=0)
+    return True
 
 
 def _build_parser(ext: SkydiveExtensionPack | None = None) -> argparse.ArgumentParser:

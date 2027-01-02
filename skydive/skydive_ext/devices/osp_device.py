@@ -32,6 +32,7 @@ from skydive_ext.devices._feedback import (
     format_recent_click_diagnostics,
     frame_strictly_after_mono,
     norm_platform,
+    resolve_dom_element_xy,
     wait_initial_web_ready,
 )
 from skydive_ext.devices.h264_decoder import (
@@ -662,13 +663,16 @@ class OspDeviceBackend:
         raw_h = int(fr.height) if fr and getattr(fr, "height", 0) > 0 else (self.capabilities.native_height or 882)
         scale = min(1.0, float(self.max_edge) / float(max(raw_w, raw_h))) if self.max_edge > 0 and max(raw_w, raw_h) > 0 else 1.0
         fw, fh = max(1, round(raw_w * scale)), max(1, round(raw_h * scale))
-        px, py = round(nx * fw), round(ny * fh)
+        is_norm = str(getattr(self, "coord_space", "") or "").strip().lower() == "normalized"
+        cw, ch = (1000, 1000) if is_norm else (fw, fh)
+        px, py, passed_sz = round(nx * cw), round(ny * ch), True
         try:
             async with asyncio.timeout(timeout):
                 args = {"x": nx, "y": ny, "radius": 48, "limit": 6, "coordSpace": "normalized"}
                 try:
-                    res = await self.web_toolkit.call("locate_elements", args, self, screen_size=(fw, fh))
+                    res = await self.web_toolkit.call("locate_elements", args, self, screen_size=(cw, ch))
                 except TypeError:
+                    passed_sz = False
                     res = await self.web_toolkit.call("locate_elements", args, self)
         except Exception:
             return None
@@ -678,17 +682,15 @@ class OspDeviceBackend:
         data_dict = res.data if isinstance(res.data, dict) else {}
         vw = float(data_dict.get("viewportWidth") or self.capabilities.native_width or fw or 1)
         vh = float(data_dict.get("viewportHeight") or self.capabilities.native_height or fh or 1)
-
-        def _frame_xy(item: dict[str, Any], fx_def: int, fy_def: int) -> tuple[int, int]:
-            if isinstance(item.get("nx"), (int, float)) and isinstance(item.get("ny"), (int, float)):
-                return round(float(item["nx"]) * fw), round(float(item["ny"]) * fh)
-            if isinstance(item.get("fx"), (int, float)) and isinstance(item.get("fy"), (int, float)):
-                return int(round(float(item["fx"]))), int(round(float(item["fy"])))
-            if isinstance(item.get("cx"), (int, float)) and isinstance(item.get("cy"), (int, float)) and vw > 0 and vh > 0:
-                return round(float(item["cx"]) * fw / vw), round(float(item["cy"]) * fh / vh)
-            return fx_def, fy_def
-
-        feedback, record = format_dom_element_feedback(els, px, py, _frame_xy, intent=intent)
+        feedback, record = format_dom_element_feedback(
+            els,
+            px,
+            py,
+            lambda item, dx, dy: resolve_dom_element_xy(
+                item, dx, dy, cw=cw, ch=ch, fw=fw, fh=fh, vw=vw, vh=vh, rescale_fx=is_norm and not passed_sz,
+            ),
+            intent=intent,
+        )
         if not feedback or record is None:
             return None
         sig = extract_dom_state_signature(els[0] if isinstance(els[0], dict) else None)

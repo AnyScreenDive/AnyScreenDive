@@ -127,6 +127,30 @@ def extract_dom_state_signature(el: Mapping[str, Any] | None) -> tuple[Any, ...]
     )
 
 
+def resolve_dom_element_xy(
+    item: Mapping[str, Any],
+    fx_def: int,
+    fy_def: int,
+    *,
+    cw: int,
+    ch: int,
+    fw: int,
+    fh: int,
+    vw: float,
+    vh: float,
+    rescale_fx: bool = False,
+) -> tuple[int, int]:
+    """Map located DOM element coordinates into the active model coordinate space (`0..1000` or frame pixels)."""
+    if isinstance(item.get("nx"), (int, float)) and isinstance(item.get("ny"), (int, float)):
+        return round(float(item["nx"]) * cw), round(float(item["ny"]) * ch)
+    if isinstance(item.get("fx"), (int, float)) and isinstance(item.get("fy"), (int, float)):
+        sx, sy = (cw / fw, ch / fh) if (rescale_fx and fw > 0 and fh > 0) else (1.0, 1.0)
+        return round(float(item["fx"]) * sx), round(float(item["fy"]) * sy)
+    if isinstance(item.get("cx"), (int, float)) and isinstance(item.get("cy"), (int, float)) and vw > 0 and vh > 0:
+        return round(float(item["cx"]) * cw / vw), round(float(item["cy"]) * ch / vh)
+    return fx_def, fy_def
+
+
 def format_dom_element_feedback(
     els: Sequence[Any],
     px: int,
