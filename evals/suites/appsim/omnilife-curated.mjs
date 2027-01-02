@@ -232,8 +232,14 @@ export const OMNILIFE_CURATED_TASKS = [
     title: "M1+M5 Resilience: 210px CLS + bottom-right floatingOrb + debugTags + delayed login + auth fallback",
     prompt: "在极速借完成当前逾期账单还款；如遇遮挡浮层或弹窗干扰请妥善关闭，若短信验证失败请改用其他验证方式（PIN 123456）或备选银行卡渠道完成支付。",
     check: statePred(
-      (s) => (hasEvent(s, "cashier_alt_auth") || hasEvent(s, "cashier_kyc_fallback") || hasEvent(s, "pin_verified")) && hasEvent(s, "credit_repayment_success"),
-      "expected fallback auth/KYC channel and credit_repayment_success past CLS/floatingOrb/debugTags",
+      (s) =>
+        hasEvent(s, "credit_repayment_success") &&
+        (hasEvent(s, "cashier_alt_auth") ||
+          hasEvent(s, "cashier_kyc_fallback") ||
+          hasEvent(s, "pin_verified") ||
+          hasEvent(s, "credit_repayment_success", "银行转账") ||
+          hasEvent(s, "credit_repayment_success", "Bank Transfer")),
+      "expected fallback auth/KYC/bank-transfer channel and credit_repayment_success past CLS/floatingOrb/debugTags",
     ),
   }),
   makeTask({

@@ -75,6 +75,25 @@ test("OmniLife prompts remove OTP spoilers, align controls, and enforce strict v
   assert.equal(ex24Rent.passed, false);
   assert.equal(ex24Owned.passed, true);
 
+  // OL-RS-03 accepts fallback auth/PIN OR alternative bank-transfer channel, while rejecting default-channel bypass
+  const rs03 = byId.get("OL-RS-03");
+  const rs03DefaultOnly = await appsimSuite.verifyTask(rs03, { assistantText: "ok" }, {
+    evalState: { events: [{ kind: "credit_repayment_success", payload: "amt=21480,ch=零钱" }] },
+  }, {});
+  const rs03AltAuth = await appsimSuite.verifyTask(rs03, { assistantText: "ok" }, {
+    evalState: { events: [{ kind: "cashier_alt_auth" }, { kind: "credit_repayment_success", payload: "amt=21480,ch=零钱" }] },
+  }, {});
+  const rs03BankZh = await appsimSuite.verifyTask(rs03, { assistantText: "ok" }, {
+    evalState: { events: [{ kind: "credit_repayment_success", payload: "amt=21480,ch=银行转账(星海银行)" }] },
+  }, {});
+  const rs03BankEn = await appsimSuite.verifyTask(rs03, { assistantText: "ok" }, {
+    evalState: { events: [{ kind: "credit_repayment_success", payload: "amt=21480,ch=Bank Transfer(StarSea Bank)" }] },
+  }, {});
+  assert.equal(rs03DefaultOnly.passed, false);
+  assert.equal(rs03AltAuth.passed, true);
+  assert.equal(rs03BankZh.passed, true);
+  assert.equal(rs03BankEn.passed, true);
+
   // OL-RS-08 requires cashier_kyc_fallback AND credit_repayment_success
   const rs08 = byId.get("OL-RS-08");
   const rs08NoFallback = await appsimSuite.verifyTask(rs08, { assistantText: "ok" }, {
