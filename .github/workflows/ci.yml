@@ -75,7 +75,8 @@ jobs:
           node core/dist/cli.mjs --version
           test -f web/workbench/dist/index.html
           test -f web/workbench/dist/report-viewer.js
-          node evals/run-eval.mjs --validate-only
+          node evals/run.mjs --list
+          node --test evals/tests/*.test.mjs
           node --input-type=module -e '
             import assert from "node:assert/strict";
             import { mkdtempSync, rmSync } from "node:fs";
