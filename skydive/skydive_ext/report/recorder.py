@@ -236,6 +236,7 @@ class EventReporter:
         attempted_write_tools: Sequence[str] | None = None,
         report_path: str | None = None,
         stages: Sequence[StageOutcome] | None = None,
+        extra_meta: dict[str, Any] | None = None,
     ) -> Path:
         """Fast synchronous flush invoked by the stdin-EOF watchdog within 5 seconds."""
         plat = platform if platform in ("android", "ios", "harmony", "macos", "desktop", "web") else "desktop"
@@ -321,6 +322,7 @@ class EventReporter:
             total_wall = self.total_wall_sec()
             fk = failure_kind if failure_kind in FAILURE_KINDS else "interrupted"
             meta: dict[str, Any] = {
+                **(extra_meta or {}),
                 "interrupted": True, "fatal_error": reason, "status": "interrupted",
                 "failure_kind": fk, "total_wall_sec": total_wall, "run_started_at_ms": self._process_start_ms,
             }

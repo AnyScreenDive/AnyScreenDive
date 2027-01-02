@@ -525,6 +525,7 @@ export class RfbClient {
     ny: number,
     button: PointerButton = "left",
     signal?: AbortSignal,
+    modifiers: readonly ModifierName[] = [],
   ): Promise<void> {
     return this.enqueueWrite((socket) => {
       const bit = button === "middle" ? 1 << 1 : button === "right" ? 1 << 2 : 1;
@@ -532,7 +533,17 @@ export class RfbClient {
       else if (action === "up") this.buttonMask &= ~bit;
       // Preserve buttonMask on "move" and "hover" so stray hover events never cancel an active drag.
       const { x, y } = this.normToPixel(nx, ny);
-      socket.write(encodePointerEvent(this.buttonMask, x, y));
+      const modSyms = modifiers.map(modifierToKeySym);
+      for (const m of modSyms) socket.write(encodeKeyEvent(true, m));
+      try {
+        socket.write(encodePointerEvent(this.buttonMask, x, y));
+      } finally {
+        for (let i = modSyms.length - 1; i >= 0; i--) {
+          if (!socket.destroyed) {
+            try { socket.write(encodeKeyEvent(false, modSyms[i]!)); } catch {}
+          }
+        }
+      }
     }, signal);
   }
 

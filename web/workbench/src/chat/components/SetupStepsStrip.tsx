@@ -8,9 +8,8 @@ import type { SwiftSetupStep } from "../types";
 export const formatSetupDuration = (ms?: number | null) => formatDurationMs(ms, { padMinutesSec: true });
 
 const FIXED_SETUP: Record<string, () => string> = {
-  switch_swimlane: () => chatPick("Env ready", "泳道就绪"),
-  swimlane: () => chatPick("Env ready", "泳道就绪"),
-  switch_env: () => chatPick("Env ready", "泳道就绪"),
+  switch_env: () => chatPick("Env ready", "环境就绪"),
+  swimlane: () => chatPick("Env ready", "环境就绪"),
   login: () => chatPick("Signed in", "已登录"),
   login_password: () => chatPick("Signed in", "已登录"),
   account_login: () => chatPick("Signed in", "已登录"),
@@ -41,9 +40,8 @@ const FIXED_SETUP: Record<string, () => string> = {
   relaunch_app: () => chatPick("App relaunched", "已重启应用"),
 };
 const RUNNING_SETUP: Record<string, () => string> = {
-  switch_swimlane: () => chatPick("Switching env", "切换泳道"),
-  swimlane: () => chatPick("Switching env", "切换泳道"),
-  switch_env: () => chatPick("Switching env", "切换泳道"),
+  switch_env: () => chatPick("Switching env", "切换环境"),
+  swimlane: () => chatPick("Switching env", "切换环境"),
   login: () => chatPick("Signing in", "登录账号"),
   login_password: () => chatPick("Signing in", "登录账号"),
   account_login: () => chatPick("Signing in", "登录账号"),
@@ -95,9 +93,9 @@ function compactStepToken(step: SwiftSetupStep): string | null {
   }
   if (isIosAlertTool(tool)) return chatPick("Alert dismissed", "已清弹窗");
   if (step.status === "info") return label || null;
-  if (tool === "switch_swimlane" || tool === "swimlane" || tool === "switch_env") {
-    const t = label.match(/^(?:切换(?:线上|环境泳道|泳道)?[\s:：]*)(.+)$/)?.[1]?.trim();
-    return t && !/^(?:环境)?泳道$/.test(t) ? t : !label || /^(?:切换)?(?:环境)?泳道$/.test(label) ? chatPick("Env ready", "泳道就绪") : label;
+  if (tool === "switch_env" || tool === "swimlane") {
+    const t = label.match(/^(?:切换(?:线上|目标环境|环境)?[\s:：]*)(.+)$/)?.[1]?.trim();
+    return t && !/^(?:目标)?环境$/.test(t) ? t : !label || /^(?:切换)?(?:目标)?环境$/.test(label) ? chatPick("Env ready", "环境就绪") : label;
   }
   return FIXED_SETUP[tool]?.() ?? (label || null);
 }

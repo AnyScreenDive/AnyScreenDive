@@ -11,21 +11,31 @@ import {
   abortableDelay,
   applyChromeViewport,
   applyCookiesViaCdp,
+  bindCdpClientEvents,
   buildPageDiagnosticsPayload,
-  executeMappedCdpInput,
+  decodeScreencastPayload,
+  handleFetchRequestPaused,
   isScreenshotDimensionMatch,
+  listDebuggableTabs,
+  nonEmptyStr,
+  probePopupVisible,
   readViewportScrollOffset,
   runCdpCaptureScreenshot,
   runCdpLocateElements,
   runCdpNavigate,
   SCREENSHOT_ROUNDING_TOLERANCE_PX,
+  upsertTab,
+  type ChromeTabInfo,
 } from "./cdp-targets.ts";
+import { executeMappedCdpInput, type SessionClipboardBuffer } from "./cdp-input.ts";
 import { type CdpDownloadManager } from "./cdp-downloads.ts";
 import { importCookiesInBatches, type CdpCookieInput } from "./cookie-import.ts";
 import { buildPageStateJs, type LocatedElement, type PageStateSnapshot } from "./dom-helpers.ts";
 import { mapDeviceInputToCdp, type LocateCoordSpace } from "./input-map.ts";
 import { matchesViewportAspect } from "./jpeg-size.ts";
 import { withCdpTimeout } from "./process-safety.ts";
+import { resizeSelkiesCompositor } from "./selkies-lifecycle.ts";
+import type { SelkiesWaylandHandle } from "./selkies-session.ts";
 import type { CookieInput, WebNetworkState } from "./web-network.ts";
 
 export interface StreamEventCallbacks {
@@ -264,6 +274,7 @@ export async function dispatchSessionInputBatch(opts: {
   readonly getViewport: () => { readonly width: number; readonly height: number };
   readonly onResize: (width: number, height: number) => Promise<void>;
   readonly onInputApplied: () => void;
+  readonly clipboard?: SessionClipboardBuffer;
 }): Promise<DeviceInputResponse> {
   let guardGen =
     opts.expectedGeneration !== undefined && opts.expectedGeneration >= 1 ? opts.expectedGeneration : undefined;
@@ -303,6 +314,7 @@ export async function dispatchSessionInputBatch(opts: {
       opts.signal,
       opts.onResize,
       (info) => { scrollFeedbackInfo = info; },
+      opts.clipboard,
     );
     if (applied) {
       const nextGen = opts.getGeneration();
@@ -317,7 +329,7 @@ export async function dispatchSessionInputBatch(opts: {
     ok: true,
     generation: parseGenerationId(opts.getGeneration()),
     ...(lastScrollFeedback ? { scrollFeedback: lastScrollFeedback.feedback, scrollMoved: lastScrollFeedback.moved } : {}),
-  } as DeviceInputResponse;
+  };
 }
 
 export async function navigateSessionTarget(opts: {
@@ -494,6 +506,136 @@ export async function restartScreencastAfterResize(opts: {
       sub.onError?.(1011, msg);
     } catch {}
   }
+}
+
+export function bindSessionClientEvents(opts: {
+  readonly client: CdpClient;
+  readonly cdpPort: number;
+  readonly targetId: string;
+  readonly network: WebNetworkState;
+  readonly downloads: CdpDownloadManager;
+  readonly popupProbing: Set<string>;
+  readonly signal: AbortSignal;
+  readonly isCurrentClient: () => boolean;
+  readonly isScreencastRunning: () => boolean;
+  readonly hasSubscribers: () => boolean;
+  readonly getActiveTargetId: () => string | null;
+  readonly getLastInputAtMs: () => number;
+  readonly isAttached: () => boolean;
+  readonly onScreencastPayload: (decoded: NonNullable<ReturnType<typeof decodeScreencastPayload>>) => void;
+  readonly getViewport: () => { readonly width: number; readonly height: number };
+  readonly onNavigated: (url: string, clearInflight: boolean) => void;
+  readonly updateTabs: (updater: (tabs: ChromeTabInfo[]) => ChromeTabInfo[]) => void;
+  readonly onAutoSwitchTab: (targetId: string) => Promise<unknown>;
+  readonly onRecoverTarget: (cdpPort: number, deadTargetId: string) => void;
+}): void {
+  bindCdpClientEvents({
+    client: opts.client,
+    cdpPort: opts.cdpPort,
+    targetId: opts.targetId,
+    network: opts.network,
+    downloads: opts.downloads,
+    isCurrentClient: opts.isCurrentClient,
+    onScreencastFrame: (params) => {
+      if (!opts.isCurrentClient() || !opts.isScreencastRunning()) return;
+      if (typeof params.sessionId === "number") void opts.client.Page.screencastFrameAck({ sessionId: params.sessionId }).catch(() => {});
+      if (!opts.hasSubscribers()) return;
+      const vp = opts.getViewport();
+      const decoded = decodeScreencastPayload(params, vp.width, vp.height);
+      if (decoded?.dims) opts.onScreencastPayload(decoded);
+    },
+    onNavigated: opts.onNavigated,
+    onFetchPaused: (params) => {
+      void handleFetchRequestPaused({ client: opts.client, params, network: opts.network, isCurrentClient: opts.isCurrentClient, signal: opts.signal });
+    },
+    onTargetUpsert: (info, tid, url) => {
+      const openerId = nonEmptyStr(info.openerId);
+      opts.updateTabs((tabs) => upsertTab(tabs, {
+        targetId: tid, url, title: String(info.title ?? ""), active: tid === opts.getActiveTargetId(),
+        ...(openerId ? { openerId } : {}),
+      }));
+      const active = opts.getActiveTargetId();
+      const lastInputAtMs = opts.getLastInputAtMs();
+      if (!active || tid === active || opts.popupProbing.has(tid) || openerId !== active) return;
+      if (lastInputAtMs <= 0 || Date.now() - lastInputAtMs > 5_000) return;
+      opts.popupProbing.add(tid);
+      void (async () => {
+        try {
+          if ((await probePopupVisible(opts.cdpPort, tid)) && opts.getActiveTargetId() !== tid && opts.isAttached()) {
+            await opts.onAutoSwitchTab(tid);
+          }
+        } catch {
+        } finally {
+          opts.popupProbing.delete(tid);
+        }
+      })();
+    },
+    onTargetDestroyed: (tid) => {
+      opts.updateTabs((tabs) => tabs.filter((t) => t.targetId !== tid));
+      if (tid === opts.targetId && opts.isCurrentClient()) opts.onRecoverTarget(opts.cdpPort, tid);
+    },
+    onTargetLost: () => { opts.onRecoverTarget(opts.cdpPort, opts.targetId); },
+  });
+}
+
+export async function recoverSessionToSurvivingTarget(opts: {
+  readonly cdpPort: number;
+  readonly deadTargetId: string;
+  readonly attachNext: (targetId: string, url: string) => Promise<void>;
+  readonly cleanupEmptyBrowser: () => Promise<void>;
+}): Promise<void> {
+  const list = await listDebuggableTabs(opts.cdpPort, null);
+  const next = list?.find((t) => t.targetId !== opts.deadTargetId);
+  if (next) {
+    await opts.attachNext(next.targetId, next.url).catch(() => {});
+    return;
+  }
+  await opts.cleanupEmptyBrowser();
+}
+
+export async function performSessionResize(opts: {
+  readonly deviceId: string;
+  readonly client: CdpClient;
+  readonly width: number;
+  readonly height: number;
+  readonly deviceScaleFactor: number;
+  readonly backend: "selkies" | "screencast";
+  readonly selkies: SelkiesWaylandHandle | null;
+  readonly hasControlViewer: boolean;
+  readonly hasMediaViewer: boolean;
+  readonly isSelkiesPumpRunning: boolean;
+  readonly generation: number;
+  readonly signal: AbortSignal;
+  readonly logger: { info(m: string): void; error(m: string): void };
+  readonly isCurrentClient: () => boolean;
+  readonly broadcastJson: (ev: Record<string, unknown>) => void;
+}): Promise<{ width: number; height: number } | null> {
+  let forceDeviceMetrics = false;
+  if (opts.backend === "selkies" && opts.selkies) {
+    if (opts.hasControlViewer) opts.broadcastJson({ type: "live_view_resize", width: opts.width, height: opts.height });
+    try {
+      const res = await resizeSelkiesCompositor({
+        deviceId: opts.deviceId,
+        selkies: opts.selkies,
+        width: opts.width,
+        height: opts.height,
+        hasControlViewer: opts.hasControlViewer,
+        hasMediaViewer: opts.hasMediaViewer || opts.isSelkiesPumpRunning,
+        confirmCompositorSize: (w, h) => probeWaylandScreenMatches(opts.client, w, h),
+        generation: opts.generation,
+        signal: opts.signal,
+        logger: opts.logger,
+      });
+      if (res === "aborted" || !opts.isCurrentClient()) return null;
+    } catch (err) {
+      if (opts.hasControlViewer || opts.signal.aborted) throw err;
+      opts.logger.info(`Selkies compositor resize failed without control viewer for ${opts.deviceId}; falling back to CDP viewport metrics`);
+      forceDeviceMetrics = true;
+    }
+  }
+  await applyChromeViewport(opts.client, opts.width, opts.height, opts.deviceScaleFactor, opts.backend === "selkies" && !forceDeviceMetrics);
+  if (!opts.isCurrentClient()) return null;
+  return { width: opts.width, height: opts.height };
 }
 
 export function createSessionStreamSubscription(opts: {

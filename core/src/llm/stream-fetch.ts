@@ -7,7 +7,7 @@ export interface SessionFetchOptions {
   headersTimeoutMs?: number;
   bodyTimeoutMs?: number;
   connectTimeoutMs?: number;
-  env?: NodeJS.ProcessEnv;
+  env?: Readonly<Record<string, string | undefined>>;
 }
 
 export interface SessionFetchHandle {
@@ -33,7 +33,7 @@ export function createSessionFetch(opts: SessionFetchOptions = {}): SessionFetch
   const httpsProxy = env.HTTPS_PROXY ?? env.https_proxy ?? "";
   const remoteTimeouts = {
     connectTimeout: opts.connectTimeoutMs ?? 15_000,
-    headersTimeout: opts.headersTimeoutMs ?? 30_000,
+    headersTimeout: opts.headersTimeoutMs ?? 60_000,
     bodyTimeout: opts.bodyTimeoutMs ?? 60_000,
   };
   const remoteAgent: Dispatcher =

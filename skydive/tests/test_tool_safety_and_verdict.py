@@ -624,9 +624,25 @@ def test_write_action_latch_respects_write_action_and_executes_only() -> None:
         srv.server_close()
 
 
-def test_mobile_page_changed_uses_local_patch_diff_alongside_full_screen() -> None:
+def _make_jpg(img: Image.Image, quality: int = 70) -> bytes:
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=quality)
+    return buf.getvalue()
+
+
+def _make_rt(platform: str, *, prior: tuple[int, int] | None = None, scroll_moved: bool | None = None) -> Any:
     from types import SimpleNamespace
 
+    from skydive_ext.engine.runtime_hooks import ExtSkyDiveRuntime
+
+    rt = ExtSkyDiveRuntime.__new__(ExtSkyDiveRuntime)
+    rt.platform = platform
+    rt._stage_last_action_point = prior
+    rt.executor = SimpleNamespace(last_action_is_video_feed=False, device=SimpleNamespace(last_input_state_changed=False, last_scroll_moved=scroll_moved))
+    return rt
+
+
+def test_mobile_page_changed_uses_local_patch_diff_alongside_full_screen() -> None:
     from PIL import ImageDraw
     from skydive_agent.types import ActionResult
 
@@ -635,12 +651,6 @@ def test_mobile_page_changed_uses_local_patch_diff_alongside_full_screen() -> No
         extract_action_point,
         visual_diff_ratio,
     )
-    from skydive_ext.engine.runtime_hooks import ExtSkyDiveRuntime
-
-    def _jpeg(img: Image.Image) -> bytes:
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=70)
-        return buf.getvalue()
 
     base = Image.new("RGB", (662, 1470), (245, 245, 245))
     draw = ImageDraw.Draw(base)
@@ -648,24 +658,17 @@ def test_mobile_page_changed_uses_local_patch_diff_alongside_full_screen() -> No
         draw.rectangle((50, y, 600, y + 30), fill=(40, 40, 40))
     changed = base.copy()
     ImageDraw.Draw(changed).rectangle((520, 810, 548, 838), fill=(220, 30, 30))
-    prev_jpg, curr_jpg = _jpeg(base), _jpeg(changed)
+    prev_jpg, curr_jpg = _make_jpg(base), _make_jpg(changed)
     assert visual_diff_ratio(prev_jpg, curr_jpg) < 0.15
-
     cmd = ActionCommand(verb="click", args={"x": 610, "y": 820}, raw="click 610 820")
     res = ActionResult(command=cmd, ok=True)
-    point = extract_action_point([res], verbs=frozenset({"click", "tap", "long_press", "type"}), include_drag_endpoint=True)
-    assert point == ((610, 820), 48)
+    assert extract_action_point([res], verbs=frozenset({"click", "tap", "long_press", "type"}), include_drag_endpoint=True) == ((610, 820), 48)
     assessment = assess_page_change(prev_jpg, curr_jpg, (610, 820), full_threshold=0.15, local_threshold=0.004, radius=80)
     assert assessment.changed is True and assessment.visual_diff_ratio < 0.15 and assessment.local_diff_ratio >= 0.004
-
-    rt = ExtSkyDiveRuntime.__new__(ExtSkyDiveRuntime)
-    rt.platform = "android"
-    rt.executor = SimpleNamespace(last_action_is_video_feed=False)
+    rt = _make_rt("android")
     assert rt._compute_page_changed(prev_jpg, curr_jpg, [res]) is True
     assert rt._compute_page_changed(prev_jpg, prev_jpg, [res]) is False
-    empty_click = ActionResult(command=ActionCommand(verb="click", args={"x": 10, "y": 10}, raw="click 10 10"), ok=True)
-    assert rt._compute_page_changed(prev_jpg, curr_jpg, [empty_click]) is False
-
+    assert rt._compute_page_changed(prev_jpg, curr_jpg, [ActionResult(command=ActionCommand(verb="click", args={"x": 10, "y": 10}, raw="click 10 10"), ok=True)]) is False
     drag = ActionResult(command=ActionCommand(verb="drag", args={"x": 10, "y": 10, "x2": 610, "y2": 820}, raw="drag"), ok=True)
     assert extract_action_point([drag], verbs=frozenset({"click"}), include_drag_endpoint=True) == ((610, 820), 48)
     typed = ActionResult(command=ActionCommand(verb="type", args={"x": 610, "y": 820, "text": "3"}, raw="type 3"), ok=True)
@@ -673,18 +676,10 @@ def test_mobile_page_changed_uses_local_patch_diff_alongside_full_screen() -> No
 
 
 def test_mobile_page_changed_handles_small_digits_text_input_and_no_anchor() -> None:
-    from types import SimpleNamespace
-
     from PIL import ImageDraw
     from skydive_agent.types import ActionResult
 
     from skydive_ext.engine._runtime_alerts import extract_action_point, visual_diff_ratio
-    from skydive_ext.engine.runtime_hooks import ExtSkyDiveRuntime
-
-    def _jpeg(img: Image.Image) -> bytes:
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=70)
-        return buf.getvalue()
 
     base = Image.new("RGB", (662, 1470), (245, 245, 245))
     draw = ImageDraw.Draw(base)
@@ -692,38 +687,29 @@ def test_mobile_page_changed_handles_small_digits_text_input_and_no_anchor() -> 
         draw.rectangle((50, y, 600, y + 30), fill=(40, 40, 40))
     small_change = base.copy()
     ImageDraw.Draw(small_change).rectangle((610, 820, 617, 827), fill=(20, 20, 20))
-    prev_jpg, small_jpg = _jpeg(base), _jpeg(small_change)
+    prev_jpg, small_jpg = _make_jpg(base), _make_jpg(small_change)
     assert visual_diff_ratio(prev_jpg, small_jpg) < 0.004
-
-    def _runtime() -> Any:
-        rt = ExtSkyDiveRuntime.__new__(ExtSkyDiveRuntime)
-        rt.platform = "android"
-        rt.executor = SimpleNamespace(last_action_is_video_feed=False)
-        return rt
-
     click = ActionResult(command=ActionCommand(verb="click", args={"x": 610, "y": 820}, raw="click 610 820"), ok=True)
     typed = ActionResult(command=ActionCommand(verb="type", args={"text": "2"}, raw="type 2"), ok=True)
     input_text = ActionResult(command=ActionCommand(verb="input_text", args={"text": "2"}, raw="input_text 2"), ok=True)
     assert extract_action_point([typed], verbs=frozenset({"click", "type"}), prior_point=(610, 820)) == ((610, 820), 48)
     assert extract_action_point([input_text], verbs=frozenset({"input_text"}), prior_point=(250, 180)) == ((250, 180), 48)
     assert extract_action_point([typed], verbs=frozenset({"click", "type"})) is None
-
-    rt_digit = _runtime()
-    assert rt_digit._compute_page_changed(prev_jpg, small_jpg, [click]) is True
-    rt_text = _runtime()
+    assert _make_rt("android")._compute_page_changed(prev_jpg, small_jpg, [click]) is True
+    rt_text = _make_rt("android")
     assert rt_text._compute_page_changed(prev_jpg, small_jpg, [click]) is True
     assert rt_text._compute_page_changed(prev_jpg, small_jpg, [typed]) is True
     assert rt_text._compute_page_changed(prev_jpg, small_jpg, [input_text]) is True
-
     moderate_change = base.copy()
     ImageDraw.Draw(moderate_change).rectangle((100, 100, 299, 179), fill=(220, 30, 30))
-    moderate_jpg = _jpeg(moderate_change)
-    full_ratio = visual_diff_ratio(prev_jpg, moderate_jpg)
-    assert 0.004 <= full_ratio < 0.15
+    moderate_jpg = _make_jpg(moderate_change)
+    assert 0.004 <= visual_diff_ratio(prev_jpg, moderate_jpg) < 0.15
     press = ActionResult(command=ActionCommand(verb="press", args={"keys": ["select_all"]}, raw="press select_all"), ok=True)
-    rt_no_anchor = _runtime()
+    rt_no_anchor = _make_rt("android")
     assert rt_no_anchor._compute_page_changed(prev_jpg, moderate_jpg, [press]) is True
     assert rt_no_anchor._compute_page_changed(prev_jpg, prev_jpg, [press]) is False
+    scroll = ActionResult(command=ActionCommand(verb="scroll", args={"x": 100, "y": 200, "dx": 0, "dy": 400}, raw="scroll"), ok=True)
+    assert _make_rt("web", scroll_moved=False)._compute_page_changed(prev_jpg, moderate_jpg, [scroll]) is False
 
 
 def test_composite_executor_tracks_gui_writes_and_write_action_tools() -> None:
@@ -815,20 +801,29 @@ def test_composite_executor_tracks_gui_writes_and_write_action_tools() -> None:
     assert asyncio.run(ex_write.execute(ActionCommand(verb="click", args={"x": 10, "y": 10}, raw="click 10 10"), frame)).ok
     assert ex_write.has_write_action is True and ex_write.attempted_write_tools == ["click"]
 
+    taps_unk: list[int] = []
+
+    class _UnkDev(_Dev):
+        async def tap(self, nx: float, ny: float, hold_ms: int = 80) -> ControlResult:
+            del nx, ny, hold_ms
+            taps_unk.append(1)
+            return ControlResult(False, "PLUGIN_TIMEOUT", raw={"outcomeUnknown": True})
+
+    ex_unk = CompositeMobileExecutor(_UnkDev(), settle_after_action=False)  # type: ignore[arg-type]
+    r_dbl = asyncio.run(ex_unk.execute(ActionCommand(verb="double_click", args={"x": 10, "y": 10}, raw="double_click 10 10"), frame))
+    assert r_dbl.ok is False and getattr(r_dbl, "outcome_unknown", False) is True and getattr(r_dbl, "fatal", False) is True
+    assert len(taps_unk) == 1
+    taps_unk.clear()
+    r_disp = asyncio.run(dispatch_mobile_action(_UnkDev(), ActionCommand(verb="double_click", args={"x": 10, "y": 10}, raw="double_click 10 10"), frame))
+    assert r_disp.ok is False and getattr(r_disp, "outcome_unknown", False) is True and getattr(r_disp, "fatal", False) is True
+    assert len(taps_unk) == 1
+
 
 def test_web_page_changed_uses_prior_anchor_local_patch_and_light_full_fallback() -> None:
-    from types import SimpleNamespace
-
     from PIL import ImageDraw
     from skydive_agent.types import ActionResult
 
     from skydive_ext.engine._runtime_alerts import visual_diff_ratio
-    from skydive_ext.engine.runtime_hooks import ExtSkyDiveRuntime
-
-    def _jpeg(img: Image.Image) -> bytes:
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=70)
-        return buf.getvalue()
 
     base = Image.new("RGB", (1280, 800), (245, 245, 245))
     draw = ImageDraw.Draw(base)
@@ -836,43 +831,29 @@ def test_web_page_changed_uses_prior_anchor_local_patch_and_light_full_fallback(
         draw.rectangle((60, y, 1220, y + 24), fill=(40, 40, 40))
     small = base.copy()
     ImageDraw.Draw(small).rectangle((474, 410, 482, 418), fill=(20, 20, 20))
-    prev_jpg, small_jpg = _jpeg(base), _jpeg(small)
+    prev_jpg, small_jpg = _make_jpg(base), _make_jpg(small)
     assert visual_diff_ratio(prev_jpg, small_jpg) < 0.004
-
-    def _runtime() -> Any:
-        rt = ExtSkyDiveRuntime.__new__(ExtSkyDiveRuntime)
-        rt.platform = "web"
-        rt.executor = SimpleNamespace(last_action_is_video_feed=False)
-        rt._stage_last_action_point = None
-        return rt
-
     click = ActionResult(command=ActionCommand(verb="click", args={"x": 471, "y": 414}, raw="click 471 414"), ok=True)
     press = ActionResult(command=ActionCommand(verb="press", args={"keys": ["m"]}, raw="press m"), ok=True)
     typed = ActionResult(command=ActionCommand(verb="type", args={"text": "5/1/2022"}, raw="type 5/1/2022"), ok=True)
-    rt = _runtime()
-    assert rt._compute_page_changed(prev_jpg, small_jpg, [click]) is True
-    assert rt._stage_last_action_point == (471, 414)
+    rt = _make_rt("web")
+    assert rt._compute_page_changed(prev_jpg, small_jpg, [click]) is True and rt._stage_last_action_point == (471, 414)
     assert rt._compute_page_changed(prev_jpg, small_jpg, [press]) is True
     assert rt._compute_page_changed(prev_jpg, small_jpg, [typed]) is True
     assert rt._compute_page_changed(prev_jpg, prev_jpg, [press]) is False
-
-    rt_click = _runtime()
+    rt_click = _make_rt("web")
     assert rt_click._compute_page_changed(prev_jpg, prev_jpg, [click]) is False
     assert rt_click._compute_page_changed(prev_jpg, small_jpg, [press]) is True
-
     moderate = base.copy()
     ImageDraw.Draw(moderate).rectangle((100, 100, 260, 220), fill=(220, 30, 30))
-    moderate_jpg = _jpeg(moderate)
-    full_ratio = visual_diff_ratio(prev_jpg, moderate_jpg)
-    assert 0.004 <= full_ratio < 0.03
-    rt_plain = _runtime()
+    moderate_jpg = _make_jpg(moderate)
+    assert 0.004 <= visual_diff_ratio(prev_jpg, moderate_jpg) < 0.03
+    rt_plain = _make_rt("web")
     assert rt_plain._compute_page_changed(prev_jpg, moderate_jpg, [press]) is True
     assert rt_plain._compute_page_changed(prev_jpg, prev_jpg, [press]) is False
 
 
 def test_page_changed_global_diff_wide_band_dom_state_and_readonly_tool() -> None:
-    from types import SimpleNamespace
-
     from PIL import ImageDraw
     from skydive_agent.types import ActionResult
 
@@ -881,41 +862,27 @@ def test_page_changed_global_diff_wide_band_dom_state_and_readonly_tool() -> Non
         assess_page_change,
         visual_diff_ratio,
     )
-    from skydive_ext.engine.runtime_hooks import ExtSkyDiveRuntime, _is_readonly_app_tool_result
-
-    def _jpeg(img: Image.Image) -> bytes:
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=75)
-        return buf.getvalue()
+    from skydive_ext.engine.runtime_hooks import _is_readonly_app_tool_result
 
     base = Image.new("RGB", (1280, 800), (245, 245, 245))
     shifted_band = base.copy()
     ImageDraw.Draw(shifted_band).rectangle((420, 394, 444, 406), fill=(25, 25, 25))
-    prev_jpg, band_jpg = _jpeg(base), _jpeg(shifted_band)
+    prev_jpg, band_jpg = _make_jpg(base, 75), _make_jpg(shifted_band, 75)
     assert visual_diff_ratio(prev_jpg, band_jpg) < 0.004
     band_res = assess_page_change(prev_jpg, band_jpg, (200, 400), full_threshold=0.004, local_threshold=0.002, radius=48, horizontal_band_half_height=48)
     assert band_res.changed is True and band_res.local_diff_ratio == 0.0 and band_res.band_diff_ratio >= 0.001
-
     global_mod = base.copy()
     ImageDraw.Draw(global_mod).rectangle((900, 620, 1080, 740), fill=(220, 40, 40))
-    mod_jpg = _jpeg(global_mod)
+    mod_jpg = _make_jpg(global_mod, 75)
     assert 0.004 <= visual_diff_ratio(prev_jpg, mod_jpg) < 0.03
-    rt = ExtSkyDiveRuntime.__new__(ExtSkyDiveRuntime)
-    rt.platform = "web"
-    rt._stage_last_action_point = (200, 400)
-    rt.executor = SimpleNamespace(last_action_is_video_feed=False, device=SimpleNamespace(last_input_state_changed=False))
+    rt = _make_rt("web", prior=(200, 400))
     click = ActionResult(command=ActionCommand(verb="click", args={"x": 200, "y": 400}, raw="click 200 400"), ok=True)
     typed = ActionResult(command=ActionCommand(verb="type", args={"text": "hello"}, raw="type hello"), ok=True)
     assert rt._compute_page_changed(prev_jpg, mod_jpg, [click]) is True
     assert rt._compute_page_changed(prev_jpg, band_jpg, [typed]) is True
-
-    dom_changed = ExtActionResult(command=typed.command, ok=True, meta={"dom_state_changed": True})
-    assert rt._compute_page_changed(prev_jpg, prev_jpg, [dom_changed]) is True
-
-    ro_res = ExtActionResult(command=ActionCommand(verb="app_tool", args={"name": "custom_read"}, raw="app_tool custom_read"), ok=True, meta={"read_only": True})
-    rw_res = ActionResult(command=ActionCommand(verb="app_tool", args={"name": "custom_write"}, raw="app_tool custom_write"), ok=True)
-    assert _is_readonly_app_tool_result(ro_res) is True
-    assert _is_readonly_app_tool_result(rw_res) is False
+    assert rt._compute_page_changed(prev_jpg, prev_jpg, [ExtActionResult(command=typed.command, ok=True, meta={"dom_state_changed": True})]) is True
+    assert _is_readonly_app_tool_result(ExtActionResult(command=ActionCommand(verb="app_tool", args={"name": "custom_read"}, raw="app_tool custom_read"), ok=True, meta={"read_only": True})) is True
+    assert _is_readonly_app_tool_result(ActionResult(command=ActionCommand(verb="app_tool", args={"name": "custom_write"}, raw="app_tool custom_write"), ok=True)) is False
 
 
 def test_inconclusive_consistency_and_auditor_parse_failure() -> None:

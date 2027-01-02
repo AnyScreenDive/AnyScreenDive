@@ -111,6 +111,23 @@ export function createChatSessionRouting(deps: ChatTaskRoutesDeps) {
     }
   };
 
+  /**
+   * Synchronously claims `activeDeviceTurns` before the first `await` so concurrent turns
+   * targeting the same device cannot race past `DEVICE_BUSY`. Returns an idempotent release function.
+   */
+  const reserveDeviceTurn = (pluginId: PluginId, deviceId: DeviceId, sessionId: string): (() => void) => {
+    assertDeviceTurnAvailable(pluginId, deviceId, sessionId);
+    const deviceKey = `${pluginId}:${deviceId}`;
+    if (activeDeviceTurns.get(deviceKey) === sessionId) return () => {};
+    activeDeviceTurns.set(deviceKey, sessionId);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      if (activeDeviceTurns.get(deviceKey) === sessionId) activeDeviceTurns.delete(deviceKey);
+    };
+  };
+
   const ensureDeviceController = async (opts: {
     pluginId: PluginId;
     deviceId: DeviceId;
@@ -349,5 +366,5 @@ export function createChatSessionRouting(deps: ChatTaskRoutesDeps) {
     return controller;
   };
 
-  return { activeDeviceTurns, assertDeviceTurnAvailable, ensureDeviceController, enqueueChatTurn, splitterCacheDir };
+  return { activeDeviceTurns, assertDeviceTurnAvailable, reserveDeviceTurn, ensureDeviceController, enqueueChatTurn, splitterCacheDir };
 }

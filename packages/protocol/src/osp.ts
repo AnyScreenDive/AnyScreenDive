@@ -464,6 +464,8 @@ export const DeviceInputResponseSchema = z.object({
   ok: z.literal(true),
   generation: GenerationIdSchema.optional(),
   observedAlert: z.string().optional(),
+  scrollFeedback: z.string().optional(),
+  scrollMoved: z.boolean().optional(),
 });
 export type DeviceInputResponse = z.infer<typeof DeviceInputResponseSchema>;
 

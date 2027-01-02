@@ -16,6 +16,7 @@ import { abortableDelay, errorMessage } from "../../shared/utils.ts";
 import { isTransientTransportError } from "../daemon-client.ts";
 
 const MAX_CONSECUTIVE_POLL_FAILURES = 5;
+export const TASK_POLL_BUFFER_SEC = 10;
 
 interface TaskSnapshotPayload {
   ok?: boolean;
@@ -177,7 +178,7 @@ export async function runTaskCommand(args: string[], ctx: CliContext): Promise<v
     }
 
     const taskId = snap.taskId;
-    const deadline = Date.now() + timeoutSec * 1_000;
+    const deadline = Date.now() + (timeoutSec + TASK_POLL_BUFFER_SEC) * 1_000;
     let finished = false;
     let consecutivePollFailures = 0;
     const recordTransientPollFailure = async (detail: string): Promise<void> => {
@@ -233,6 +234,34 @@ export async function runTaskCommand(args: string[], ctx: CliContext): Promise<v
       if (snap.isTerminal || snap.status === "needs_input" || snap.status === "completed" || snap.status === "failed" || snap.status === "inconclusive" || snap.status === "cancelled") {
         finished = true;
         break;
+      }
+    }
+
+    if (!finished && !snap.isTerminal && snap.status !== "needs_input") {
+      try {
+        await ctx.daemon.requestJsonWithStatus("POST", "/api/v1/tasks/stop", {
+          body: {
+            pluginId: snap.pluginId,
+            deviceId: snap.deviceId,
+            ...(snap.sessionId ? { sessionId: snap.sessionId } : {}),
+          },
+          allowErrorPayload: true,
+        });
+      } catch {
+        // Best-effort stop; still try to read the flushed task snapshot below.
+      }
+      try {
+        const flushed = await ctx.daemon.requestJsonWithStatus<{ ok: boolean; task?: TaskSnapshotPayload }>(
+          "GET",
+          `/api/v1/tasks/${encodeURIComponent(taskId)}`,
+          { allowErrorPayload: true },
+        );
+        if (flushed.data.ok && flushed.data.task) snap = flushed.data.task;
+      } catch {
+        // Retain last polled snapshot when fetch fails.
+      }
+      if (snap.isTerminal || snap.status === "needs_input" || snap.status === "completed" || snap.status === "failed" || snap.status === "inconclusive" || snap.status === "cancelled") {
+        finished = true;
       }
     }
 

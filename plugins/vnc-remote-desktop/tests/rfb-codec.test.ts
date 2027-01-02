@@ -8,6 +8,7 @@ import {
   systemKeyToKeySyms,
   textToKeySyms,
 } from "../src/keysym-map.ts";
+import { OspPluginError } from "@anyscreendive/protocol";
 import { executeVncTool, VNC_TOOLKIT_MANIFEST } from "../src/tools.ts";
 import {
   applyTightGradient,
@@ -358,6 +359,7 @@ describe("ExtendedDesktopSize & SetDesktopSize", () => {
     assert.equal(clipProps.text?.type, "string");
     assert.equal(clipProps.paste?.type, "boolean");
     assert.equal(clipProps.paste?.default, true);
+    assert.equal(VNC_TOOLKIT_MANIFEST.tools.find((t) => t.name === "reconnect")?.writeAction, false);
   });
 
   it("caps untrusted RFB lengths and ByteQueue buffering", async () => {
@@ -412,5 +414,13 @@ describe("executeVncTool transport error boundary", () => {
     assert.equal(res.ok, false);
     assert.equal(res.fatal, false);
     assert.match(res.error ?? "", /RFB socket closed/);
+
+    await assert.rejects(
+      () => executeVncTool("reconnect", {}, {
+        ensureClient: async () => { throw new Error("unused"); },
+        reconnect: async () => { throw new OspPluginError({ status: 504, errorCode: "PLUGIN_TIMEOUT", message: "timed out", outcomeUnknown: true }); },
+      }),
+      (err: unknown) => err instanceof OspPluginError && err.status === 504 && err.errorCode === "PLUGIN_TIMEOUT" && err.outcomeUnknown === true,
+    );
   });
 });

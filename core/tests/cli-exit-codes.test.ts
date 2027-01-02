@@ -16,6 +16,7 @@ import { DaemonClient, isTransientTransportError } from "../src/cli/daemon-clien
 let tmpDir = "";
 let server: http.Server;
 let mode: "pass" | "inconclusive" | "needs_input" | "stuck" = "pass";
+let stopHits = 0;
 let lastSessionShowUrl = "";
 
 function makeHealth(port: number) {
@@ -136,6 +137,11 @@ before(async () => {
       );
       return;
     }
+    if (req.method === "POST" && req.url === "/api/v1/tasks/stop") {
+      stopHits += 1;
+      res.end(JSON.stringify({ ok: true, wasRunning: true }));
+      return;
+    }
     if (req.url === "/api/v1/tasks/t-stuck") {
       res.end(
         JSON.stringify({
@@ -189,6 +195,7 @@ test("CLI returns exact exit codes 0, 1, 2, 3 with structured JSON", async () =>
   assert.equal(timeoutJson.ok, false);
   assert.equal(timeoutJson.errorCode, "TASK_POLL_TIMEOUT");
   assert.match(timeoutJson.error ?? "", /Timed out/);
+  assert.equal(stopHits, 1);
 
   const doc = await invokeCli(["doctor", "--json"]);
   const docJson = JSON.parse(doc.stdout) as { ok: boolean; checks: Array<{ id: string; ok: boolean }> };

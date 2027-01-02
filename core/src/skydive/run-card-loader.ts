@@ -5,7 +5,7 @@ import path from "node:path";
 import { RunCardSchema, type RunCard, type SkydiveRunStatus, type StageItem } from "@anyscreendive/protocol";
 import { LRUCache } from "lru-cache";
 import { readJsonFile } from "../shared/utils.ts";
-import { collectRawStageFrames, deriveFailureKind, isInconclusiveToken, isRunStatusTerminal, normalizeVerdict, resolveRunStatus, runStatusLabel, runStatusOutcome } from "./live-reducer.ts";
+import { collectRawStageFrames, deriveFailureKind, isInconclusiveToken, isRunStatusTerminal, isStageAuditedPass, isStageSuperseded, normalizeVerdict, resolveRunStatus, runStatusLabel, runStatusOutcome } from "./live-reducer.ts";
 import {
   finiteInt,
   isBlockedUriScheme,
@@ -572,8 +572,18 @@ export async function loadRunCardFromDirectory(
           : typeof rawCard?.error_code === "string"
             ? rawCard.error_code
             : null),
-    stagesPassed: typeof rawCard?.stagesPassed === "number" ? rawCard.stagesPassed : typeof rawCard?.passed_stages === "number" ? rawCard.passed_stages : 0,
-    totalStages: typeof rawCard?.totalStages === "number" ? rawCard.totalStages : typeof rawCard?.total_stages === "number" ? rawCard.total_stages : 0,
+    stagesPassed:
+      typeof rawCard?.stagesPassed === "number"
+        ? rawCard.stagesPassed
+        : typeof rawCard?.passed_stages === "number"
+          ? rawCard.passed_stages
+          : meta.stages.filter((stage) => isStageAuditedPass(stage)).length,
+    totalStages:
+      typeof rawCard?.totalStages === "number"
+        ? rawCard.totalStages
+        : typeof rawCard?.total_stages === "number"
+          ? rawCard.total_stages
+          : meta.stages.filter((stage) => stage.index > 0 && !isStageSuperseded(stage)).length,
     inconclusiveCount:
       finiteInt(rawCard?.inconclusiveCount ?? rawCard?.inconclusive_count) ?? meta.inconclusiveCount ?? null,
     wallSec: finiteNum(rawCard?.wallSec ?? rawCard?.wall_sec) ?? meta.wallSec,

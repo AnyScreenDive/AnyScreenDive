@@ -120,7 +120,7 @@ def synthesize_interrupted_sub_assertions(
     subs = [str(s or "").strip() for s in plan_sub_assertions if str(s or "").strip()]
     if len(subs) < 2:
         return [], start_global_id
-    verdict = "impossible" if single_inc else ("pass" if single_ok else "fail")
+    verdict = "inconclusive" if single_inc else ("pass" if single_ok else "fail")
     cev, cobs, vms = mask_fn(clean_human_evidence(evidence)), mask_fn(clean_human_evidence(observed)), round(float(video_time_ms), 1)
     out = [
         {

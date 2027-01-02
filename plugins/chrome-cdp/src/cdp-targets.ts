@@ -3,18 +3,15 @@ import CDP, { type Client as CdpClient } from "chrome-remote-interface";
 import {
   buildLocateElementsJs,
   buildPageTextJs,
-  buildScrollSnapshotJs,
   compactPageFormControlsForText,
   computePageTextControlsBudget,
   DEFAULT_PAGE_TEXT_CONTROL_LIMIT,
-  formatScrollFeedback,
   MAX_PAGE_TEXT_PAYLOAD_JSON_CHARS,
   normalizePageFormControls,
   normalizeSelectOptions,
   type LocatedElement,
   type PageStateSnapshot,
   type PageTextResult,
-  type ScrollContainerSnapshot,
 } from "./dom-helpers.ts";
 import { type CdpDownloadManager } from "./cdp-downloads.ts";
 import { normalizeBrowserUrl } from "./browser-discovery.ts";
@@ -217,6 +214,8 @@ export function buildPageDiagnosticsPayload(
     interactiveElements: info.links,
     ...(info.viewport ? { viewport: info.viewport } : {}),
     ...(typeof info.hasFocus === "boolean" ? { hasFocus: info.hasFocus } : {}),
+    ...(info.activeTag ? { activeTag: info.activeTag } : {}),
+    ...(info.activeInIframe ? { activeInIframe: true } : {}),
     ...(typeof info.pendingImages === "number" ? { pendingImages: info.pendingImages } : {}),
     inflightCount: inflight.length,
     ...(typeof sinceMs === "number" && Number.isFinite(sinceMs) ? { freshInflightCount: network.getFreshInflightCount(sinceMs) } : {}),
@@ -755,101 +754,4 @@ export function decodeScreencastPayload(
   return { buf, dims, aspectOk };
 }
 
-export async function executeMappedCdpInput(
-  client: CdpClient,
-  cmds: ReturnType<typeof import("./input-map.ts").mapDeviceInputToCdp>,
-  signal?: AbortSignal,
-  onResize?: (width: number, height: number) => Promise<void>,
-  onScrollFeedback?: (info: { readonly moved: boolean; readonly feedback: string }) => void,
-): Promise<boolean> {
-  let dispatched = false;
-  for (const cmd of cmds) {
-    if (signal?.aborted) throw new OspPluginError({ status: 504, errorCode: "PLUGIN_TIMEOUT", message: "Input aborted before dispatch" });
-    if (cmd.kind === "cdp") {
-      if (cmd.method === "Input.dispatchMouseEvent" && cmd.params.type === "mouseWheel") {
-        const dx = typeof cmd.params.deltaX === "number" ? cmd.params.deltaX : 0;
-        const dy = typeof cmd.params.deltaY === "number" ? cmd.params.deltaY : 0;
-        const x = typeof cmd.params.x === "number" ? cmd.params.x : 0;
-        const y = typeof cmd.params.y === "number" ? cmd.params.y : 0;
-        const snapExpr = onScrollFeedback ? buildScrollSnapshotJs(x, y) : "";
-        const before = snapExpr
-          ? (((await withCdpTimeout(client.Runtime.evaluate({ expression: snapExpr, returnByValue: true }), 400, "Runtime.scrollBefore").catch(() => null))?.result?.value ?? []) as ScrollContainerSnapshot[])
-          : [];
-        await withCdpTimeout(
-          client.Input.dispatchMouseEvent({ type: "mouseMoved", x, y } as never),
-          1_000,
-          "Input.mouseMoved",
-        ).catch(() => {});
-        const domScrollFallback = async () => {
-          const expr = `(()=>{const dx=${dx},dy=${dy},useY=Math.abs(dy)>=Math.abs(dx);const canMove=(n)=>{const max=useY?(n.scrollHeight-n.clientHeight):(n.scrollWidth-n.clientWidth);const pos=useY?n.scrollTop:n.scrollLeft;const d=useY?dy:dx;return max>1&&(d>0?pos<max-1.5:pos>1.5);};let el=document.elementFromPoint(${x.toFixed(1)},${y.toFixed(1)});while(el&&el!==document.body&&el!==document.documentElement){const cs=getComputedStyle(el);const ok=useY?((cs.overflowY==='auto'||cs.overflowY==='scroll')&&canMove(el)):((cs.overflowX==='auto'||cs.overflowX==='scroll')&&canMove(el));if(ok){el.scrollBy(dx,dy);return true;}el=el.parentElement;}const root=document.scrollingElement||document.documentElement;if(root&&canMove(root)){window.scrollBy(dx,dy);return true;}return false;})()`;
-          await withCdpTimeout(client.Runtime.evaluate({ expression: expr, returnByValue: true }), 1_500, "Runtime.scrollFallback").catch(() => {});
-        };
-        try {
-          await withCdpTimeout(
-            client.Input.dispatchMouseEvent(cmd.params as never),
-            2_000,
-            "Input.mouseWheel",
-          );
-        } catch {
-          if (signal?.aborted) {
-            throw new OspPluginError({ status: 504, errorCode: "PLUGIN_TIMEOUT", message: "Input aborted before scroll fallback" });
-          }
-          await domScrollFallback();
-        }
-        if (onScrollFeedback && snapExpr) {
-          await abortableDelay(80, signal);
-          let after = ((await withCdpTimeout(client.Runtime.evaluate({ expression: snapExpr, returnByValue: true }), 400, "Runtime.scrollAfter").catch(() => null))?.result?.value ?? []) as ScrollContainerSnapshot[];
-          if (Array.isArray(before) && Array.isArray(after) && (before.length || after.length)) {
-            let fb = formatScrollFeedback(before, after, x, y, dx, dy);
-            if (!fb.moved && fb.feedback.includes("wheel_no_effect") && !signal?.aborted) {
-              await domScrollFallback();
-              await abortableDelay(60, signal);
-              after = ((await withCdpTimeout(client.Runtime.evaluate({ expression: snapExpr, returnByValue: true }), 400, "Runtime.scrollAfterFallback").catch(() => null))?.result?.value ?? []) as ScrollContainerSnapshot[];
-              fb = formatScrollFeedback(before, after, x, y, dx, dy);
-            }
-            onScrollFeedback(fb);
-          }
-        }
-      } else if (cmd.method === "Input.dispatchMouseEvent" && cmd.params.type === "mousePressed") {
-        const mx = typeof cmd.params.x === "number" ? cmd.params.x : 0;
-        const my = typeof cmd.params.y === "number" ? cmd.params.y : 0;
-        const modifiers = typeof cmd.params.modifiers === "number" ? cmd.params.modifiers : 0;
-        await withCdpTimeout(
-          client.Input.dispatchMouseEvent({ type: "mouseMoved", x: mx, y: my, modifiers } as never),
-          1_000,
-          "Input.mouseMovedBeforePress",
-        ).catch(() => {});
-        await client.send(cmd.method as Parameters<CdpClient["send"]>[0], cmd.params as never);
-      } else {
-        await client.send(cmd.method as Parameters<CdpClient["send"]>[0], cmd.params as never);
-      }
-      dispatched = true;
-    } else if (cmd.kind === "history_back" || cmd.kind === "history_forward") {
-      const hist = await client.Page.getNavigationHistory();
-      const target = hist.entries[hist.currentIndex + (cmd.kind === "history_forward" ? 1 : -1)];
-      if (target) await client.Page.navigateToHistoryEntry({ entryId: target.id });
-      dispatched = true;
-    } else if (cmd.kind === "clipboard" && cmd.paste && cmd.text) {
-      const pasteExpr = `((text)=>{try{const el=document.activeElement;if(!el||typeof ClipboardEvent!=='function'||typeof DataTransfer!=='function')return false;const dt=new DataTransfer();dt.setData('text/plain',text);const ev=new ClipboardEvent('paste',{clipboardData:dt,bubbles:true,cancelable:true});return !el.dispatchEvent(ev);}catch{return false;}})(${JSON.stringify(cmd.text)})`;
-      const handled = await withCdpTimeout(
-        client.Runtime.evaluate({ expression: pasteExpr, returnByValue: true }),
-        1_000,
-        "Runtime.dispatchPaste",
-      ).catch(() => null);
-      if (handled?.result?.value !== true) {
-        await withCdpTimeout(client.Input.insertText({ text: cmd.text }), 2_000, "Input.clipboardInsertText");
-      }
-      dispatched = true;
-    } else if (cmd.kind === "resize" && onResize) {
-      await onResize(cmd.width, cmd.height);
-      dispatched = true;
-    } else if (cmd.kind === "wait") {
-      await abortableDelay(cmd.durationMs, signal);
-      if (signal?.aborted) {
-        throw new OspPluginError({ status: 504, errorCode: "PLUGIN_TIMEOUT", message: "Input aborted during wait" });
-      }
-      dispatched = true;
-    }
-  }
-  return dispatched;
-}
+export { executeMappedCdpInput, type SessionClipboardBuffer } from "./cdp-input.ts";

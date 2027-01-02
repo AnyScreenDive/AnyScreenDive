@@ -47,6 +47,7 @@ from .audit_prompts import (
     AUDIT_TIER2_SYSTEM_PROMPT_EN,
     WEB_AUDIT_URL_RULE_EN,
     WEB_AUDIT_URL_RULE_ZH,
+    get_audit_output_instructions,
 )
 
 _frame_gray_thumb = _ta.frame_gray_thumb
@@ -408,10 +409,13 @@ class SidecarAuditor:
         sys_prompt = system_prompt or default_sys
         if str(self._run_context.get("platform") or "").strip().lower() == "web":
             sys_prompt = f"{sys_prompt}{WEB_AUDIT_URL_RULE_EN if en else _WEB_AUDIT_URL_RULE}"
+        is_multi_out = expected_key_points > 0 or require_key_points
+        output_instr = get_audit_output_instructions(is_multi=is_multi_out, is_tier2=is_tier2, english=en)
+        content.append({"type": "text", "text": output_instr})
         tier_tag = "tier2" if is_tier2 else "tier1"
         pname = f"audit_S{stage_index if stage_index is not None else 0}_{tier_tag}"
         self._record_prompt(f"{pname}_system", sys_prompt, stage_index=stage_index, meta={"tier": 2 if is_tier2 else 1})
-        self._record_prompt(f"{pname}_prompt", prompt_text, stage_index=stage_index, meta={"tier": 2 if is_tier2 else 1})
+        self._record_prompt(f"{pname}_prompt", f"{prompt_text}\n\n{output_instr}", stage_index=stage_index, meta={"tier": 2 if is_tier2 else 1})
         base_messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": content}]
         base_out = max_tokens if max_tokens is not None else (1024 if is_tier2 else 512)
         cfg_think = self._thinking_level or _sllm.normalize_thinking_level(os.environ.get("SKYDIVE_THINKING_LEVEL"))
@@ -440,19 +444,22 @@ class SidecarAuditor:
                         provider=self._provider, model=active_model,
                     )
                 try:
-                    res = await _sllm.call_structured_json_with_repair(
-                        base_messages=base_messages,
-                        validator=lambda obj: validate_audit_payload(
-                            obj, expected_key_points=expected_key_points, require_key_points=require_key_points, english=en
-                        ),
-                        base_url=base_url, api_key=api_key, model=active_model, dialect=self._dialect,
-                        provider=self._provider, english_feedback=en,
-                        slot_id=self._slot_id, initial_reasoning=init_reason, initial_max_tokens=out_tokens,
-                        enable_thinking_flag=enable_think, stateful_kv=self._stateful_kv,
-                        max_repair_rounds=max_repair_rounds, timeout_s=max(1.0, min(self._timeout_s, _wb.remaining_wall_s(eff_deadline) or 1.0)),
-                        client=self._client, error_prefix="Audit", extra_repair_hint=extra_hint,
-                        http_transient_retries=0, deadline_monotonic=eff_deadline,
-                    )
+                    from .token_tracker import token_role
+
+                    with token_role("auditor"):
+                        res = await _sllm.call_structured_json_with_repair(
+                            base_messages=base_messages,
+                            validator=lambda obj: validate_audit_payload(
+                                obj, expected_key_points=expected_key_points, require_key_points=require_key_points, english=en
+                            ),
+                            base_url=base_url, api_key=api_key, model=active_model, dialect=self._dialect,
+                            provider=self._provider, english_feedback=en,
+                            slot_id=self._slot_id, initial_reasoning=init_reason, initial_max_tokens=out_tokens,
+                            enable_thinking_flag=enable_think, stateful_kv=self._stateful_kv,
+                            max_repair_rounds=max_repair_rounds, timeout_s=max(1.0, min(self._timeout_s, _wb.remaining_wall_s(eff_deadline) or 1.0)),
+                            client=self._client, error_prefix="Audit", extra_repair_hint=extra_hint,
+                            http_transient_retries=0, deadline_monotonic=eff_deadline,
+                        )
                     _accumulate_usage(usage_sink, res.usage, res.elapsed_ms, active_model)
                     return res.raw_content, res.value
                 except Exception as exc:
@@ -554,15 +561,16 @@ class SidecarAuditor:
         prior_events: list[asyncio.Event] | None = None, stage_done_event: asyncio.Event | None = None,
     ) -> AuditResult:
         t0 = time.perf_counter()
+        job_deadline = self._job_deadline()
         self._stage_started_perf[stage_index] = t0
         try:
             prior_wait_timed_out, prior_wait_ms = False, 0.0
             if prior_events:
-                pw_t0, pw_deadline = time.perf_counter(), self._job_deadline()
+                pw_t0 = time.perf_counter()
                 for ev in prior_events:
                     if ev.is_set():
                         continue
-                    if (rem_wait := max(0.0, pw_deadline - time.monotonic())) <= 0.0:
+                    if (rem_wait := max(0.0, job_deadline - time.monotonic())) <= 0.0:
                         prior_wait_timed_out = True
                         break
                     try:
@@ -577,7 +585,6 @@ class SidecarAuditor:
                         stage_index, prior_wait_ms, self._timeout_s,
                     )
             async with self._semaphore:
-                job_deadline = self._job_deadline()
                 clean_subs = [str(s).strip() for s in (sub_assertions or ()) if str(s).strip()]
                 is_multi, tl = len(clean_subs) >= 2, list(timeline_frames or ())
                 if is_multi and not tl:
@@ -619,11 +626,17 @@ class SidecarAuditor:
                     call_labels = stage_labels
                 raw_payload = [*eff_ctx, eff_last]
                 raw_labels = call_labels if (call_labels and len(call_labels) == len(raw_payload)) else None
+                eff_q = self._effective_jpeg_quality()
+                if raw_labels and len(raw_payload) >= 2:
+                    before_idx = next((i for i, lbl in enumerate(raw_labels) if "BEFORE" in lbl), None)
+                    if before_idx is not None and before_idx < len(raw_payload) - 1 and (
+                        frame_content_sha1(raw_payload[before_idx], max_edge=self._max_edge, quality=eff_q)
+                        == frame_content_sha1(raw_payload[-1], max_edge=self._max_edge, quality=eff_q)
+                    ):
+                        eff_extra_facts["before_after_identical"] = "true"
                 dedup_payload, dedup_labels = dedup_frames_by_sha1(
-                    raw_payload, raw_labels, max_edge=self._max_edge, quality=self._effective_jpeg_quality()
+                    raw_payload, raw_labels, max_edge=self._max_edge, quality=eff_q
                 )
-                if raw_labels and dedup_labels and any("BEFORE" in x for x in raw_labels) and not any("BEFORE" in x for x in dedup_labels):
-                    eff_extra_facts["before_after_identical"] = "true"
                 if dedup_payload:
                     eff_ctx, eff_last = dedup_payload[:-1], dedup_payload[-1]
                     if dedup_labels is not None:

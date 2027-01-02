@@ -308,8 +308,19 @@ def resolve_failure_kind(
     )
     audit_timeout = any(
         isinstance(a, Mapping) and (
-            (isinstance(a.get("meta"), Mapping) and a["meta"].get("audit_timeout") is True)
+            (isinstance(a.get("meta"), Mapping) and (
+                a["meta"].get("audit_timeout") is True
+                or _low(a["meta"].get("error_code")) == "budget_exhausted"
+            ))
             or "wall-budget timeout" in _low(a.get("why"))
+            or "budget_exhausted" in _low(a.get("why"))
+        )
+        for a in audits
+    )
+    audit_llm_timeout = any(
+        isinstance(a, Mapping) and (
+            (isinstance(a.get("meta"), Mapping) and _low(a["meta"].get("error_code")) == "llm_timeout")
+            or "llm_timeout" in _low(a.get("why"))
         )
         for a in audits
     )
@@ -319,9 +330,18 @@ def resolve_failure_kind(
         or any(tok in err for err in stage_errors for tok in ("parent_stdin_eof", "parent_eof", "interrupted"))
     ):
         return "interrupted"
-    if "wall_budget_exceeded" in low_fatal or any("wall_budget_exceeded" in err for err in stage_errors) or audit_timeout:
+    if (
+        any(tok in low_fatal for tok in ("wall_budget_exceeded", "budget_exhausted"))
+        or any(tok in err for err in stage_errors for tok in ("wall_budget_exceeded", "budget_exhausted"))
+        or audit_timeout
+    ):
         return "wall_budget_exceeded"
-    if any(tok in low_fatal for tok in ("timeout", "wall_budget", "timed out", "deadline")) or "timeout" in statuses:
+    if (
+        any(tok in low_fatal for tok in ("timeout", "llm_timeout", "wall_budget", "timed out", "deadline"))
+        or any("llm_timeout" in err for err in stage_errors)
+        or "timeout" in statuses
+        or audit_llm_timeout
+    ):
         return "timeout"
     if fatal or "error" in statuses:
         return "execution_error"

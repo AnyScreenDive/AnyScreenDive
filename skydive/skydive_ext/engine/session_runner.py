@@ -187,6 +187,11 @@ class SessionCoordinator(SessionStageMixin):
     def _wall_deadline(self) -> float | None:
         return _sh.wall_deadline_monotonic(self._run_started_mono, self.cfg.max_wall_sec)
 
+    def _exec_wall_deadline(self) -> float | None:
+        return _sh.exec_deadline_monotonic(
+            self._run_started_mono, self.cfg.max_wall_sec, enable_audit=bool(self.cfg.enable_audit)
+        )
+
     def _emit_plan(self, stages: Sequence[SplitStep], *, replan_attempt: int | None = None) -> None:
         base_meta = (
             {k: v for k, v in self.base_run_meta.items() if k != "splitter"}
@@ -325,13 +330,17 @@ class SessionCoordinator(SessionStageMixin):
                 ),
                 **(self._split_kwargs or {}),
             }
-            if self._split_fn is None and (dl := self._wall_deadline()) is not None:
-                skw["deadline_monotonic"] = dl
-                if (rem := _sh.remaining_budget_s(dl)) is not None:
-                    skw["wall_timeout_s"] = max(0.5, rem)
+            split_dl = self._wall_deadline()
+            if self._split_fn is None and split_dl is not None:
+                rem = _sh.remaining_budget_s(split_dl)
+                if rem is not None:
+                    cap_s = _sh.splitter_budget_cap_s(float(self.cfg.max_wall_sec), rem)
+                    split_dl = min(split_dl, time.monotonic() + cap_s)
+                    skw["wall_timeout_s"] = cap_s
+                    skw["deadline_monotonic"] = split_dl
             split_t0 = time.perf_counter()
             self.plan = await _sh.await_with_deadline(
-                (self._split_fn or split_case_intent)(goal_txt, **skw), self._wall_deadline()
+                (self._split_fn or split_case_intent)(goal_txt, **skw), split_dl
             )
             self._splitter_elapsed_ms = round((time.perf_counter() - split_t0) * 1000.0, 1)
         else:
@@ -366,6 +375,9 @@ class SessionCoordinator(SessionStageMixin):
         if hasattr(self.device, "coord_space"):
             with contextlib.suppress(Exception):
                 self.device.coord_space = p.coord_space  # type: ignore[attr-defined]
+        if hasattr(self.device, "max_edge"):
+            with contextlib.suppress(Exception):
+                self.device.max_edge = p.watch_max_edge  # type: ignore[attr-defined]
         if hasattr(self.device, "_deadline_monotonic"):
             with contextlib.suppress(Exception):
                 self.device._deadline_monotonic = self._wall_deadline()  # type: ignore[attr-defined]
@@ -629,11 +641,12 @@ class SessionCoordinator(SessionStageMixin):
             self.stage_seen_sigs.clear()
             self.stage_visited_urls.clear()
             self._track_stage_url()
-            if self.cfg.max_wall_sec > 0 and (time.monotonic() - self._run_started_mono) >= self.cfg.max_wall_sec:
+            exec_dl = self._exec_wall_deadline()
+            if exec_dl is not None and time.monotonic() >= exec_dl:
                 self._append_synthetic(step, "timeout", "wall_budget_exceeded")
                 break
             is_recovery = self.recovery.active_recovery_stage_index == step.index
-            deadline = self._wall_deadline()
+            deadline = exec_dl if exec_dl is not None else self._wall_deadline()
             outcome, s2_reason, settled = await self._execute_stage(
                 step, deadline_monotonic=deadline, is_recovery=is_recovery,
                 startup_peaks=[] if first_stage_dispatched else startup_peaks,

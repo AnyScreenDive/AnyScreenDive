@@ -20,6 +20,24 @@ async function listenFixture(cleanup: AsyncDisposableStack, server: http.Server)
   return `http://127.0.0.1:${(server.address() as { port: number }).port}`;
 }
 
+async function startFixture(
+  cleanup: AsyncDisposableStack,
+  prefix: string,
+  handler: http.RequestListener,
+  cfg: Record<string, unknown> = {},
+  navigate = true,
+) {
+  const { dataDir, plugin } = await setupPlugin(cleanup, prefix);
+  const baseUrl = await listenFixture(cleanup, http.createServer(handler));
+  const device = await plugin.createDevice!({ name: prefix, viewportWidth: 800, viewportHeight: 600, deviceScaleFactor: 1, headless: true, ...cfg });
+  const tool = (name: string, args: Record<string, unknown> = {}) => plugin.callTool(device.id, "chrome-cdp", name, { args });
+  if (navigate) {
+    const nav = await tool("navigate", { url: baseUrl });
+    assert.ok(nav.ok && nav.data?.committed, nav.error ?? nav.summary);
+  }
+  return { dataDir, plugin, baseUrl, device, tool };
+}
+
 async function setupPlugin(cleanup: AsyncDisposableStack, prefix: string) {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
   cleanup.defer(() => fs.rm(dataDir, { recursive: true, force: true }));
@@ -554,434 +572,244 @@ describe("chrome-cdp live headless integration", async () => {
 
   it("auto-handles blocking JS confirm dialogs without deadlocking CDP", { skip: !hasBrowser, timeout: 25_000 }, async () => {
     await using cleanup = new AsyncDisposableStack();
-    const { plugin } = await setupPlugin(cleanup, "asd-chrome-dialog-");
-    const baseUrl = await listenFixture(cleanup, http.createServer((_, res) => {
-      res.writeHead(200, { "content-type": "text/html" });
-      res.end(
-        `<!doctype html><html><body style="margin:0"><button id="b" style="position:fixed;left:20px;top:20px;width:240px;height:100px" onclick="window.__dlg = window.confirm('Proceed?')">Trigger</button><script>console.warn("page-warn-only"); console.error("page-error-only");</script></body></html>`,
-      );
-    }));
-    const device = await plugin.createDevice!({
-      name: "Dialog guard",
-      viewportWidth: 800,
-      viewportHeight: 600,
-      deviceScaleFactor: 1,
-      headless: true,
+    const { plugin, device, tool } = await startFixture(cleanup, "asd-chrome-dialog-", (_, res) => {
+      res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html><html><body style="margin:0"><button style="position:fixed;left:20px;top:20px;width:240px;height:100px" onclick="window.__dlg=confirm('Proceed?')">Trigger</button><script>console.warn("page-warn-only");console.error("page-error-only");</script></body></html>`);
     });
-    await plugin.callTool(device.id, "chrome-cdp", "navigate", { args: { url: `${baseUrl}/` } });
-    await plugin.sendInput(device.id, [
-      { type: "pointer", action: "down", x: 0.125, y: 0.1, button: "left" },
-      { type: "pointer", action: "up", x: 0.125, y: 0.1, button: "left" },
-    ]);
+    await plugin.sendInput(device.id, [{ type: "pointer", action: "down", x: 0.125, y: 0.1, button: "left" }, { type: "pointer", action: "up", x: 0.125, y: 0.1, button: "left" }]);
     const shot = await plugin.screenshot(device.id);
-    assert.equal(shot.width, 800);
-    assert.equal(shot.height, 600);
-    const located = await plugin.callTool(device.id, "chrome-cdp", "locate_elements", { args: { x: 100, y: 60, coordSpace: "css" } });
-    assert.equal(located.ok, true);
-    const logs = await plugin.callTool(device.id, "chrome-cdp", "eval_console_errors", { args: {} });
-    assert.equal(logs.ok, true);
-    const entries = (logs.data?.errors as Array<{ text?: string; level?: string }> | undefined) ?? [];
-    const warnings = (logs.data?.warnings as Array<{ text?: string; level?: string }> | undefined) ?? [];
-    assert.ok(
-      warnings.some((e) => (e.text ?? "").includes("[dialog:confirm] Proceed? (dismissed)")),
-      `Expected dialog warning in console warnings, got: ${JSON.stringify(warnings)}`,
-    );
-    assert.ok(entries.some((e) => (e.text ?? "").includes("page-error-only")), `Expected console error, got: ${JSON.stringify(entries)}`);
-    assert.ok(warnings.some((e) => (e.text ?? "").includes("page-warn-only")), `Expected console warning, got: ${JSON.stringify(warnings)}`);
-    assert.equal(entries.some((e) => (e.text ?? "").includes("page-warn-only")), false);
-    assert.equal(entries.some((e) => (e.text ?? "").includes("[dialog:confirm]")), false);
-    assert.equal(logs.data?.count, entries.length);
-    assert.equal(logs.data?.warningsCount, warnings.length);
-    const diag = await plugin.callTool(device.id, "chrome-cdp", "page_diagnostics", { args: {} });
-    assert.equal(diag.data?.consoleErrorsCount, entries.length);
-    assert.equal(diag.data?.consoleWarningsCount, warnings.length);
+    assert.deepEqual([shot.width, shot.height], [800, 600]);
+    assert.equal((await tool("locate_elements", { x: 100, y: 60, coordSpace: "css" })).ok, true);
+    const logs = await tool("eval_console_errors");
+    const entries = (logs.data?.errors as Array<{ text?: string }>) ?? [];
+    const warnings = (logs.data?.warnings as Array<{ text?: string }>) ?? [];
+    assert.ok(warnings.some((e) => (e.text ?? "").includes("[dialog:confirm] Proceed? (dismissed)")));
+    assert.ok(entries.some((e) => (e.text ?? "").includes("page-error-only")) && warnings.some((e) => (e.text ?? "").includes("page-warn-only")));
+    assert.equal(entries.some((e) => /page-warn-only|\[dialog:confirm\]/.test(e.text ?? "")), false);
+    assert.deepEqual([logs.data?.count, logs.data?.warningsCount], [entries.length, warnings.length]);
+    const diag = await tool("page_diagnostics");
+    assert.deepEqual([diag.data?.consoleErrorsCount, diag.data?.consoleWarningsCount], [entries.length, warnings.length]);
     await plugin.deleteDevice!(device.id);
   });
 
   it("reloads the current URL when navigate omits url and imports cookies through plugin.importCookies", { skip: !hasBrowser, timeout: 25_000 }, async () => {
     await using cleanup = new AsyncDisposableStack();
     const hits: string[] = [];
-    const baseUrl = await listenFixture(cleanup, http.createServer((req, res) => {
+    const { plugin, baseUrl, device, tool } = await startFixture(cleanup, "asd-chrome-reload-", (req, res) => {
       hits.push(req.url ?? "");
-      res.writeHead(200, { "content-type": "text/html" });
-      res.end(`<!doctype html><html><body>${req.url}</body></html>`);
-    }));
-    const { plugin } = await setupPlugin(cleanup, "asd-chrome-reload-");
-    const device = await plugin.createDevice!({ name: "Reload fixture", viewportWidth: 800, viewportHeight: 600, deviceScaleFactor: 1, headless: true });
-    const nav = await plugin.callTool(device.id, "chrome-cdp", "navigate", { args: { url: `${baseUrl}/two` } });
-    assert.ok(nav.ok && nav.data?.committed, nav.error ?? nav.summary);
-    const beforeReload = hits.filter((u) => u === "/two").length;
-    const reload = await plugin.callTool(device.id, "chrome-cdp", "navigate", { args: { reload: true } });
-    assert.equal(reload.ok, true, reload.error ?? reload.summary);
-    assert.equal(reload.data?.url, `${baseUrl}/two`);
-    assert.ok(hits.filter((u) => u === "/two").length > beforeReload);
-    const imported = await plugin.importCookies!(device.id, [{ name: "sid", value: "abc", url: baseUrl }]);
-    assert.equal(imported.importedCount, 1);
+      res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html><html><body>${req.url}</body></html>`);
+    }, {}, false);
+    const nav = await tool("navigate", { url: `${baseUrl}/two` });
+    assert.ok(nav.ok && nav.data?.committed);
+    const before = hits.filter((u) => u === "/two").length;
+    const reload = await tool("navigate", { reload: true });
+    assert.deepEqual([reload.ok, reload.data?.url], [true, `${baseUrl}/two`]);
+    assert.ok(hits.filter((u) => u === "/two").length > before);
+    assert.equal((await plugin.importCookies!(device.id, [{ name: "sid", value: "abc", url: baseUrl }])).importedCount, 1);
     await plugin.deleteDevice!(device.id);
   });
 
   it("captures the scrolled viewport at scale < 1 and invalidates cached frames on scroll", { skip: !hasBrowser, timeout: 30_000 }, async () => {
     await using cleanup = new AsyncDisposableStack();
-    const { plugin } = await setupPlugin(cleanup, "asd-chrome-scroll-shot-");
-    const baseUrl = await listenFixture(cleanup, http.createServer((_req, res) => {
-      res.writeHead(200, { "content-type": "text/html" });
-      res.end(`<!doctype html><html><head><style>
-        html,body{margin:0;padding:0}
-        .band{width:100%;height:1000px}
-        #red{background:#ff0000}#green{background:#00ff00}#blue{background:#0000ff}#yellow{background:#ffff00}
-      </style></head><body>
-        <div id="red" class="band"></div><div id="green" class="band"></div>
-        <div id="blue" class="band"></div><div id="yellow" class="band"></div>
-      </body></html>`);
-    }));
-    const device = await plugin.createDevice!({ name: "Scroll fixture", viewportWidth: 1920, viewportHeight: 1080, deviceScaleFactor: 2, headless: true });
-    const navigation = await plugin.callTool(device.id, "chrome-cdp", "navigate", { args: { url: baseUrl } });
-    assert.ok(navigation.ok && navigation.data?.committed, navigation.error ?? navigation.summary);
-
-    const endpoint = plugin.getDebugEndpoint(device.id);
-    assert.ok(endpoint && endpoint.activeTargetId);
-    const cdp = await CDP({ host: "127.0.0.1", port: endpoint.cdpPort, target: endpoint.activeTargetId, local: true });
+    const { plugin, device } = await startFixture(cleanup, "asd-chrome-scroll-shot-", (_req, res) => {
+      res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html><html><style>html,body{margin:0}.b{height:1000px}</style><body><div class="b" style="background:#f00"></div><div class="b" style="background:#0f0"></div><div class="b" style="background:#00f"></div><div class="b" style="background:#ff0"></div></body></html>`);
+    }, { viewportWidth: 1920, viewportHeight: 1080, deviceScaleFactor: 2 });
+    const ep = plugin.getDebugEndpoint(device.id)!;
+    const cdp = await CDP({ host: "127.0.0.1", port: ep.cdpPort, target: ep.activeTargetId!, local: true });
     cleanup.defer(() => cdp.close());
-
-    const setScroll = async (y: number) => {
-      await cdp.Runtime.evaluate({
-        expression: `window.scrollTo(0, ${y}); new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`,
-        awaitPromise: true,
-        returnByValue: true,
-      });
-    };
-    const sampleScreenshot = async (dataBase64: string) => {
-      const res = await cdp.Runtime.evaluate({
-        expression: `(async()=>{
-          const img=new Image();
-          img.src="data:image/jpeg;base64,${dataBase64}";
-          await img.decode();
-          const canvas=document.createElement("canvas");
-          canvas.width=img.naturalWidth;canvas.height=img.naturalHeight;
-          const ctx=canvas.getContext("2d");
-          ctx.drawImage(img,0,0);
-          const px=(x,y)=>Array.from(ctx.getImageData(x,y,1,1).data);
-          return {w:canvas.width,h:canvas.height,top:px(canvas.width>>1,20),mid:px(canvas.width>>1,canvas.height>>1),bottom:px(canvas.width>>1,canvas.height-20)};
-        })()`,
-        awaitPromise: true,
-        returnByValue: true,
-      });
-      return res.result?.value as { w: number; h: number; top: number[]; mid: number[]; bottom: number[] };
-    };
-    const assertColor = (rgb: number[], channel: "red" | "green" | "blue" | "yellow", label: string) => {
-      const [r, g, b] = rgb as [number, number, number];
-      if (channel === "red") assert.ok(r > 180 && g < 80 && b < 80, `${label} expected red, got ${rgb}`);
-      else if (channel === "green") assert.ok(g > 180 && r < 80 && b < 80, `${label} expected green, got ${rgb}`);
-      else if (channel === "blue") assert.ok(b > 180 && r < 80 && g < 80, `${label} expected blue, got ${rgb}`);
-      else assert.ok(r > 180 && g > 180 && b < 80, `${label} expected yellow, got ${rgb}`);
-    };
-
+    const setScroll = (y: number) => cdp.Runtime.evaluate({ expression: `window.scrollTo(0,${y});new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))`, awaitPromise: true });
+    const sample = async (b64: string) => (await cdp.Runtime.evaluate({ expression: `(async()=>{const i=new Image();i.src="data:image/jpeg;base64,${b64}";await i.decode();const c=document.createElement("canvas");c.width=i.naturalWidth;c.height=i.naturalHeight;const g=c.getContext("2d");g.drawImage(i,0,0);const p=(x,y)=>Array.from(g.getImageData(x,y,1,1).data);return {top:p(c.width>>1,20),mid:p(c.width>>1,c.height>>1),bottom:p(c.width>>1,c.height-20)};})()`, awaitPromise: true, returnByValue: true })).result?.value as { top: number[]; mid: number[]; bottom: number[] };
+    const isColor = ([r, g, b]: number[], ch: "r" | "g" | "b" | "y") => ch === "r" ? r! > 180 && g! < 80 && b! < 80 : ch === "g" ? g! > 180 && r! < 80 && b! < 80 : ch === "b" ? b! > 180 && r! < 80 && g! < 80 : r! > 180 && g! > 180 && b! < 80;
     await setScroll(0);
     const shot0 = await plugin.screenshot(device.id);
-    assert.equal(shot0.width, 2560);
-    assert.equal(shot0.height, 1440);
-    assert.equal(shot0.meta?.scrollX, 0);
-    assert.equal(shot0.meta?.scrollY, 0);
-    const pixels0 = await sampleScreenshot(shot0.dataBase64);
-    assertColor(pixels0.top, "red", "scroll=0 top");
-    assertColor(pixels0.mid, "red", "scroll=0 mid");
-    assertColor(pixels0.bottom, "green", "scroll=0 bottom");
-
-    // Capture again at the same scroll offset: cache reuse is valid.
-    const cached0 = await plugin.screenshot(device.id);
-    assert.equal(cached0.dataBase64, shot0.dataBase64);
-
-    // Scroll and capture immediately (<400ms cache window): scroll change must invalidate cache.
+    assert.deepEqual([shot0.width, shot0.height, shot0.meta?.scrollX, shot0.meta?.scrollY], [2560, 1440, 0, 0]);
+    const p0 = await sample(shot0.dataBase64);
+    assert.ok(isColor(p0.top, "r") && isColor(p0.mid, "r") && isColor(p0.bottom, "g"));
+    assert.equal((await plugin.screenshot(device.id)).dataBase64, shot0.dataBase64);
     await setScroll(1000);
-    const shot1000 = await plugin.screenshot(device.id);
-    assert.equal(shot1000.meta?.scrollX, 0);
-    assert.equal(shot1000.meta?.scrollY, 1000);
-    assert.notEqual(shot1000.dataBase64, shot0.dataBase64);
-    const pixels1000 = await sampleScreenshot(shot1000.dataBase64);
-    assertColor(pixels1000.top, "green", "scroll=1000 top");
-    assertColor(pixels1000.mid, "green", "scroll=1000 mid");
-    assertColor(pixels1000.bottom, "blue", "scroll=1000 bottom");
-
+    const shot1 = await plugin.screenshot(device.id);
+    assert.deepEqual([shot1.meta?.scrollX, shot1.meta?.scrollY], [0, 1000]);
+    assert.notEqual(shot1.dataBase64, shot0.dataBase64);
+    const p1 = await sample(shot1.dataBase64);
+    assert.ok(isColor(p1.top, "g") && isColor(p1.mid, "g") && isColor(p1.bottom, "b"));
     await setScroll(2000);
-    const shot2000 = await plugin.screenshot(device.id);
-    assert.equal(shot2000.meta?.scrollY, 2000);
-    const pixels2000 = await sampleScreenshot(shot2000.dataBase64);
-    assertColor(pixels2000.top, "blue", "scroll=2000 top");
-    assertColor(pixels2000.bottom, "yellow", "scroll=2000 bottom");
-
+    const shot2 = await plugin.screenshot(device.id);
+    const p2 = await sample(shot2.dataBase64);
+    assert.ok(shot2.meta?.scrollY === 2000 && isColor(p2.top, "b") && isColor(p2.bottom, "y"));
     await setScroll(0);
-    const shotBack = await plugin.screenshot(device.id);
-    assert.equal(shotBack.meta?.scrollY, 0);
-    const pixelsBack = await sampleScreenshot(shotBack.dataBase64);
-    assertColor(pixelsBack.top, "red", "scroll back top");
+    const back = await plugin.screenshot(device.id);
+    assert.ok(back.meta?.scrollY === 0 && isColor((await sample(back.dataBase64)).top, "r"));
   });
 
   it("returns bounded, viewport-independent page text slices with selector scoping and errors", { skip: !hasBrowser, timeout: 30_000 }, async () => {
     await using cleanup = new AsyncDisposableStack();
-    const { plugin } = await setupPlugin(cleanup, "asd-chrome-page-text-");
     const lines = Array.from({ length: 320 }, (_, i) => `Line ${String(i).padStart(4, "0")}: abcdefghijklmnopqrstuvwxyz0123456789`).join("\n");
-    const baseUrl = await listenFixture(cleanup, http.createServer((_req, res) => {
-      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-      res.end(`<!doctype html><html><head><title>Page Text Fixture</title></head><body>
-        <div id="scope">Scoped Alpha Scoped Beta</div>
-        <div id="outside">Outside Gamma</div>
-        <pre id="long">${lines}</pre>
-      </body></html>`);
-    }));
-    const device = await plugin.createDevice!({ name: "Page text fixture", viewportWidth: 800, viewportHeight: 600, deviceScaleFactor: 1, headless: true });
-    const tool = (args: Record<string, unknown> = {}) => plugin.callTool(device.id, "chrome-cdp", "get_page_text", { args });
-    const navigation = await plugin.callTool(device.id, "chrome-cdp", "navigate", { args: { url: baseUrl } });
-    assert.ok(navigation.ok && navigation.data?.committed, navigation.error ?? navigation.summary);
-
-    const defaultRes = await tool();
-    assert.equal(defaultRes.ok, true, defaultRes.error ?? defaultRes.summary);
-    const defaultData = defaultRes.data as {
-      text: string; totalChars: number; offset: number; truncated: boolean; nextOffset: number; url: string; title: string;
-    };
-    assert.equal(defaultData.text.length, 4000);
-    assert.equal(defaultData.offset, 0);
-    assert.equal(defaultData.truncated, true);
-    assert.equal(defaultData.nextOffset, 4000);
-    assert.ok(defaultData.totalChars > 4000);
-    assert.equal(defaultData.url, `${baseUrl}/`);
-    assert.equal(defaultData.title, "Page Text Fixture");
-    assert.ok(defaultData.text.includes("Scoped Alpha"));
-
-    let offset = 0;
-    let fullText = "";
-    let totalChars = 0;
+    const { plugin, baseUrl, device, tool } = await startFixture(cleanup, "asd-chrome-page-text-", (_req, res) => {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(`<!doctype html><html><head><title>Page Text Fixture</title></head><body><div id="scope">Scoped Alpha Scoped Beta</div><div id="outside">Outside Gamma</div><pre id="long">${lines}</pre></body></html>`);
+    });
+    const d0 = (await tool("get_page_text")).data as { text: string; totalChars: number; offset: number; truncated: boolean; nextOffset: number; url: string; title: string };
+    assert.deepEqual([d0.text.length, d0.offset, d0.truncated, d0.nextOffset, d0.url, d0.title], [4000, 0, true, 4000, `${baseUrl}/`, "Page Text Fixture"]);
+    assert.ok(d0.totalChars > 4000 && d0.text.includes("Scoped Alpha"));
+    let offset = 0, full = "", total = 0;
     for (let i = 0; i < 20; i += 1) {
-      const chunkRes = await tool({ offset, maxChars: 6000 });
-      assert.equal(chunkRes.ok, true, chunkRes.error ?? chunkRes.summary);
-      const chunk = chunkRes.data as { text: string; totalChars: number; offset: number; truncated: boolean; nextOffset: number };
-      assert.equal(chunk.offset, offset);
-      fullText += chunk.text;
-      totalChars = chunk.totalChars;
-      assert.equal(chunk.nextOffset, offset + chunk.text.length);
-      if (!chunk.truncated) break;
-      offset = chunk.nextOffset;
+      const c = (await tool("get_page_text", { offset, maxChars: 6000 })).data as { text: string; totalChars: number; offset: number; truncated: boolean; nextOffset: number };
+      assert.deepEqual([c.offset, c.nextOffset], [offset, offset + c.text.length]);
+      full += c.text; total = c.totalChars;
+      if (!c.truncated) break;
+      offset = c.nextOffset;
     }
-    assert.equal(fullText.length, totalChars);
-    assert.ok(fullText.includes("Scoped Alpha"));
-    assert.ok(fullText.includes("Outside Gamma"));
-    assert.ok(fullText.includes("Line 0319"));
-
-    const scopedRes = await tool({ selector: "#scope" });
-    assert.equal(scopedRes.ok, true, scopedRes.error ?? scopedRes.summary);
-    const scoped = scopedRes.data as { text: string; truncated: boolean; nextOffset: number };
-    assert.equal(scoped.text.trim(), "Scoped Alpha Scoped Beta");
-    assert.equal(scoped.text.includes("Outside Gamma"), false);
-    assert.equal(scoped.truncated, false);
-    assert.equal(scoped.nextOffset, scoped.text.length);
-
-    const errorCases: Array<[Record<string, unknown>, string]> = [
-      [{ selector: "[[" }, "INVALID_SELECTOR"],
-      [{ selector: "#missing" }, "SELECTOR_NOT_FOUND"],
-      [{ maxChars: 16_001 }, "INVALID_ARGS"],
-      [{ offset: -1 }, "INVALID_ARGS"],
-    ];
-    for (const [args, errorCode] of errorCases) {
-      const res = await tool(args);
-      assert.equal(res.ok, false);
-      assert.equal(res.error, errorCode);
+    assert.ok(full.length === total && full.includes("Scoped Alpha") && full.includes("Outside Gamma") && full.includes("Line 0319"));
+    const scoped = (await tool("get_page_text", { selector: "#scope" })).data as { text: string; truncated: boolean; nextOffset: number };
+    assert.deepEqual([scoped.text.trim(), scoped.text.includes("Outside Gamma"), scoped.truncated, scoped.nextOffset], ["Scoped Alpha Scoped Beta", false, false, scoped.text.length]);
+    for (const [args, err] of [[{ selector: "[[" }, "INVALID_SELECTOR"], [{ selector: "#missing" }, "SELECTOR_NOT_FOUND"], [{ maxChars: 16_001 }, "INVALID_ARGS"], [{ offset: -1 }, "INVALID_ARGS"]] as const) {
+      const res = await tool("get_page_text", args);
+      assert.deepEqual([res.ok, res.error], [false, err]);
     }
-
-    const beforeScroll = await tool({ offset: 0, maxChars: 6000 });
+    const before = await tool("get_page_text", { offset: 0, maxChars: 6000 });
     await plugin.sendInput(device.id, [{ type: "scroll", x: 0.5, y: 0.5, deltaX: 0, deltaY: 2500 }]);
-    await new Promise<void>((resolve) => setTimeout(resolve, 150));
-    const afterScroll = await tool({ offset: 0, maxChars: 6000 });
-    assert.equal(beforeScroll.ok, true);
-    assert.equal(afterScroll.ok, true);
-    assert.equal((afterScroll.data as { text: string }).text, (beforeScroll.data as { text: string }).text);
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal((await tool("get_page_text", { offset: 0, maxChars: 6000 })).data?.text, before.data?.text);
   });
 
   it("keeps Retina stream on canonical DIP dims across keyframes and navigation while screenshots stay 2K", { skip: !hasBrowser, timeout: 40_000 }, async () => {
     await using cleanup = new AsyncDisposableStack();
-    const { plugin } = await setupPlugin(cleanup, "asd-chrome-retina-");
-    const baseUrl = await listenFixture(cleanup, http.createServer((req, res) => {
-      res.writeHead(200, { "content-type": "text/html" });
-      const label = req.url === "/two" ? "two" : "one";
-      res.end(`<body><p id="tick">${label}</p><script>setInterval(() => document.getElementById('tick').textContent = Date.now(), 40)</script></body>`);
-    }));
-    const device = await plugin.createDevice!({ name: "Retina stream", viewportWidth: 1920, viewportHeight: 1080, deviceScaleFactor: 2, headless: true });
-    assert.equal(device.capabilities.nativeWidth, 1920);
-    assert.equal(device.capabilities.nativeHeight, 1080);
-    const navigation = await plugin.callTool(device.id, "chrome-cdp", "navigate", { args: { url: baseUrl } });
-    assert.ok(navigation.ok && navigation.data?.committed, navigation.error ?? navigation.summary);
+    const { plugin, baseUrl, device, tool } = await startFixture(cleanup, "asd-chrome-retina-", (req, res) => {
+      res.writeHead(200, { "content-type": "text/html" }).end(`<body><p id="tick">${req.url === "/two" ? "two" : "one"}</p><script>setInterval(()=>tick.textContent=Date.now(),40)</script></body>`);
+    }, { viewportWidth: 1920, viewportHeight: 1080, deviceScaleFactor: 2 });
+    assert.deepEqual([device.capabilities.nativeWidth, device.capabilities.nativeHeight], [1920, 1080]);
     const { stream, sessions, samples } = await openCollectingStream(plugin, device.id);
     cleanup.defer(() => stream.close());
-    assert.equal(await waitUntil(() => samples.length >= 6), true, `Expected live frames, received ${samples.length}`);
+    assert.equal(await waitUntil(() => samples.length >= 6), true);
     await stream.requestKeyframe();
     assert.equal(await waitUntil(() => samples.length >= 8), true);
-    const nav2 = await plugin.callTool(device.id, "chrome-cdp", "navigate", { args: { url: `${baseUrl}/two` } });
-    assert.ok(nav2.ok && nav2.data?.committed, nav2.error ?? nav2.summary);
+    assert.ok((await tool("navigate", { url: `${baseUrl}/two` })).data?.committed);
     assert.equal(await waitUntil(() => samples.length >= 10, 4_000), true);
-    for (const dims of sessions) assert.deepEqual(dims, { width: 1920, height: 1080, isClientResize: false });
-    assert.equal(sessions.length, 1, "keyframe and navigation must not emit extra SESSION packets");
-    for (const sample of samples) {
-      assert.deepEqual(sample.session, { width: 1920, height: 1080 });
-      assert.deepEqual(sample.image, { width: 1920, height: 1080 });
-    }
+    assert.deepEqual(sessions, [{ width: 1920, height: 1080, isClientResize: false }]);
+    for (const s of samples) assert.deepEqual([s.session, s.image], [{ width: 1920, height: 1080 }, { width: 1920, height: 1080 }]);
     const shot = await plugin.screenshot(device.id);
-    assert.equal(shot.width, 2560);
-    assert.equal(shot.height, 1440);
-    assert.equal(shot.meta?.logicalWidth, 1920);
-    assert.equal(shot.meta?.logicalHeight, 1080);
+    assert.deepEqual([shot.width, shot.height, shot.meta?.logicalWidth, shot.meta?.logicalHeight], [2560, 1440, 1920, 1080]);
     await stream.close();
     await plugin.deleteDevice!(device.id);
   });
 
   it("emits one canonical SESSION per real resize and keeps live frames flowing", { skip: !hasBrowser, timeout: 45_000 }, async () => {
     await using cleanup = new AsyncDisposableStack();
-    const { plugin } = await setupPlugin(cleanup, "asd-chrome-resize-");
-    const baseUrl = await listenFixture(cleanup, http.createServer((_req, res) => {
-      res.writeHead(200, { "content-type": "text/html" });
-      res.end(`<body><p id="tick"></p><script>setInterval(() => document.getElementById('tick').textContent = Date.now(), 40)</script></body>`);
-    }));
-    const device = await plugin.createDevice!({ name: "Resize stream", viewportWidth: 1920, viewportHeight: 1080, deviceScaleFactor: 2, headless: true });
-    const navigation = await plugin.callTool(device.id, "chrome-cdp", "navigate", { args: { url: baseUrl } });
-    assert.ok(navigation.ok && navigation.data?.committed, navigation.error ?? navigation.summary);
+    const { plugin, device } = await startFixture(cleanup, "asd-chrome-resize-", (_req, res) => {
+      res.writeHead(200, { "content-type": "text/html" }).end(`<body><p id="tick"></p><script>setInterval(()=>tick.textContent=Date.now(),40)</script></body>`);
+    }, { viewportWidth: 1920, viewportHeight: 1080, deviceScaleFactor: 2 });
     const { stream, sessions, samples, frameCount } = await openCollectingStream(plugin, device.id);
     cleanup.defer(() => stream.close());
-    assert.equal(await waitUntil(() => frameCount() >= 2), true, "expected initial frames");
+    assert.equal(await waitUntil(() => frameCount() >= 2), true);
     assert.deepEqual(sessions, [{ width: 1920, height: 1080, isClientResize: false }]);
-    const resizeAndWait = async (width: number, height: number, expected: StreamDims, timeoutMs = 4_000) => {
-      await plugin.sendInput(device.id, [{ type: "resize", width, height }]);
+    for (const [w, h, ew, eh] of [[1440, 900, 1440, 900], [1920, 1080, 1920, 1080], [2560, 1440, 1920, 1080]] as const) {
+      await plugin.sendInput(device.id, [{ type: "resize", width: w, height: h }]);
       const before = frameCount();
-      const last = () => sessions.at(-1);
-      assert.equal(
-        await waitUntil(() => frameCount() >= before + 2 && last()?.width === expected.width && last()?.height === expected.height, timeoutMs),
-        true,
-        `expected frames after resize ${width}x${height}`,
-      );
-    };
-    await resizeAndWait(1440, 900, { width: 1440, height: 900 });
-    assert.equal(sessions.length, 2);
-    assert.deepEqual(sessions[1], { width: 1440, height: 900, isClientResize: true });
-    const after1440 = samples.slice(samples.findIndex((s) => s.session?.width === 1440));
-    assert.ok(after1440.length >= 2);
-    for (const sample of after1440) {
-      assert.deepEqual(sample.session, { width: 1440, height: 900 });
-      assert.deepEqual(sample.image, { width: 1440, height: 900 });
+      assert.equal(await waitUntil(() => frameCount() >= before + 2 && sessions.at(-1)?.width === ew && sessions.at(-1)?.height === eh, 4_000), true, `resize ${w}x${h}`);
+      assert.deepEqual(sessions.at(-1), { width: ew, height: eh, isClientResize: true });
     }
-    await resizeAndWait(1920, 1080, { width: 1920, height: 1080 });
-    assert.equal(sessions.length, 3);
-    assert.deepEqual(sessions[2], { width: 1920, height: 1080, isClientResize: true });
-    // Same canonical stream dims (2560x1440@2 caps at 1920x1080): guard must not drop new frames.
-    await resizeAndWait(2560, 1440, { width: 1920, height: 1080 }, 2_000);
     assert.equal(sessions.length, 4);
-    assert.deepEqual(sessions[3], { width: 1920, height: 1080, isClientResize: true });
-    for (const sample of samples) assert.deepEqual(sample.image, sample.session);
+    for (const s of samples) assert.deepEqual(s.image, s.session);
     await stream.close();
     await plugin.deleteDevice!(device.id);
   });
 
   it("keeps non-standard viewport stream canonical and screenshot clip at its fixed point", { skip: !hasBrowser, timeout: 35_000 }, async () => {
     await using cleanup = new AsyncDisposableStack();
-    const { plugin } = await setupPlugin(cleanup, "asd-chrome-nonstd-");
-    const baseUrl = await listenFixture(cleanup, http.createServer((_req, res) => {
-      res.writeHead(200, { "content-type": "text/html" });
-      res.end(`<body><p id="tick"></p><script>setInterval(() => document.getElementById('tick').textContent = Date.now(), 40)</script></body>`);
-    }));
-    const device = await plugin.createDevice!({ name: "Non-standard stream", viewportWidth: 1366, viewportHeight: 768, deviceScaleFactor: 2, headless: true });
-    const navigation = await plugin.callTool(device.id, "chrome-cdp", "navigate", { args: { url: baseUrl } });
-    assert.ok(navigation.ok && navigation.data?.committed, navigation.error ?? navigation.summary);
+    const { plugin, device } = await startFixture(cleanup, "asd-chrome-nonstd-", (_req, res) => {
+      res.writeHead(200, { "content-type": "text/html" }).end(`<body><p id="tick"></p><script>setInterval(()=>tick.textContent=Date.now(),40)</script></body>`);
+    }, { viewportWidth: 1366, viewportHeight: 768, deviceScaleFactor: 2 });
     const { stream, sessions, samples } = await openCollectingStream(plugin, device.id);
     cleanup.defer(() => stream.close());
     assert.equal(await waitUntil(() => samples.length >= 4), true);
     await stream.requestKeyframe();
     assert.equal(await waitUntil(() => samples.length >= 6, 3_000), true);
     assert.deepEqual(sessions, [{ width: 1366, height: 768, isClientResize: false }]);
-    for (const sample of samples) {
-      assert.deepEqual(sample.session, { width: 1366, height: 768 });
-      assert.deepEqual(sample.image, { width: 1366, height: 768 });
-    }
+    for (const s of samples) assert.deepEqual([s.session, s.image], [{ width: 1366, height: 768 }, { width: 1366, height: 768 }]);
     const shot = await plugin.screenshot(device.id);
-    assert.equal(shot.width, 2559);
-    assert.equal(shot.height, 1439);
-    assert.equal(shot.meta?.logicalWidth, 1366);
-    assert.equal(shot.meta?.logicalHeight, 768);
+    assert.deepEqual([shot.width, shot.height, shot.meta?.logicalWidth, shot.meta?.logicalHeight], [2559, 1439, 1366, 768]);
     await stream.close();
     await plugin.deleteDevice!(device.id);
   });
 
   it("exposes generic form-control state via get_page_text and locate_elements without leaking secrets", { skip: !hasBrowser, timeout: 30_000 }, async () => {
     await using cleanup = new AsyncDisposableStack();
-    const { plugin } = await setupPlugin(cleanup, "asd-chrome-form-");
-    const baseUrl = await listenFixture(cleanup, http.createServer((_req, res) => {
-      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-      res.end(`<!doctype html><html><head><title>Form Fixture</title></head><body><form>
-        <label for="fullname" style="position:fixed;left:20px;top:20px">Full name</label>
-        <input id="fullname" name="fullname" type="text" value="Alpha" style="position:fixed;left:120px;top:20px;width:180px;height:30px">
-        <label for="secret" style="position:fixed;left:20px;top:60px">Secret</label>
-        <input id="secret" name="secret" type="password" value="hunter2" style="position:fixed;left:120px;top:60px;width:180px;height:30px">
-        <input id="csrf" name="csrf" type="hidden" value="hidden-token">
-        <textarea id="notes" name="notes" style="position:fixed;left:20px;top:100px;width:180px;height:40px">Line one</textarea>
-        <select id="pick" name="pick" style="position:fixed;left:20px;top:150px;width:140px;height:30px">
-          <option value="a">Alpha Option</option><option value="b" selected>Beta Option</option>
-        </select>
-        <div id="choices" style="position:fixed;left:20px;top:200px">
-          <input id="choice-1" type="radio" name="choice" value="1" style="display:none"><label for="choice-1" style="display:inline-block;width:80px;height:24px">Choice One</label>
-          <input id="choice-2" type="radio" name="choice" value="2" checked style="display:none"><label for="choice-2" style="display:inline-block;width:80px;height:24px">Choice Two</label>
-        </div>
-        <input id="agree" type="checkbox" checked style="position:fixed;left:20px;top:240px;width:20px;height:20px">
-        <label for="agree" style="position:fixed;left:45px;top:240px;width:120px;height:20px">Agree</label>
+    const { plugin, device, tool } = await startFixture(cleanup, "asd-chrome-form-", (_req, res) => {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(`<!doctype html><html><head><title>Form Fixture</title></head><body><form>
+        <label for="fullname" style="position:fixed;left:20px;top:20px">Full name</label><input id="fullname" name="fullname" type="text" value="Alpha" style="position:fixed;left:120px;top:20px;width:180px;height:30px">
+        <label for="secret" style="position:fixed;left:20px;top:60px">Secret</label><input id="secret" name="secret" type="password" value="hunter2" style="position:fixed;left:120px;top:60px;width:180px;height:30px">
+        <input id="csrf" name="csrf" type="hidden" value="hidden-token"><textarea id="notes" name="notes" style="position:fixed;left:20px;top:100px;width:180px;height:40px">Line one</textarea>
+        <select id="pick" name="pick" style="position:fixed;left:20px;top:150px;width:140px;height:30px"><option value="a">Alpha Option</option><option value="b" selected>Beta Option</option></select>
+        <div style="position:fixed;left:20px;top:200px"><input id="choice-1" type="radio" name="choice" value="1" style="display:none"><label for="choice-1" style="display:inline-block;width:80px;height:24px">Choice One</label><input id="choice-2" type="radio" name="choice" value="2" checked style="display:none"><label for="choice-2" style="display:inline-block;width:80px;height:24px">Choice Two</label></div>
+        <input id="agree" type="checkbox" checked style="position:fixed;left:20px;top:240px;width:20px;height:20px"><label for="agree" style="position:fixed;left:45px;top:240px;width:120px;height:20px">Agree</label>
         <div role="radio" aria-checked="true" aria-label="Aria Choice" style="position:fixed;left:20px;top:280px;width:100px;height:24px"></div>
         <div role="checkbox" aria-checked="false" aria-label="Aria Toggle" style="position:fixed;left:20px;top:310px;width:100px;height:24px"></div>
       </form></body></html>`);
-    }));
-    const device = await plugin.createDevice!({ name: "Form fixture", viewportWidth: 800, viewportHeight: 600, deviceScaleFactor: 1, headless: true });
-    const tool = (name: string, args: Record<string, unknown> = {}) => plugin.callTool(device.id, "chrome-cdp", name, { args });
-    const navigation = await tool("navigate", { url: baseUrl });
-    assert.ok(navigation.ok && navigation.data?.committed, navigation.error ?? navigation.summary);
-    type ControlFact = { tag: string; type?: string; role?: string; id?: string; name?: string; label?: string; value?: string; checked?: boolean; selectedText?: string };
-    const pageText = await tool("get_page_text");
-    assert.equal(pageText.ok, true, pageText.error ?? pageText.summary);
-    const controls = (pageText.data?.controls as ControlFact[] | undefined) ?? [];
+    });
+    type ControlFact = { id?: string; type?: string; role?: string; label?: string; value?: string; checked?: boolean; selectedText?: string };
+    const controls = ((await tool("get_page_text")).data?.controls as ControlFact[]) ?? [];
     const byId = (id: string) => controls.find((c) => c.id === id);
-    assert.equal(byId("fullname")?.value, "Alpha");
-    assert.equal(byId("secret")?.type, "password");
-    assert.equal(byId("secret")?.value, undefined);
-    assert.equal(byId("csrf"), undefined);
-    assert.equal(byId("notes")?.value, "Line one");
-    assert.equal(byId("pick")?.value, "b");
-    assert.equal(byId("pick")?.selectedText, "Beta Option");
-    assert.equal(byId("choice-1")?.checked, false);
-    assert.equal(byId("choice-2")?.checked, true);
-    assert.equal(byId("choice-2")?.label, "Choice Two");
-    assert.equal(byId("agree")?.checked, true);
-    assert.ok(controls.some((c) => c.role === "radio" && c.label === "Aria Choice" && c.checked === true));
-    assert.ok(controls.some((c) => c.role === "checkbox" && c.label === "Aria Toggle" && c.checked === false));
-    const serializedControls = JSON.stringify(controls);
-    assert.equal(serializedControls.includes("hunter2") || serializedControls.includes("hidden-token"), false);
-    const inputText = await tool("get_page_text", { selector: "#fullname" });
-    assert.equal((inputText.data?.controls as ControlFact[] | undefined)?.[0]?.value, "Alpha");
-    const passwordText = await tool("get_page_text", { selector: "#secret" });
-    assert.equal(JSON.stringify(passwordText.data).includes("hunter2"), false);
-    const labelText = await tool("get_page_text", { selector: 'label[for="choice-2"]' });
-    const labelControl = (labelText.data?.controls as ControlFact[] | undefined)?.[0];
-    assert.deepEqual({ id: labelControl?.id, checked: labelControl?.checked }, { id: "choice-2", checked: true });
-    type LocatedFact = { tag: string; text: string; checked?: boolean; selected?: boolean; value?: string };
-    const locate = async (text: string) => {
-      const res = await tool("locate_elements", { text });
-      assert.equal(res.ok, true, res.error ?? res.summary);
-      return ((res.data?.elements as LocatedFact[] | undefined) ?? []);
-    };
-    const choiceOne = (await locate("Choice One")).find((el) => el.tag === "label")!;
-    assert.equal(choiceOne.checked, false);
-    assert.equal(choiceOne.value, "1");
-    const choiceTwo = (await locate("Choice Two")).find((el) => el.tag === "label")!;
-    assert.equal(choiceTwo.checked, true);
-    assert.equal(choiceTwo.value, "2");
-    const fullnameLabel = (await locate("Full name")).find((el) => el.tag === "label")!;
-    assert.equal(fullnameLabel.value, "Alpha");
-    const secretLabel = (await locate("Secret")).find((el) => el.tag === "label")!;
-    assert.equal(secretLabel.value, undefined);
-    assert.equal(JSON.stringify(secretLabel).includes("hunter2"), false);
-    const ariaChoice = (await locate("Aria Choice")).find((el) => el.text.includes("Aria Choice"))!;
-    assert.equal(ariaChoice.checked, true);
-    const ariaToggle = (await locate("Aria Toggle")).find((el) => el.text.includes("Aria Toggle"))!;
-    assert.equal(ariaToggle.checked, false);
+    assert.deepEqual([byId("fullname")?.value, byId("secret")?.type, byId("secret")?.value, byId("csrf"), byId("notes")?.value, byId("pick")?.value, byId("pick")?.selectedText, byId("choice-1")?.checked, byId("choice-2")?.checked, byId("choice-2")?.label, byId("agree")?.checked], ["Alpha", "password", undefined, undefined, "Line one", "b", "Beta Option", false, true, "Choice Two", true]);
+    assert.ok(controls.some((c) => c.role === "radio" && c.label === "Aria Choice" && c.checked === true) && controls.some((c) => c.role === "checkbox" && c.label === "Aria Toggle" && c.checked === false));
+    assert.equal(/hunter2|hidden-token/.test(JSON.stringify(controls)), false);
+    assert.equal(((await tool("get_page_text", { selector: "#fullname" })).data?.controls as ControlFact[])?.[0]?.value, "Alpha");
+    assert.equal(JSON.stringify((await tool("get_page_text", { selector: "#secret" })).data).includes("hunter2"), false);
+    const lc = ((await tool("get_page_text", { selector: 'label[for="choice-2"]' })).data?.controls as ControlFact[])?.[0];
+    assert.deepEqual({ id: lc?.id, checked: lc?.checked }, { id: "choice-2", checked: true });
+    type LocatedFact = { tag: string; text: string; checked?: boolean; value?: string };
+    const locate = async (text: string) => ((await tool("locate_elements", { text })).data?.elements as LocatedFact[]) ?? [];
+    assert.deepEqual([(await locate("Choice One")).find((e) => e.tag === "label")?.checked, (await locate("Choice One")).find((e) => e.tag === "label")?.value], [false, "1"]);
+    assert.deepEqual([(await locate("Choice Two")).find((e) => e.tag === "label")?.checked, (await locate("Choice Two")).find((e) => e.tag === "label")?.value], [true, "2"]);
+    assert.equal((await locate("Full name")).find((e) => e.tag === "label")?.value, "Alpha");
+    const secretLbl = (await locate("Secret")).find((e) => e.tag === "label")!;
+    assert.ok(secretLbl.value === undefined && !JSON.stringify(secretLbl).includes("hunter2"));
+    assert.deepEqual([(await locate("Aria Choice"))[0]?.checked, (await locate("Aria Toggle"))[0]?.checked], [true, false]);
+    await plugin.deleteDevice!(device.id);
+  });
+
+  it("stages clipboard for paste shortcuts, retains long-placeholder textareas, and penetrates same-origin iframes", { skip: !hasBrowser, timeout: 35_000 }, async () => {
+    await using cleanup = new AsyncDisposableStack();
+    const longPlaceholder = `Enter detailed description here ${"alpha beta gamma ".repeat(8)}end`.trim();
+    assert.ok(longPlaceholder.length > 130);
+    const { plugin, device, tool } = await startFixture(cleanup, "asd-chrome-iframe-clip-", (req, res) => {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      if (req.url === "/frame") {
+        res.end(`<!doctype html><html><body style="margin:0"><textarea id="ftxt" style="position:fixed;left:10px;top:10px;width:240px;height:60px"></textarea><div id="scrollbox" style="position:fixed;left:10px;top:80px;width:240px;height:100px;overflow-y:overlay"><div id="inside-frame" style="height:480px">Iframe Inner Text</div></div><div id="clipped" style="position:absolute;left:10px;top:900px;width:100px;height:30px">OffscreenFrameBtn</div></body></html>`);
+        return;
+      }
+      res.end(`<!doctype html><html><body style="margin:0"><textarea id="top-ta" placeholder="${longPlaceholder}" style="position:fixed;left:20px;top:20px;width:300px;height:80px"></textarea><iframe id="sub" src="/frame" style="position:fixed;left:20px;top:130px;width:300px;height:220px;border:4px solid #333;padding:6px"></iframe></body></html>`);
+    });
+    // Long placeholder textarea must be retained with truncated label (<= 120 chars).
+    const tas = ((await tool("locate_elements", { tag: "textarea" })).data?.elements as Array<{ text: string; cx: number; cy: number }>) ?? [];
+    assert.ok(tas.length >= 1 && tas[0]!.text.length <= 120 && tas[0]!.text.startsWith("Enter detailed description"));
+    // Clipped offscreen iframe element must not appear.
+    assert.equal((((await tool("locate_elements", { text: "OffscreenFrameBtn" })).data?.elements as unknown[]) ?? []).length, 0);
+    // get_page_text(selector=...) finds selector inside same-origin iframe.
+    const frameText = await tool("get_page_text", { selector: "#inside-frame" });
+    assert.ok(frameText.ok && String(frameText.data?.text ?? "").includes("Iframe Inner Text"), frameText.summary);
+    // Scroll inside same-origin iframe (with overflow-y: overlay) returns scrollMoved: true.
+    const scrollRes = await plugin.sendInput(device.id, [{ type: "scroll", x: 150 / 800, y: 260 / 600, deltaX: 0, deltaY: 160 }]);
+    assert.equal(scrollRes.ok, true);
+    assert.equal(scrollRes.scrollMoved, true, scrollRes.scrollFeedback);
+    assert.ok(!(scrollRes.scrollFeedback ?? "").includes("not_vertically_scrollable"));
+    // clipboard(paste: false) + Ctrl+V pastes multi-line text into top-doc textarea.
+    const multi = "line one\nline two\nline three";
+    await plugin.sendInput(device.id, [
+      { type: "pointer", action: "down", x: 100 / 800, y: 50 / 600, button: "left" },
+      { type: "pointer", action: "up", x: 100 / 800, y: 50 / 600, button: "left" },
+      { type: "clipboard", text: multi, paste: false },
+      { type: "key", key: "v", modifiers: ["ctrl"], action: "press" },
+    ]);
+    assert.equal(((await tool("get_page_text", { selector: "#top-ta" })).data?.controls as Array<{ value?: string }>)?.[0]?.value, multi);
+    // Focus iframe textarea -> activeInIframe reported + Paste key injects staged text.
+    await plugin.sendInput(device.id, [
+      { type: "pointer", action: "down", x: 100 / 800, y: 170 / 600, button: "left" },
+      { type: "pointer", action: "up", x: 100 / 800, y: 170 / 600, button: "left" },
+      { type: "key", key: "Paste", action: "press" },
+    ]);
+    assert.equal((await tool("page_diagnostics")).data?.activeInIframe, true);
+    assert.equal(((await tool("get_page_text", { selector: "#ftxt" })).data?.controls as Array<{ value?: string }>)?.[0]?.value, multi);
+    // clipboard(paste: true) also inserts into the focused iframe textarea.
+    await plugin.sendInput(device.id, [{ type: "clipboard", text: "\nappended", paste: true }]);
+    assert.equal(((await tool("get_page_text", { selector: "#ftxt" })).data?.controls as Array<{ value?: string }>)?.[0]?.value, `${multi}\nappended`);
     await plugin.deleteDevice!(device.id);
   });
 });

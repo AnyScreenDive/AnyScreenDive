@@ -200,6 +200,10 @@ class OspDeviceBackend:
         return hdrs
 
     @property
+    def _stopped(self) -> bool:
+        return self._stopping
+
+    @property
     def control_connected(self) -> bool:
         return self._control_connected
 
@@ -502,8 +506,10 @@ class OspDeviceBackend:
         raw_b64 = str(payload.get("dataBase64") or "")
         img_bytes = base64.b64decode(raw_b64) if raw_b64 else b""
         dims = parse_jpeg_dimensions(img_bytes) if img_bytes else None
-        w = int(payload.get("width") or (dims[0] if dims else 0))
-        h = int(payload.get("height") or (dims[1] if dims else 0))
+        if not img_bytes or dims is None or (img_bytes[:2] == b"\xff\xd8" and img_bytes[-2:] != b"\xff\xd9"):
+            raise ValueError("OSP screenshot returned empty or corrupt image frame")
+        w = int(payload.get("width") or dims[0])
+        h = int(payload.get("height") or dims[1])
         self._apply_meta(payload.get("meta"), payload.get("generation"))
         meta: dict[str, Any] = {"target_generation": self._generation, "target_id": self._target_id}
         if self._current_url:
@@ -518,6 +524,8 @@ class OspDeviceBackend:
         expected_generation: int | None = None,
     ) -> ControlResult:
         t0 = time.perf_counter()
+        self.last_scroll_feedback = ""
+        self.last_scroll_moved = True
         url = build_device_http_url(self.base_url, self.plugin_id, self.device_id, "/input")
         body: dict[str, Any] = {"events": events}
         eff_gen = self._generation if expected_generation is None else expected_generation

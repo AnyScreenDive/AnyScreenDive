@@ -30,14 +30,22 @@ DEFAULT_SHUTDOWN_TIMEOUT_S = 5.0
 DEFAULT_RECOVERY_STAGE_MAX_STEPS = 16
 STATUS_MAP: dict[str, StageStatus] = {
     "completed": "pass",
-    "impossible": "impossible",
+    "impossible": "inconclusive",
+    "inconclusive": "inconclusive",
     "max_steps": "max_steps",
     "timeout": "timeout",
     "wall_budget": "timeout",
+    "budget_exhausted": "timeout",
+    "llm_timeout": "timeout",
     "error": "error",
     "stopped": "fail",
     "paused": "fail",
 }
+SPLITTER_MAX_WALL_SHARE = 0.35
+SPLITTER_MAX_WALL_CAP_S = 60.0
+AUDIT_DRAIN_RESERVE_SHARE = 0.15
+AUDIT_DRAIN_RESERVE_MAX_S = 25.0
+AUDIT_DRAIN_RESERVE_MIN_S = 5.0
 
 
 @dataclass
@@ -222,6 +230,35 @@ def wall_deadline_monotonic(run_started_mono: float | None, max_wall_sec: float)
     if run_started_mono is None or max_wall_sec <= 0:
         return None
     return float(run_started_mono) + float(max_wall_sec)
+
+
+def splitter_budget_cap_s(max_wall_sec: float, remaining_s: float) -> float:
+    """Cap splitter's wall-clock share so it never consumes the full run budget."""
+    rem = max(0.5, float(remaining_s))
+    if max_wall_sec <= 0:
+        return rem
+    share_cap = max(1.0, min(SPLITTER_MAX_WALL_CAP_S, float(max_wall_sec) * SPLITTER_MAX_WALL_SHARE))
+    return min(rem, share_cap)
+
+
+def audit_drain_reserve_s(max_wall_sec: float, *, enable_audit: bool) -> float:
+    """Return the bounded tail time slice reserved for `drain_auditor()`."""
+    if not enable_audit or max_wall_sec <= 0:
+        return 0.0
+    total = float(max_wall_sec)
+    if total <= 20.0:
+        return min(AUDIT_DRAIN_RESERVE_MAX_S, total * 0.25)
+    return min(AUDIT_DRAIN_RESERVE_MAX_S, max(AUDIT_DRAIN_RESERVE_MIN_S, total * AUDIT_DRAIN_RESERVE_SHARE))
+
+
+def exec_deadline_monotonic(
+    run_started_mono: float | None, max_wall_sec: float, *, enable_audit: bool
+) -> float | None:
+    """Return the stage execution deadline leaving a reserved tail slice for audit draining."""
+    wall_dl = wall_deadline_monotonic(run_started_mono, max_wall_sec)
+    if wall_dl is None:
+        return None
+    return wall_dl - audit_drain_reserve_s(max_wall_sec, enable_audit=enable_audit)
 
 
 def remaining_budget_s(deadline: float | None) -> float | None:

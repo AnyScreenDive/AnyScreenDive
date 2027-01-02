@@ -477,27 +477,16 @@ def test_structured_llm_slot_id_and_fallback_fn() -> None:
         return len(fb_calls) == 1
 
     try:
-        res = asyncio.run(
-            call_structured_json_with_repair(
-                base_messages=[{"role": "user", "content": "hi"}],
-                validator=lambda obj: obj,
-                base_url=base,
-                api_key="test-key",
-                model="local-model",
-                stateful_kv=True,
-                slot_id=3,
-                max_repair_rounds=0,
-                fallback_fn=_fallback,
-            )
-        )
+        res = asyncio.run(call_structured_json_with_repair(
+            base_messages=[{"role": "user", "content": "hi"}], validator=lambda obj: obj,
+            base_url=base, api_key="test-key", model="local-model",
+            stateful_kv=True, slot_id=3, max_repair_rounds=0, fallback_fn=_fallback,
+        ))
     finally:
         srv.shutdown()
         srv.server_close()
-
-    assert res.value == {"ok": True}
-    assert len(seen_payloads) == 2
-    assert seen_payloads[0]["id_slot"] == 3
-    assert seen_payloads[1]["id_slot"] == 3
+    assert res.value == {"ok": True} and len(seen_payloads) == 2
+    assert seen_payloads[0]["id_slot"] == 3 and seen_payloads[1]["id_slot"] == 3
     assert len(fb_calls) == 1 and fb_calls[0][0] == 400
 
 
@@ -509,12 +498,7 @@ def test_splitter_post_normalize_plan_hook(tmp_path: Path) -> None:
         plan.steps[0].action = f"[hooked] {plan.steps[0].action}"
         return plan
 
-    direct = _normalize_plan(
-        {"steps": [{"index": 1, "action": "tap button"}]},
-        None,
-        raw_goal="demo",
-        post_normalize_plan=_hook,
-    )
+    direct = _normalize_plan({"steps": [{"index": 1, "action": "tap button"}]}, None, raw_goal="demo", post_normalize_plan=_hook)
     assert direct.steps[0].action == "[hooked] tap button"
 
     class _Handler(BaseHTTPRequestHandler):
@@ -522,10 +506,8 @@ def test_splitter_post_normalize_plan_hook(tmp_path: Path) -> None:
             del format, args
 
         def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length") or "0")
-            self.rfile.read(length)
-            payload = {"steps": [{"index": 1, "action": "open settings", "assert_spec": ""}]}
-            raw = json.dumps({"choices": [{"message": {"content": json.dumps(payload)}}]}).encode()
+            self.rfile.read(int(self.headers.get("Content-Length") or "0"))
+            raw = json.dumps({"choices": [{"message": {"content": json.dumps({"steps": [{"index": 1, "action": "open settings", "assert_spec": ""}]})}}]}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
@@ -534,85 +516,37 @@ def test_splitter_post_normalize_plan_hook(tmp_path: Path) -> None:
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    base = f"http://127.0.0.1:{srv.server_address[1]}/v1"
-    cache_dir = tmp_path / "split_cache"
+    base, cache_dir = f"http://127.0.0.1:{srv.server_address[1]}/v1", tmp_path / "split_cache"
     try:
-        p1 = asyncio.run(
-            split_case_intent(
-                "Open settings page",
-                base_url=base,
-                api_key="k",
-                model="m",
-                cache_dir=cache_dir,
-                use_cache=True,
-                max_repair_rounds=0,
-                post_normalize_plan=_hook,
-            )
-        )
-        p2 = asyncio.run(
-            split_case_intent(
-                "Open settings page",
-                base_url=base,
-                api_key="k",
-                model="m",
-                cache_dir=cache_dir,
-                use_cache=True,
-                max_repair_rounds=0,
-                post_normalize_plan=_hook,
-            )
-        )
-        p3 = asyncio.run(
-            replan_case_intent(
-                "Open settings page",
-                replan_reason="retry",
-                base_url=base,
-                api_key="k",
-                model="m",
-                max_repair_rounds=0,
-                post_normalize_plan=_hook,
-            )
-        )
+        p1 = asyncio.run(split_case_intent("Open settings page", base_url=base, api_key="k", model="m", cache_dir=cache_dir, use_cache=True, max_repair_rounds=0, post_normalize_plan=_hook))
+        p2 = asyncio.run(split_case_intent("Open settings page", base_url=base, api_key="k", model="m", cache_dir=cache_dir, use_cache=True, max_repair_rounds=0, post_normalize_plan=_hook))
+        p3 = asyncio.run(replan_case_intent("Open settings page", replan_reason="retry", base_url=base, api_key="k", model="m", max_repair_rounds=0, post_normalize_plan=_hook))
     finally:
         srv.shutdown()
         srv.server_close()
-
-    assert p1.steps[0].action == "[hooked] open settings"
-    assert p2.steps[0].action == "[hooked] open settings"
-    assert p3.steps[0].action == "[hooked] open settings"
+    assert p1.steps[0].action == p2.steps[0].action == p3.steps[0].action == "[hooked] open settings"
     assert len(calls) == 4
 
 
 def test_unified_html_report_brand_theme_hooks(tmp_path: Path) -> None:
     run_dir = tmp_path / "report_run"
     run_dir.mkdir()
-    (run_dir / "summary.json").write_text(
-        json.dumps({"run_id": "report_run", "platform": "android", "ok": True, "outcome": "pass", "stages": []}),
-        encoding="utf-8",
-    )
+    (run_dir / "summary.json").write_text(json.dumps({"run_id": "report_run", "platform": "android", "ok": True, "outcome": "pass", "stages": []}), encoding="utf-8")
     register_report_brand_theme(None)
     try:
         default_html = render_unified_html_report(run_dir)
-        assert 'data-theme="light"' in default_html
-        assert "AnyScreenDive Automation Report · Skydive Report" in default_html
+        assert 'data-theme="light"' in default_html and "AnyScreenDive Automation Report · Skydive Report" in default_html
         assert 'class="brand-badge"' not in default_html
-
         custom = ReportBrandTheme(
-            report_title_suffix="Custom Suite",
-            default_report_title="Custom Title",
-            default_theme="dark",
-            extra_css=".custom{color:red}</style><script>bad()</script>",
-            brand_label="ACME",
+            report_title_suffix="Custom Suite", default_report_title="Custom Title",
+            default_theme="dark", extra_css=".custom{color:red}</style><script>bad()</script>", brand_label="ACME",
         )
         custom_html = render_unified_html_report(run_dir, brand_theme=custom)
-        assert 'data-theme="dark"' in custom_html
-        assert "Custom Title · Custom Suite" in custom_html
-        assert '<span class="brand-badge">ACME</span>' in custom_html
-        assert "<\\/style><script>bad()</script>" in custom_html
-
+        assert 'data-theme="dark"' in custom_html and "Custom Title · Custom Suite" in custom_html
+        assert '<span class="brand-badge">ACME</span>' in custom_html and "<\\/style><script>bad()</script>" in custom_html
         register_report_brand_theme(ReportBrandTheme(report_title_suffix="Registered Brand", brand_label="LAB"))
         reg_html = render_unified_html_report(run_dir)
-        assert "Registered Brand" in reg_html
-        assert '<span class="brand-badge">LAB</span>' in reg_html
+        assert "Registered Brand" in reg_html and '<span class="brand-badge">LAB</span>' in reg_html
     finally:
         register_report_brand_theme(None)
 
@@ -900,13 +834,15 @@ def test_dom_feedback_preserves_tag_and_in_stage_image_compaction() -> None:
             self._prefix_epoch = 0
 
     rt = ExtSkyDiveRuntime.__new__(ExtSkyDiveRuntime)
-    rt.stateful_kv = False
-    rt.llm = type("L", (), {"stateful_kv": False})()
+    rt.stateful_kv, rt.llm = False, type("L", (), {"stateful_kv": False})()
     rt.memory = _Mem(12)  # type: ignore[assignment]
+    rt._finalized_turn_idx, rt._last_stage_goal = 0, "Goal line 1\nGoal line 2"
     pruned = rt._compact_in_stage_images(stage_start_turn=0, keep_recent=7)
     assert pruned == 4 and rt.memory._turns[0].frame is not None
-    assert all(rt.memory._turns[i].frame is None and "[archived img seq=" in rt.memory._turns[i].text for i in range(1, 5))
+    assert all(rt.memory._turns[i].frame is None and rt.memory._turns[i].text == f"step {i}" for i in range(1, 5))
     assert all(rt.memory._turns[i].frame is not None for i in range(5, 12))
+    rt.reset_stage_context()
+    assert all(rt.memory._turns[i].frame is None and rt.memory._turns[i].text == f"step {i}" for i in range(12))
 
 
 def test_composite_executor_nav_dedup_reload_right_click_and_ro_skip_settle() -> None:

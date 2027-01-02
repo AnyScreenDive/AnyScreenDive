@@ -1,3 +1,5 @@
+import { IFRAME_DOM_HELPERS_JS } from "./iframe-dom-helpers.ts";
+
 export interface LocatedElement {
   readonly text: string;
   readonly tag: string;
@@ -22,6 +24,8 @@ export interface PageStateSnapshot {
   readonly title: string;
   readonly viewport?: { readonly width: number; readonly height: number };
   readonly hasFocus?: boolean;
+  readonly activeTag?: string;
+  readonly activeInIframe?: boolean;
   readonly pendingImages?: number;
 }
 
@@ -154,16 +158,19 @@ const query = ${JSON.stringify(opts.query.trim())}.toLowerCase(), tagFilter = ${
 const qx = ${opts.cssX.toFixed(2)}, qy = ${opts.cssY.toFixed(2)}, rad = ${Math.max(16, opts.cssRadius).toFixed(2)};
 const scaleX = ${opts.scaleX.toFixed(6)}, scaleY = ${opts.scaleY.toFixed(6)}, cap = ${cap};
 ${DOM_LIB_JS}
+${IFRAME_DOM_HELPERS_JS}
 const readSelectOptions=${readSelectOptions.toString()};
 const seen=new Map();
+const visitedDocs=new Set([document]);
 const LOCATE_SEL='button,a,input,select,textarea,td,th,li,label,option,span,div,strong,b,em,small,code,p,h1,h2,h3,h4,h5,h6,footer,mark,summary,[role],svg,i,img,[aria-describedby],[aria-haspopup],[title]';
-const visit=(n,ox,oy,win)=>{
-  if(!n||n.nodeType!==1)return;
+const visit=(n,ox,oy,win,clip,depth)=>{
+  if(!n||n.nodeType!==1||depth>MAX_IFRAME_DEPTH)return;
   if(n.hasAttribute('inert')||n.getAttribute('aria-hidden')==='true')return;
   const cs=win.getComputedStyle(n);
   if(cs.visibility==='hidden'||cs.display==='none')return;
   if(n.matches&&n.matches(LOCATE_SEL)){
     const nt=tagUp(n),it=String(n.getAttribute('type')||'').toLowerCase(),isToggleInput=nt==='INPUT'&&(it==='checkbox'||it==='radio');
+    const isFormCtl=nt==='INPUT'||nt==='TEXTAREA'||nt==='SELECT';
     const tagOk=!tagFilter||nt.toLowerCase()===tagFilter;
     let gn=n;
     let skip=false;
@@ -175,22 +182,22 @@ const visit=(n,ox,oy,win)=>{
     if(!skip&&tagOk){
       const rawR=gn.getBoundingClientRect();
       const r={left:rawR.left+ox,top:rawR.top+oy,right:rawR.right+ox,bottom:rawR.bottom+oy,width:rawR.width,height:rawR.height};
-      if(r.width>=6&&r.height>=6&&inV(r)&&!(r.width>640&&r.height>260)){
+      if(r.width>=6&&r.height>=6&&inClip(r,clip)&&!(r.width>640&&r.height>260)){
         let lbl=labelOf(n,true); const st=stateOf(n),inter=isInteractive(n,win);
         if(!lbl&&hasXY&&!query&&inter){const bt=nt.toLowerCase();lbl=isToggleInput?\`\${bt}[\${it}]:\${st.checked?'checked':'unchecked'}\`:typeof st.checked==='boolean'?\`\${bt}:\${st.checked?'checked':'unchecked'}\`:(['svg','i','img'].includes(bt)||roleOf(n)==='img')?\`<\${bt}>(icon)\`:\`<\${bt}>(interactive)\`;}
         if(!lbl&&tagFilter&&!query){const bt=nt.toLowerCase();lbl=typeof st.selectedText==='string'&&st.selectedText?\`select:\${st.selectedText}\`:\`<\${bt}>\`;}
         if(lbl){
           const low=lbl.toLowerCase(); let ex=false, okLen=false;
           if(!query){
-            okLen=lbl.length<=(tagFilter?120:40);
-          }else if((low===query?(ex=true,true):low.includes(query))&&lbl.length<=Math.max(80,query.length*4)){
+            okLen=isFormCtl||lbl.length<=(tagFilter?120:40);
+          }else if((low===query?(ex=true,true):low.includes(query))&&(isFormCtl||lbl.length<=Math.max(80,query.length*4))){
             okLen=true;
-          }else if(nt==='INPUT'||nt==='TEXTAREA'||nt==='SELECT'){
+          }else if(isFormCtl){
             const cands=[st.value,st.selectedText,n.getAttribute('placeholder'),n.getAttribute('aria-label'),n.getAttribute('title'),n.getAttribute('name'),n.getAttribute('id')];
             for(const cv of cands){
               if(typeof cv!=='string')continue;
               const cc=clean(cv);
-              if(cc&&cc.length<=Math.max(80,query.length*4)&&cc.toLowerCase().includes(query)){okLen=true;break;}
+              if(cc&&cc.toLowerCase().includes(query)){okLen=true;break;}
             }
           }
           const childMatch=okLen&&n.children&&Array.from(n.children).some((ch)=>{
@@ -205,7 +212,7 @@ const visit=(n,ox,oy,win)=>{
           if(okLen&&!childMatch){
             const cx=r.left+r.width/2,cy=r.top+r.height/2,d=hasXY?Math.hypot(cx-qx,cy-qy):0;
             if(!hasXY||d<=rad){
-              const e={text:lbl.slice(0,48),tag:tagRole(n),cx:Math.round(cx*scaleX),cy:Math.round(cy*scaleY),w:Math.round(r.width*scaleX),h:Math.round(r.height*scaleY),disabled:isDis(n),rank:ex?0:1,dist:d,area:r.width*r.height};
+              const e={text:lbl.slice(0,120),tag:tagRole(n),cx:Math.round(cx*scaleX),cy:Math.round(cy*scaleY),w:Math.round(r.width*scaleX),h:Math.round(r.height*scaleY),disabled:isDis(n),rank:ex?0:1,dist:d,area:r.width*r.height};
               if(typeof st.checked==='boolean')e.checked=st.checked;
               if(typeof st.selected==='boolean')e.selected=st.selected;
               if(typeof st.value==='string')e.value=st.value;
@@ -222,19 +229,20 @@ const visit=(n,ox,oy,win)=>{
       }
     }
   }
-  if(n.shadowRoot&&n.shadowRoot.children){for(const ch of n.shadowRoot.children)visit(ch,ox,oy,win);}
-  if(tagUp(n)==='IFRAME'){
-    try{const fd=n.contentDocument,fw=n.contentWindow;if(fd&&fw&&fd.body){const fr=n.getBoundingClientRect();visit(fd.body,ox+fr.left+(n.clientLeft||0),oy+fr.top+(n.clientTop||0),fw);}}catch{}
+  if(n.shadowRoot&&n.shadowRoot.children){for(const ch of n.shadowRoot.children)visit(ch,ox,oy,win,clip,depth);}
+  if(tagUp(n)==='IFRAME'&&depth<MAX_IFRAME_DEPTH){
+    try{const fd=n.contentDocument,fw=n.contentWindow;if(fd&&fw&&fd.body&&!visitedDocs.has(fd)){const m=frameContentMetrics(n,ox,oy,win,clip);if(m){visitedDocs.add(fd);visit(fd.body,m.ox,m.oy,fw,m.clip,depth+1);}}}catch{}
   }
-  if(n.children){for(const ch of n.children)visit(ch,ox,oy,win);}
+  if(n.children){for(const ch of n.children)visit(ch,ox,oy,win,clip,depth);}
 };
-if(document.body||document.documentElement)visit(document.body||document.documentElement,0,0,window);
+const rootClip={left:0,top:0,right:innerWidth,bottom:innerHeight};
+if(document.body||document.documentElement)visit(document.body||document.documentElement,0,0,window,rootClip,0);
 return Array.from(seen.values()).sort((a,b)=>(a.rank-b.rank)||(hasXY?a.dist-b.dist:((Math.round(a.cy/16)-Math.round(b.cy/16))||(a.cx-b.cx)))).slice(0,cap).map(({rank,dist,area,...rest})=>rest);
 })()`;
 }
 
 export function buildPageStateJs(): string {
-  return `(()=>{const b=document.body;const txt=(b&&b.innerText)||'';const pendingImages=Array.from(document.images||[]).filter((i)=>{if(!(i.currentSrc||i.src))return false;const r=i.getBoundingClientRect();return r.width>=32&&r.height>=32&&r.bottom>0&&r.top<innerHeight&&r.right>0&&r.left<innerWidth&&!i.complete;}).length;return {href:location.href,ready:document.readyState,title:document.title||'',len:txt.trim().length,links:document.querySelectorAll('a,button,input,select,textarea,[role="button"],[role="link"]').length,viewport:{width:window.innerWidth,height:window.innerHeight},hasFocus:document.hasFocus(),pendingImages};})()`;
+  return `(()=>{${IFRAME_DOM_HELPERS_JS}const b=document.body;const txt=(b&&b.innerText)||'';const pendingImages=Array.from(document.images||[]).filter((i)=>{if(!(i.currentSrc||i.src))return false;const r=i.getBoundingClientRect();return r.width>=32&&r.height>=32&&r.bottom>0&&r.top<innerHeight&&r.right>0&&r.left<innerWidth&&!i.complete;}).length;const act=deepActiveElement(document);const actDoc=act.doc||document;const hasFocus=Boolean(document.hasFocus()||(actDoc!==document&&typeof actDoc.hasFocus==='function'&&actDoc.hasFocus()));const activeTag=act.el&&act.el.tagName?String(act.el.tagName).toLowerCase():undefined;return {href:location.href,ready:document.readyState,title:document.title||'',len:txt.trim().length,links:document.querySelectorAll('a,button,input,select,textarea,[role="button"],[role="link"]').length,viewport:{width:window.innerWidth,height:window.innerHeight},hasFocus,...(activeTag?{activeTag}:{}),...(act.depth>0?{activeInIframe:true}:{}),pendingImages};})()`;
 }
 
 export const DEFAULT_PAGE_TEXT_MAX_CHARS = 4_000;
@@ -763,28 +771,28 @@ const slicePageText=${slicePageText.toString()};
 const readSelectOptions=${readSelectOptions.toString()};
 const extractPageFormControls=${extractPageFormControls.toString()};
 const compactPageFormControlsForText=${compactPageFormControlsForText.toString()};
+${IFRAME_DOM_HELPERS_JS}
 const sel=${selector};
 const maxChars=${maxChars}, offset=${offset}, wantControls=${includeControls ? "true" : "false"};
 let root=document.body||document.documentElement;
-if(sel){try{root=document.querySelector(sel);}catch{return {error:"INVALID_SELECTOR",selector:sel};}}
+let startDepth=0;
+const visitedDocs=new Set();
+if(sel){
+  const q=querySelectorAcrossFrames(sel,document);
+  if(q.error)return q;
+  root=q.root;
+  startDepth=q.depth||0;
+  if(q.visitedDocs)for(const d of q.visitedDocs)visitedDocs.add(d);
+}
 if(!root)return {error:"SELECTOR_NOT_FOUND",selector:sel};
-const MAX_IFRAME_DEPTH = 4;
 const textParts=[];
 const rawControls=[];
 let rawControlsTruncated=false;
-const visitedDocs=new Set();
 if(root.ownerDocument)visitedDocs.add(root.ownerDocument);
 const textOf=(n)=>{const t=n&&n.innerText!==undefined?n.innerText:(n&&n.textContent)||"";return String(t);};
-const isVisibleFrame=(el)=>{
-  try{
-    const win=(el.ownerDocument&&el.ownerDocument.defaultView)||window;
-    const cs=win.getComputedStyle(el);
-    return cs.display!=='none'&&cs.visibility!=='hidden';
-  }catch{return true;}
-};
 const pushNode=(node,depth,isRoot)=>{
   if(!node||depth>MAX_IFRAME_DEPTH)return;
-  const tag=node.tagName?String(node.tagName).toUpperCase():"";
+  const tag=frameTagUp(node);
   if(tag!=="IFRAME"||!isRoot){
     const txt=textOf(node);
     if(txt&&txt.trim())textParts.push(txt);
@@ -803,7 +811,6 @@ const pushNode=(node,depth,isRoot)=>{
   for(let i=0;i<frames.length;i+=1){
     const fr=frames[i];
     if(!fr||!isVisibleFrame(fr))continue;
-    if(fr.hasAttribute&&(fr.hasAttribute("inert")||fr.getAttribute("aria-hidden")==="true"))continue;
     try{
       const fd=fr.contentDocument;
       if(!fd||!fd.body||visitedDocs.has(fd))continue;
@@ -812,7 +819,7 @@ const pushNode=(node,depth,isRoot)=>{
     }catch{}
   }
 };
-pushNode(root,0,true);
+pushNode(root,startDepth,true);
 const raw=textParts.join("\\n");
 const formFacts={controls:rawControls,truncated:rawControlsTruncated};
 let bounded={controls:[],truncated:false};
@@ -839,7 +846,7 @@ export interface ScrollContainerSnapshot {
 }
 
 export function buildScrollSnapshotJs(x: number, y: number): string {
-  return `(()=>{const out=[];const seen=new Set();let el=document.elementFromPoint(${x.toFixed(1)},${y.toFixed(1)});const push=(n)=>{if(!n||seen.has(n))return;seen.add(n);out.push({scrollLeft:Number(n.scrollLeft||0),scrollTop:Number(n.scrollTop||0),maxX:Math.max(0,(n.scrollWidth||0)-(n.clientWidth||0)),maxY:Math.max(0,(n.scrollHeight||0)-(n.clientHeight||0))});};while(el&&el!==document.documentElement){push(el);el=el.parentElement;}push(document.scrollingElement||document.documentElement||document.body);return out;})()`;
+  return `(()=>{${IFRAME_DOM_HELPERS_JS}const out=[];const seen=new Set();const push=(n)=>{if(!n||seen.has(n))return;seen.add(n);out.push({scrollLeft:Number(n.scrollLeft||0),scrollTop:Number(n.scrollTop||0),maxX:Math.max(0,(n.scrollWidth||0)-(n.clientWidth||0)),maxY:Math.max(0,(n.scrollHeight||0)-(n.clientHeight||0))});};const stack=drillPointIntoFrames(${x.toFixed(1)},${y.toFixed(1)});for(let i=stack.length-1;i>=0;i-=1){const f=stack[i];let el=f.el;while(el&&el!==f.doc.documentElement){push(el);el=el.parentElement;}push(f.doc.scrollingElement||f.doc.documentElement||f.doc.body);}return out;})()`;
 }
 
 export function formatScrollFeedback(

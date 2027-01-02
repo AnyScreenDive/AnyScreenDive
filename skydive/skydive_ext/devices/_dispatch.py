@@ -73,9 +73,23 @@ async def dispatch_mobile_action(
             nx, ny = _xy()
             hold = 65 if getattr(backend, "platform", "") in ("ios", "harmony") else 40
             r1 = await backend.tap(nx, ny, hold_ms=hold)
-            await asyncio.sleep(0.06)
-            r2 = await backend.tap(nx, ny, hold_ms=hold)
-            ctrl = ControlResult(r1.ok and r2.ok, None if (r1.ok and r2.ok) else (r2.error or r1.error))
+            r1_raw = r1.raw if isinstance(getattr(r1, "raw", None), dict) else {}
+            r1_unk = (not r1.ok) and (
+                str(r1.error or "").strip().lower() == "outcome_unknown"
+                or r1_raw.get("outcome_unknown") is True
+                or r1_raw.get("outcomeUnknown") is True
+            )
+            if r1_unk:
+                ctrl = r1
+            else:
+                await asyncio.sleep(0.06)
+                r2 = await backend.tap(nx, ny, hold_ms=hold)
+                r2_raw = r2.raw if isinstance(getattr(r2, "raw", None), dict) else {}
+                ctrl = ControlResult(
+                    r1.ok and r2.ok,
+                    None if (r1.ok and r2.ok) else (r2.error or r1.error),
+                    raw=(r2_raw if not r2.ok else r1_raw) if not (r1.ok and r2.ok) else {},
+                )
         elif verb in ("drag", "swipe"):
             is_drag = verb == "drag"
             dur = max(120 if is_drag else 100, min(2_000, int(args.get("duration_ms", 300 if is_drag else 240))))
@@ -143,10 +157,19 @@ async def dispatch_mobile_action(
             details = raw.get("error_details") if isinstance(raw.get("error_details"), dict) else {
                 k: raw[k] for k in ("errorCode", "message", "httpStatus", "retryable", "outcomeUnknown", "outcome_unknown") if k in raw
             }
-            if details:
+            is_unk = bool(
+                str(ctrl.error or "").strip().lower() == "outcome_unknown"
+                or raw.get("outcome_unknown") is True
+                or raw.get("outcomeUnknown") is True
+                or (details and (details.get("outcome_unknown") is True or details.get("outcomeUnknown") is True))
+            )
+            if details or is_unk:
                 from skydive_ext.engine._runtime_alerts import ExtActionResult
 
-                return ExtActionResult(cmd, False, ctrl.error, elapsed, meta={"error_details": dict(details)})
+                meta_out: dict[str, Any] = {"error_details": dict(details)} if details else {}
+                if is_unk:
+                    meta_out.update({"outcome_unknown": True, "fatal": True})
+                return ExtActionResult(cmd, False, ctrl.error, elapsed, fatal=is_unk, outcome_unknown=is_unk, meta=meta_out)
         return ActionResult(cmd, ctrl.ok, ctrl.error, elapsed)
     except Exception as exc:
         return ActionResult(cmd, False, str(exc), (time.perf_counter() - t0) * 1000.0)

@@ -498,112 +498,7 @@ export function formatSkydiveResultSummary(
     if (fitsBudget(out)) return out;
   }
 
-  // 2. Remove duplicate assertion evidence (already present verbatim in assertion observed).
-  let prunedDuplicateAssertions = false;
-  for (const st of stageList()) {
-    if (!Array.isArray(st.assertions)) continue;
-    for (const a of st.assertions) {
-      const ar = asRec(a);
-      if (!ar || typeof ar.evidence !== "string" || typeof ar.observed !== "string") continue;
-      const ev = ar.evidence.trim();
-      const obs = ar.observed.trim();
-      if (ev && obs && obs.startsWith(ev)) {
-        delete ar.evidence;
-        prunedDuplicateAssertions = true;
-      }
-    }
-  }
-  if (prunedDuplicateAssertions) {
-    shortened.add("duplicate assertion evidence");
-    out = render(body);
-    if (fitsBudget(out)) return out;
-  }
-
-  const shrinkLongestStageField = (
-    fields: readonly string[],
-    shrinkOpts: { allowDelete?: boolean; minLen?: number; label?: string } = {},
-  ): boolean => {
-    let best: { obj: Record<string, unknown>; key: string; len: number } | null = null;
-    const visit = (obj: Record<string, unknown>) => {
-      for (const key of fields) {
-        const val = obj[key];
-        if (typeof val === "string" && val.length > (best?.len ?? 0)) {
-          best = { obj, key, len: val.length };
-        }
-      }
-    };
-    for (const st of stageList()) {
-      visit(st);
-      if (Array.isArray(st.assertions)) {
-        for (const a of st.assertions) {
-          const ar = asRec(a);
-          if (ar) visit(ar);
-        }
-      }
-    }
-    if (!best) return false;
-    const target: { obj: Record<string, unknown>; key: string; len: number } = best;
-    const minLen = shrinkOpts.minLen ?? 24;
-    const allowDelete = shrinkOpts.allowDelete !== false;
-    const oldVal = String(target.obj[target.key] ?? "");
-    if (target.len <= minLen) {
-      if (!allowDelete) return false;
-      delete target.obj[target.key];
-      shortened.add(shrinkOpts.label ?? "long text fields");
-      return true;
-    }
-    const nextLen = Math.max(minLen, Math.floor(target.len / 2));
-    target.obj[target.key] = capText(oldVal, nextLen);
-    shortened.add(shrinkOpts.label ?? "long text fields");
-    return true;
-  };
-
-  // 3. Shrink verbose prose first: stage evidence/why and duplicate stage reflections.
-  for (let i = 0; i < 200 && !fitsBudget(out); i++) {
-    if (!shrinkLongestStageField(["evidence", "auditReason", "why", "finalReflection"], {
-      allowDelete: true,
-      minLen: 24,
-      label: "long evidence/reflection fields",
-    })) break;
-    out = render(body);
-  }
-  if (fitsBudget(out)) return out;
-  for (let i = 0; i < 200 && !fitsBudget(out); i++) {
-    if (!shrinkLongestStageField(["point", "name"], {
-      allowDelete: false,
-      minLen: 24,
-      label: "stage/assertion labels",
-    })) break;
-    out = render(body);
-  }
-  if (fitsBudget(out)) return out;
-  for (let i = 0; i < 200 && !fitsBudget(out); i++) {
-    if (!shrinkLongestStageField(["observed", "execObservation"], {
-      allowDelete: false,
-      minLen: 120,
-      label: "observed text",
-    })) break;
-    out = render(body);
-  }
-  if (fitsBudget(out)) return out;
-
-  for (const limit of [160, 64, 0]) {
-    if (fitsBudget(out)) return out;
-    if (limit === 0) {
-      if ("error" in body) {
-        delete body.error;
-        shortened.add("error text");
-      }
-    } else if (typeof boundedPayload.error === "string" && typeof body.error === "string") {
-      const cappedErr = cap(boundedPayload.error, limit, "error");
-      if (cappedErr.length < body.error.length) shortened.add("error text");
-      body.error = cappedErr;
-    }
-    out = render(body);
-  }
-  if (fitsBudget(out)) return out;
-
-  // 4. Trim older non-evidence frames before touching the ledger; keep evidence/ledger paths.
+  // 2. Trim redundant per-stage frame paths FIRST (keep evidence/assertion/ledger paths).
   const protectedPaths = new Set<string>();
   for (const st of stageList()) {
     if (typeof st.evidenceFrame === "string" && st.evidenceFrame) protectedPaths.add(st.evidenceFrame);
@@ -672,6 +567,106 @@ export function formatSkydiveResultSummary(
   }
   if (removedFrames) {
     omissions.add("stage frame maps");
+    out = render(body);
+  }
+  if (fitsBudget(out)) return out;
+
+  // 3. Remove duplicate assertion evidence (already present verbatim in assertion observed).
+  let prunedDuplicateAssertions = false;
+  for (const st of stageList()) {
+    if (!Array.isArray(st.assertions)) continue;
+    for (const a of st.assertions) {
+      const ar = asRec(a);
+      if (!ar || typeof ar.evidence !== "string" || typeof ar.observed !== "string") continue;
+      const ev = ar.evidence.trim();
+      const obs = ar.observed.trim();
+      if (ev && obs && obs.startsWith(ev)) {
+        delete ar.evidence;
+        prunedDuplicateAssertions = true;
+      }
+    }
+  }
+  if (prunedDuplicateAssertions) {
+    shortened.add("duplicate assertion evidence");
+    out = render(body);
+    if (fitsBudget(out)) return out;
+  }
+
+  const shrinkLongestStageField = (
+    fields: readonly string[],
+    shrinkOpts: { allowDelete?: boolean; minLen?: number; label?: string } = {},
+  ): boolean => {
+    let best: { obj: Record<string, unknown>; key: string; len: number } | null = null;
+    const visit = (obj: Record<string, unknown>) => {
+      for (const key of fields) {
+        const val = obj[key];
+        if (typeof val === "string" && val.length > (best?.len ?? 0)) {
+          best = { obj, key, len: val.length };
+        }
+      }
+    };
+    for (const st of stageList()) {
+      visit(st);
+      if (Array.isArray(st.assertions)) {
+        for (const a of st.assertions) {
+          const ar = asRec(a);
+          if (ar) visit(ar);
+        }
+      }
+    }
+    if (!best) return false;
+    const target: { obj: Record<string, unknown>; key: string; len: number } = best;
+    const minLen = shrinkOpts.minLen ?? 24;
+    const allowDelete = shrinkOpts.allowDelete !== false;
+    const oldVal = String(target.obj[target.key] ?? "");
+    if (target.len <= minLen) {
+      if (!allowDelete) return false;
+      delete target.obj[target.key];
+      shortened.add(shrinkOpts.label ?? "long text fields");
+      return true;
+    }
+    const nextLen = Math.max(minLen, Math.floor(target.len / 2));
+    target.obj[target.key] = capText(oldVal, nextLen);
+    shortened.add(shrinkOpts.label ?? "long text fields");
+    return true;
+  };
+
+  // 4. Trim verbose text fields LAST, and never strip `body.error` so Pi keeps root-cause visibility.
+  for (let i = 0; i < 200 && !fitsBudget(out); i++) {
+    if (!shrinkLongestStageField(["evidence", "auditReason", "why", "finalReflection"], {
+      allowDelete: true,
+      minLen: 24,
+      label: "long evidence/reflection fields",
+    })) break;
+    out = render(body);
+  }
+  if (fitsBudget(out)) return out;
+  for (let i = 0; i < 200 && !fitsBudget(out); i++) {
+    if (!shrinkLongestStageField(["point", "name"], {
+      allowDelete: false,
+      minLen: 24,
+      label: "stage/assertion labels",
+    })) break;
+    out = render(body);
+  }
+  if (fitsBudget(out)) return out;
+  for (let i = 0; i < 200 && !fitsBudget(out); i++) {
+    if (!shrinkLongestStageField(["observed", "execObservation"], {
+      allowDelete: false,
+      minLen: 120,
+      label: "observed text",
+    })) break;
+    out = render(body);
+  }
+  if (fitsBudget(out)) return out;
+
+  for (const limit of [160, 80]) {
+    if (fitsBudget(out)) return out;
+    if (typeof boundedPayload.error === "string" && typeof body.error === "string") {
+      const cappedErr = cap(boundedPayload.error, limit, "error");
+      if (cappedErr.length < body.error.length) shortened.add("error text");
+      body.error = cappedErr;
+    }
     out = render(body);
   }
   if (fitsBudget(out)) return out;

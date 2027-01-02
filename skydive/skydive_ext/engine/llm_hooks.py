@@ -479,7 +479,7 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
                         if self.last_usage:
                             from .token_tracker import record_active_usage
 
-                            record_active_usage(self.last_usage)
+                            record_active_usage(self.last_usage, role="executor")
                         return
             except (TimeoutError, httpx.TimeoutException) as exc:
                 shared_rem = _wb.remaining_wall_s(self.deadline_monotonic)
@@ -536,13 +536,16 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
                 phase="reflection", retryable=False, elapsed_ms=0.0, cause="budget_exhausted",
                 provider=self.provider, model=self.cfg.model,
             )
-        content, reasoning, usage, elapsed_ms = await _sllm.post_chat_completion_with_retry(
-            self._client, self._completions_endpoint(), headers_fn=self._headers,
-            payload_fn=lambda: self.build_low_reflect_payload(messages, repair_attempt=repair_attempt),
-            max_retries=self._max_retries, fallback_fn=self._try_http_fallback,
-            error_prefix="Reflection", provider=self.provider, wall_timeout_s=eff_timeout,
-            deadline_monotonic=self.deadline_monotonic, model=self.cfg.model,
-        )
+        from .token_tracker import token_role
+
+        with token_role("executor"):
+            content, reasoning, usage, elapsed_ms = await _sllm.post_chat_completion_with_retry(
+                self._client, self._completions_endpoint(), headers_fn=self._headers,
+                payload_fn=lambda: self.build_low_reflect_payload(messages, repair_attempt=repair_attempt),
+                max_retries=self._max_retries, fallback_fn=self._try_http_fallback,
+                error_prefix="Reflection", provider=self.provider, wall_timeout_s=eff_timeout,
+                deadline_monotonic=self.deadline_monotonic, model=self.cfg.model,
+            )
         self.last_usage = usage
         return LLMCallResult(content=content, reasoning_content=reasoning, elapsed_ms=elapsed_ms, usage=usage)
 

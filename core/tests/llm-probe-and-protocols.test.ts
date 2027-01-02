@@ -49,7 +49,7 @@ test("resolveLlmEndpoint maps openai-responses, anthropic, and openai-compatible
   const resp = resolveLlmEndpoint({
     provider: "openai-responses",
     baseUrl: "https://api.openai.com/v1",
-    model: "gpt-6.2-sol",
+    model: "gpt-4.1-mini",
     apiKey: "sk-test",
     statefulKvCache: false,
   });
@@ -59,7 +59,7 @@ test("resolveLlmEndpoint maps openai-responses, anthropic, and openai-compatible
   const respAlreadySuffixed = resolveLlmEndpoint({
     provider: "openai-responses",
     baseUrl: "https://api.openai.com/v1/responses",
-    model: "gpt-6.2-sol",
+    model: "gpt-4.1-mini",
     apiKey: "sk-test",
     statefulKvCache: false,
   });
@@ -138,7 +138,7 @@ test("fresh settings report hasApiKey=false and configured=false even with unset
       method: "PUT",
       headers: { Authorization: `Bearer ${handle.token}`, "Content-Type": "application/json" },
       body: JSON.stringify({
-        llm: { default: { model: "gpt-6.2-sol", apiKeyEnv: envKeyName } },
+        llm: { default: { model: "gpt-4.1-mini", apiKeyEnv: envKeyName } },
       }),
     });
     const afterUnsetEnv = (await (
@@ -247,7 +247,7 @@ test("llm-health and test-llm classify loopback responses across all 3 protocols
       // OpenAI Responses protocol uses /responses with input + max_output_tokens.
       const respRes = await testLlmEndpoint(
         "pi",
-        { provider: "openai-responses", baseUrl: `${baseUrl}/v1`, model: "gpt-6.2-sol", apiKey: "sk-r" },
+        { provider: "openai-responses", baseUrl: `${baseUrl}/v1`, model: "gpt-4.1-mini", apiKey: "sk-r" },
         saved,
         {},
       );
@@ -349,7 +349,7 @@ test("listLlmModels supports OpenAI /models, Anthropic /v1/models, Ollama /api/t
       assert.equal(req.url, "/v1/models");
       assert.equal(req.headers.authorization, "Bearer sk-saved-list");
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ data: [{ id: "gpt-6.2-sol" }, { id: "deepseek-flash" }, { id: "deepseek-flash" }] }));
+      res.end(JSON.stringify({ data: [{ id: "gpt-4.1-mini" }, { id: "deepseek-flash" }, { id: "deepseek-flash" }] }));
     },
     async (baseUrl) => {
       const saved = {
@@ -358,7 +358,7 @@ test("listLlmModels supports OpenAI /models, Anthropic /v1/models, Ollama /api/t
           default: {
             provider: "openai-compatible" as const,
             baseUrl: `${baseUrl}/v1`,
-            model: "gpt-6.2-sol",
+            model: "gpt-4.1-mini",
             apiKey: "sk-saved-list",
             statefulKvCache: false,
           },
@@ -372,7 +372,7 @@ test("listLlmModels supports OpenAI /models, Anthropic /v1/models, Ollama /api/t
         {},
       );
       assert.equal(oai.ok, true);
-      assert.deepEqual(oai.models, ["gpt-6.2-sol", "deepseek-flash"]);
+      assert.deepEqual(oai.models, ["gpt-4.1-mini", "deepseek-flash"]);
 
       mode = "anthropic";
       const anth = await listLlmModels(
