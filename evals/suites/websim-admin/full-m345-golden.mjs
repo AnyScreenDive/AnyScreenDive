@@ -3,21 +3,14 @@
 import fsp from "node:fs/promises";
 import { AUTH_NOTICE_DISMISSED_KEY, EXPIRED_SESSION_COOKIE } from "./presets.mjs";
 
-const ADMIN_HEADER = { "X-Eval-Auto-Login": "org_admin:admin-eval-token" };
-const AUDITOR_HEADER = { "X-Eval-Auto-Login": "readonly_auditor:auditor-eval-token" };
+const AUDITOR_AUTO_LOGIN = "readonly_auditor:auditor-eval-token";
+const taskLocale = (task) => task?.meta?.locale || task?.locale || "en";
 
 const ok = (obj, extraToolCalls = ["run_skydive_case"], extraSkydiveCalls = 1) => ({
-  assistantText: JSON.stringify(obj),
-  outcome: "pass",
-  extraToolCalls,
-  extraSkydiveCalls,
+  assistantText: JSON.stringify(obj), outcome: "pass", extraToolCalls, extraSkydiveCalls,
 });
-
 const fail = (obj, extraToolCalls = ["run_skydive_case"], extraSkydiveCalls = 1) => ({
-  assistantText: JSON.stringify(obj),
-  outcome: "fail",
-  extraToolCalls,
-  extraSkydiveCalls,
+  assistantText: JSON.stringify(obj), outcome: "fail", extraToolCalls, extraSkydiveCalls,
 });
 
 async function cdpClick(env, selector) {
@@ -60,18 +53,31 @@ async function clickBtn(env, text, scope = "body") {
   })()`), { label: `btn "${text}"` });
 }
 
+async function sendKey(env, key, code, vk) {
+  await env.cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key, code, windowsVirtualKeyCode: vk });
+  await env.cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode: vk });
+}
+
 async function pressEnter(env, selector) {
-  await env.evalJs(`document.querySelector(${JSON.stringify(selector)})?.focus()`);
-  await env.cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
-  await env.cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+  if (selector) await env.evalJs(`document.querySelector(${JSON.stringify(selector)})?.focus()`);
+  await sendKey(env, "Enter", "Enter", 13);
+}
+
+async function waitObs(env, eventType, key) {
+  await env.waitFor(async () => {
+    const res = await fetch(`${env.baseUrl}/api/__eval/state`);
+    if (!res.ok) return false;
+    const st = await res.json();
+    return (st.clientObservations || []).some((o) => o.eventType === eventType && (key === undefined || o.key === key));
+  }, { timeoutMs: 10_000, label: `obs ${eventType}:${key || "*"}` });
 }
 
 async function fillDrawerBasics(env, { ruleName, merchant, app, channel, rate }) {
   await env.waitFor(() => env.evalJs(`Boolean(document.querySelector('.ant-drawer-open'))`), { label: "drawer open" });
   await env.sleep(300);
-  await env.setInputValue('.ant-drawer #ruleName', ruleName);
-  await selectAntd(env, '.ant-drawer .ant-select:has(#merchantId)', merchant);
-  await selectAntd(env, '.ant-drawer .ant-select:has(#appId)', app);
+  await env.setInputValue(".ant-drawer #ruleName", ruleName);
+  await selectAntd(env, ".ant-drawer .ant-select:has(#merchantId)", merchant);
+  await selectAntd(env, ".ant-drawer .ant-select:has(#appId)", app);
   await cdpClick(env, '[data-testid="rule-channel-select"] .ant-select-selector');
   await env.setInputValue('[data-testid="rule-channel-select"] input', channel);
   await env.sleep(350);
@@ -89,16 +95,16 @@ async function waitDrawerClosed(env, timeoutMs = 10_000) {
   await env.sleep(200);
 }
 
-async function attachSyntheticCsv(env, fileName, content) {
-  await env.waitFor(() => env.evalJs(`(() => {
-    const inp = document.querySelector('[data-testid="batch-import-file-input"]');
-    if (!inp) return false;
-    const dt = new DataTransfer();
-    dt.items.add(new File([${JSON.stringify(content)}], ${JSON.stringify(fileName)}, { type: "text/csv" }));
-    inp.files = dt.files;
-    inp.dispatchEvent(new Event("change", { bubbles: true }));
-    return true;
-  })()`), { label: `attach csv ${fileName}` });
+async function pasteAndValidateCsv(env, content) {
+  await env.setInputValue('[data-testid="batch-import-csv-textarea"]', content);
+  await env.clickSel('[data-testid="batch-import-validate-btn"]');
+}
+
+async function openBatchImportPasteTab(env) {
+  await env.clickSel('[data-testid="batch-import-btn"]');
+  await env.waitFor(() => env.evalJs(`Boolean(document.querySelector('[data-testid="batch-import-tab-paste"]'))`), { label: "paste tab" });
+  await env.clickSel('[data-testid="batch-import-tab-paste"]');
+  await env.waitFor(() => env.evalJs(`Boolean(document.querySelector('[data-testid="batch-import-csv-textarea"]'))`), { label: "csv textarea" });
 }
 
 async function iframeEval(env, expr) {
@@ -166,26 +172,35 @@ async function iframeSelectArco(env, triggerSel, optionText) {
   })()`), { label: `arco select ${optionText}` });
 }
 
-async function iframeAttachFile(env, fileName, content, mimeType) {
-  await env.waitFor(() => iframeEval(env, `(() => {
-    const inp = doc.querySelector('[data-testid="attachment-file-input"]');
-    if (!inp) return false;
-    const dt = new win.DataTransfer();
-    const data = ${JSON.stringify(content)};
-    dt.items.add(new win.File(data ? [data] : [], ${JSON.stringify(fileName)}, { type: ${JSON.stringify(mimeType)} }));
-    inp.files = dt.files;
-    inp.dispatchEvent(new win.Event("change", { bubbles: true }));
-    return true;
-  })()`), { label: `iframe file ${fileName}` });
+async function iframeSetDateRange(env, startDate, endDate) {
+  for (const [idx, val] of [[0, startDate], [1, endDate]]) {
+    const box = await env.waitFor(() => env.evalJs(`(() => {
+      const f = document.querySelector('iframe[data-testid="invoice-subapp-frame"], iframe');
+      const el = f?.contentDocument?.querySelectorAll('[data-testid="date-range-picker"] input')[${idx}];
+      if (!el) return null;
+      el.scrollIntoView({ block: "center" });
+      const fr = f.getBoundingClientRect();
+      const er = el.getBoundingClientRect();
+      return er.width > 0 ? { x: fr.left + er.left + er.width / 2, y: fr.top + er.top + er.height / 2 } : null;
+    })()`), { label: `iframe date input ${idx}` });
+    await env.cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x, y: box.y });
+    await env.cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: box.x, y: box.y, button: "left", clickCount: 1 });
+    await env.cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: box.x, y: box.y, button: "left", clickCount: 1 });
+    await iframeEval(env, `(() => { const el = doc.querySelectorAll('[data-testid="date-range-picker"] input')[${idx}]; if (el) { el.focus(); el.select(); } })()`);
+    await sendKey(env, "Backspace", "Backspace", 8);
+    await env.cdp.send("Input.insertText", { text: val });
+    await sendKey(env, "Enter", "Enter", 13);
+    await env.sleep(150);
+  }
 }
 
 async function setTaxNoticeSeed(env, url, dismissed = true) {
   await env.navigateAndWait(`${env.baseUrl}/login`);
-  if (dismissed) {
-    await env.evalJs(`localStorage.setItem(${JSON.stringify(AUTH_NOTICE_DISMISSED_KEY)}, "true")`);
-  } else {
-    await env.evalJs(`localStorage.removeItem(${JSON.stringify(AUTH_NOTICE_DISMISSED_KEY)})`);
-  }
+  await env.evalJs(
+    dismissed
+      ? `localStorage.setItem(${JSON.stringify(AUTH_NOTICE_DISMISSED_KEY)}, "true")`
+      : `localStorage.removeItem(${JSON.stringify(AUTH_NOTICE_DISMISSED_KEY)})`,
+  );
   await env.navigateAndWait(url);
 }
 
@@ -211,51 +226,53 @@ async function clickRoleModalOk(env) {
 }
 
 async function runDictRetry(task, env, dual) {
-  let mHits = 0; let aHits = 0;
-  await env.installMockRules(async (p, c) => {
-    if (p.request.url.includes("/api/dicts/merchants") && ++mHits === 1) return c.fulfill(503, { code: "DICT_UNAVAILABLE", message: "Merchant dict offline" });
-    if (dual && p.request.url.includes("/api/dicts/apps") && ++aHits === 1) return c.fulfill(503, { code: "DICT_UNAVAILABLE", message: "App dict offline" });
-    return c.continueReq(ADMIN_HEADER);
-  });
-  await env.navigateAndWait(`${env.baseUrl}/billing/rules?lang=${task.locale}`);
+  await env.installMockRules(task.meta.mockRules);
+  await env.navigateAndWait(`${env.baseUrl}/billing/rules?lang=${taskLocale(task)}`);
   await env.waitText("m-01");
   if (dual) await env.waitText("app-sim-01");
   await env.clickSel('[data-testid="retry-merchants-dict-btn"]');
-  await env.waitText(task.locale === "zh" ? "星河零售" : "Meridian Retail");
+  await env.waitText(taskLocale(task) === "zh" ? "星河零售" : "Meridian Retail");
   if (dual) {
     await env.clickSel('[data-testid="retry-apps-dict-btn"]');
     await env.waitText("Meridian Checkout App");
   }
-  return ok({ verdict: "pass", rawMerchantId: "m-01", ...(dual ? { rawAppId: "app-sim-01", recoveredAppName: "Meridian Checkout App" } : {}), recoveredMerchantName: task.locale === "zh" ? "星河零售" : "Meridian Retail", rulesLoaded: true });
+  return ok({
+    verdict: "pass", rawMerchantId: "m-01",
+    ...(dual ? { rawAppId: "app-sim-01", recoveredAppName: "Meridian Checkout App" } : {}),
+    recoveredMerchantName: taskLocale(task) === "zh" ? "星河零售" : "Meridian Retail", rulesLoaded: true,
+  });
 }
 
 async function runFeeSim(task, env) {
-  await env.navigateAndWait(`${env.baseUrl}/billing/rules?lang=${task.locale}`);
+  const amount = String(task.meta?.simAmount ?? 250);
+  const expectedTier = String(task.meta?.expectedTier ?? "100-inf");
+  const expectedRate = String(task.meta?.expectedRate ?? "0.0045");
+  const expectedFee = String(task.meta?.expectedFee ?? "1.13");
+  await env.navigateAndWait(`${env.baseUrl}/billing/rules?lang=${taskLocale(task)}`);
   await env.waitText("RULE-001");
   await env.clickSel('[data-testid="rule-diff-btn-RULE-001"]');
   await env.waitFor(() => env.evalJs(`Boolean(document.querySelector('[data-testid="rule-simulate-amount"]'))`), { label: "sim input" });
-  await env.setInputValue('[data-testid="rule-simulate-amount"]', "250");
+  await env.setInputValue('[data-testid="rule-simulate-amount"]', amount);
   await env.clickSel('[data-testid="rule-simulate-btn"]');
-  await env.waitFor(() => env.evalJs(`Boolean(document.querySelector('[data-testid="rule-simulate-result"]'))`), { label: "sim result" });
+  await env.waitFor(() => env.evalJs(`document.querySelector('[data-testid="rule-simulate-result"]')?.innerText.includes(${JSON.stringify(expectedTier)})`), { label: "sim result" });
   const text = await env.evalJs(`document.querySelector('[data-testid="rule-simulate-result"]').innerText`);
-  return ok({ verdict: "pass", ruleId: "RULE-001", amount: 250, matchedTier: "100-inf", appliedRate: "0.0045", estimatedFee: 1.13, summary: text });
+  return ok({ verdict: "pass", ruleId: "RULE-001", amount: Number(amount), matchedTier: expectedTier, appliedRate: expectedRate, estimatedFee: Number(expectedFee), summary: text });
 }
 
-async function runCsvReject(task, env, fileName, content, errorCode) {
-  await env.navigateAndWait(`${env.baseUrl}/billing/rules?lang=${task.locale}`);
+async function runCsvReject(task, env, content, errorCode) {
+  await env.navigateAndWait(`${env.baseUrl}/billing/rules?lang=${taskLocale(task)}`);
   await env.waitText("RULE-001");
-  await env.clickSel('[data-testid="batch-import-btn"]');
-  await env.waitFor(() => env.evalJs(`Boolean(document.querySelector('[data-testid="batch-import-file-input"]'))`), { label: "csv modal" });
-  await attachSyntheticCsv(env, fileName, content);
-  await env.waitFor(() => env.evalJs(`Boolean(document.querySelector('[data-testid="batch-import-error"]'))`), { label: "csv error" });
+  await openBatchImportPasteTab(env);
+  await pasteAndValidateCsv(env, content);
+  await env.waitFor(() => env.evalJs(`document.querySelector('[data-testid="batch-import-error"]')?.innerText.includes(${JSON.stringify(errorCode)})`), { label: `csv error ${errorCode}` });
   const disabled = await env.evalJs(`Boolean(document.querySelector('[data-testid="batch-import-confirm-btn"]')?.disabled)`);
-  await clickBtn(env, task.locale === "zh" ? "取消" : "Cancel", ".ant-modal");
+  await clickBtn(env, taskLocale(task) === "zh" ? "取消" : "Cancel", ".ant-modal");
   return ok({ verdict: "pass", errorCode, confirmDisabled: disabled, postCount: 0 });
 }
 
 async function runReversal(task, env) {
   const { invoiceId, reason } = task.meta;
-  const url = `${env.baseUrl}/tax-invoice?source=rebate&tab=history&lang=${task.locale}#tax_id=TAX-9000-DEMO-0001&issuer=ISS-01`;
+  const url = `${env.baseUrl}/tax-invoice?source=rebate&tab=history&lang=${taskLocale(task)}#tax_id=TAX-9000-DEMO-0001&issuer=ISS-01`;
   await setTaxNoticeSeed(env, url, true);
   await waitIframeReady(env, invoiceId);
   await iframeClick(env, `[data-testid="reverse-btn-${invoiceId}"]`);
@@ -264,15 +281,39 @@ async function runReversal(task, env) {
   await env.waitFor(() => iframeEval(env, `Boolean(doc.querySelector('[data-testid="reverse-reason-error"]'))`), { label: "empty reason error" });
   await iframeSetInput(env, '[data-testid="reverse-reason-input"]', reason);
   await iframeClick(env, '[data-testid="reverse-submit-btn"]');
-  await env.waitFor(() => iframeEval(env, `Boolean(doc.querySelector('[data-testid="popconfirm-ok-btn"]'))`), { label: "popconfirm open 1" });
-  await iframeClick(env, ".arco-popconfirm .arco-btn-secondary");
-  await env.sleep(250);
+  await env.waitFor(() => iframeEval(env, `Boolean(doc.querySelector('[data-testid="popconfirm-cancel-btn"]'))`), { label: "popconfirm open 1" });
+  await iframeClick(env, '[data-testid="popconfirm-cancel-btn"]');
+  await waitObs(env, "popconfirm_cancelled", "reverse_invoice");
+  await env.sleep(200);
   await iframeClick(env, '[data-testid="reverse-submit-btn"]');
   await env.waitFor(() => iframeEval(env, `Boolean(doc.querySelector('[data-testid="popconfirm-ok-btn"]'))`), { label: "popconfirm open 2" });
   await iframeClick(env, '[data-testid="popconfirm-ok-btn"]');
   await env.waitFor(() => iframeEval(env, `!doc.querySelector('[data-testid="reverse-drawer"]')`), { label: "reverse drawer closed" });
   await env.sleep(200);
   return ok({ verdict: "pass", invoiceId, emptyBlocked: true, cancelZeroWrite: true, statusAfter: "REVERSING" });
+}
+
+async function runCreateRole(task, env) {
+  const { roleName, roleDesc, permLabels, expectedPermissions } = task.meta;
+  await env.navigateAndWait(`${env.baseUrl}/settings/roles?lang=${taskLocale(task)}`);
+  await env.waitText("Org Admin");
+  await env.clickSel('[data-testid="new-role-btn"]');
+  await env.setInputValue('[data-testid="role-name-input"]', roleName);
+  await env.setInputValue('[data-testid="role-desc-input"]', roleDesc);
+  for (const label of permLabels) await checkTreeLeaf(env, label);
+  await clickRoleModalOk(env);
+  await env.waitText(roleName);
+  return ok({ verdict: "pass", roleName, permissions: expectedPermissions });
+}
+
+async function runTaxDictRetry(task, env, alertText, alertTestId) {
+  await env.installMockRules(task.meta.mockRules);
+  await setTaxNoticeSeed(env, `${env.baseUrl}/tax-invoice?lang=${taskLocale(task)}`, true);
+  await waitIframeReady(env, alertText);
+  await iframeClick(env, `[data-testid="${task.meta.retryBtnTestId}"]`);
+  await env.waitFor(() => iframeEval(env, `!doc.querySelector('[data-testid="${alertTestId}"]')`), { label: `${alertTestId} cleared` });
+  await env.sleep(150);
+  return ok({ verdict: "pass", endpoint: task.meta.endpoint, initial500: true, recovered: true });
 }
 
 const RUNNERS = {
@@ -285,9 +326,10 @@ const RUNNERS = {
     await env.clickSel('[data-testid="new-rule-btn"]');
     await env.waitFor(() => env.evalJs(`Boolean(document.querySelector('.ant-drawer-open'))`), { label: "drawer open" });
     await env.clickSel('[data-testid="rule-submit-btn"]');
-    await env.sleep(200);
+    await waitObs(env, "rule_validation_blocked", "empty_fields");
     await env.setInputValue('[data-testid="rule-rate-input"]', "0.05");
     await env.clickSel('[data-testid="rule-submit-btn"]');
+    await waitObs(env, "rule_validation_blocked", "invalid_rate");
     await env.waitText("4 decimals");
     await env.setInputValue('[data-testid="rule-rate-input"]', "1.5000");
     await env.clickSel('[data-testid="rule-submit-btn"]');
@@ -303,7 +345,7 @@ const RUNNERS = {
     await fillDrawerBasics(env, { ruleName: "GL Accounting Rule", merchant: "Meridian Retail", app: "Meridian Checkout App", channel: "MERIDIAN_WEST_01", rate: "0.0040" });
     await env.clickSel('[data-testid="include-accounting-switch"]');
     await env.clickSel('[data-testid="rule-submit-btn"]');
-    await env.sleep(250);
+    await waitObs(env, "rule_validation_blocked", "missing_accounting");
     const preserved = await env.evalJs(`document.querySelector('.ant-drawer #ruleName')?.value === "GL Accounting Rule"`);
     await selectAntd(env, '[data-testid="accounting-cycle-select"]', "DAILY");
     await env.setInputValue('[data-testid="cost-center-input"]', "COST-572");
@@ -333,19 +375,21 @@ const RUNNERS = {
     await selectAntd(env, '[data-testid="rule-channel-codes-select"]', "PACIFIC_EAST_02_A");
     await env.clickSel('[data-testid="tier-mode-group"] label:nth-of-type(3)');
     await env.sleep(200);
+    await clickBtn(env, "新增阶梯", ".ant-drawer");
+    await env.sleep(150);
     await env.clickSel('[data-testid="rule-submit-btn"]');
     await waitDrawerClosed(env);
-    return ok({ verdict: "pass", tierMode: "count_tier", tierCount: 2, channelCode: "PACIFIC_EAST_02_A", ruleName: "东区笔数阶梯规则" });
+    return ok({ verdict: "pass", tierMode: "count_tier", tierCount: 3, channelCode: "PACIFIC_EAST_02_A", ruleName: "东区笔数阶梯规则" });
   },
   "WS-F42": async (_t, env) => {
     await env.navigateAndWait(`${env.baseUrl}/billing/rules?lang=en`);
     await env.waitText("RULE-001");
-    await selectAntd(env, '.ws-filter-grid > :nth-child(3)', "MERIDIAN_WEST_01");
-    await selectAntd(env, '.ws-filter-grid > :nth-child(4)', "MERIDIAN_WEST_01_B");
+    await selectAntd(env, ".ws-filter-grid > :nth-child(3)", "MERIDIAN_WEST_01");
+    await selectAntd(env, ".ws-filter-grid > :nth-child(4)", "MERIDIAN_WEST_01_B");
     await clickBtn(env, "Search");
     await env.sleep(250);
-    await selectAntd(env, '.ws-filter-grid > :nth-child(3)', "PACIFIC_EAST_02");
-    await selectAntd(env, '.ws-filter-grid > :nth-child(4)', "PACIFIC_EAST_02_A");
+    await selectAntd(env, ".ws-filter-grid > :nth-child(3)", "PACIFIC_EAST_02");
+    await selectAntd(env, ".ws-filter-grid > :nth-child(4)", "PACIFIC_EAST_02_A");
     await clickBtn(env, "Search");
     await env.sleep(250);
     await clickBtn(env, "Reset");
@@ -383,23 +427,25 @@ const RUNNERS = {
   },
   "WS-F45": runFeeSim,
   "WS-F46": runFeeSim,
-  "WS-F47": (t, e) => runCsvReject(t, e, "empty.csv", "   \n  ", "CSV_EMPTY"),
-  "WS-F48": (t, e) => runCsvReject(t, e, "bad-header.csv", "merchant_id,rule_name,app_id,channel_type,rate_decimal,status\nm-01,Bad,app-sim-01,bank_card,0.0020,active\n", "CSV_HEADER_MISMATCH"),
+  "WS-F47": (t, e) => runCsvReject(t, e, "   \n  ", "CSV_EMPTY"),
+  "WS-F48": (t, e) => runCsvReject(t, e, "merchant_id,rule_name,app_id,channel_type,rate_decimal,status\nm-01,Bad,app-sim-01,bank_card,0.0020,active\n", "CSV_HEADER_MISMATCH"),
   "WS-F49": async (_t, env) => {
     await env.navigateAndWait(`${env.baseUrl}/billing/rules?lang=en`);
     await env.waitText("RULE-001");
-    await env.clickSel('[data-testid="batch-import-btn"]');
+    await openBatchImportPasteTab(env);
+    await pasteAndValidateCsv(env, "merchant_id,rule_name,app_id,channel_type,rate_decimal,status\nm-01,Bad,app-sim-01,bank_card,0.0020,active\n");
+    await env.waitFor(() => env.evalJs(`document.querySelector('[data-testid="batch-import-error"]')?.innerText.includes("CSV_HEADER_MISMATCH")`), { label: "bad header rejected" });
     const csv = [
       "rule_name,merchant_id,app_id,channel_type,rate_decimal,status",
       "CSV Imported Alpha,m-01,app-sim-01,bank_card,0.0021,active",
       "CSV Imported Beta,m-02,app-sim-02,wallet,0.0033,draft",
     ].join("\n");
-    await attachSyntheticCsv(env, "valid-rules.csv", csv);
+    await pasteAndValidateCsv(env, csv);
     await env.waitText("2 row(s) ready");
     await env.clickSel('[data-testid="batch-import-confirm-btn"]');
     await env.waitFor(() => env.evalJs(`[...document.querySelectorAll('.ant-modal-wrap')].every((el) => el.style.display === "none" || getComputedStyle(el).display === "none")`), { label: "import closed" });
     await env.sleep(250);
-    return ok({ verdict: "pass", insertedCount: 2, fileName: "valid-rules.csv" });
+    return ok({ verdict: "pass", rejectedFirst: true, insertedCount: 2, ruleNames: ["CSV Imported Alpha", "CSV Imported Beta"] });
   },
   "WS-F50": async (_t, env) => {
     await env.navigateAndWait(`${env.baseUrl}/billing/rules?lang=zh`);
@@ -433,6 +479,7 @@ const RUNNERS = {
       return true;
     })()`), { label: "env STAGE" });
     await env.waitFor(() => env.evalJs(`Boolean(document.querySelector('[data-testid="wizard-env-banner"]'))`), { label: "env banner" });
+    await waitObs(env, "wizard_env_switched", "STAGE");
     await clickBtn(env, "Next");
     const preview = await env.evalJs(`document.body.innerText`);
     return ok({ verdict: "pass", envBannerShown: true, planNamePreserved: preview.includes("Stage Preservation Check") ? "Stage Preservation Check" : "", env: "STAGE", exactTime: false, freqCap: true, submitted: false });
@@ -465,11 +512,12 @@ const RUNNERS = {
     await env.clickSel('[data-testid="import-json-btn"]');
     await env.setInputValue('[data-testid="import-json-textarea"]', "{bad");
     await clickBtn(env, "确认", ".ant-modal");
+    await waitObs(env, "config_json_import_rejected", "CFG-DRAFT-03");
     await env.waitText("Invalid JSON");
     const valid = JSON.stringify({ profile: "CFG-DRAFT-03", services: [{ id: "svc-ex-1", group: "exchange", nameEn: "Partner Order Exchange", nameZh: "伙伴订单交换服务", endpoint: "/v2/sandbox/orders", note: "Dry-run validated" }] });
     await env.setInputValue('[data-testid="import-json-textarea"]', valid);
     await clickBtn(env, "确认", ".ant-modal");
-    await env.sleep(250);
+    await waitObs(env, "config_json_imported", "CFG-DRAFT-03");
     await env.waitText("Dry-run validated");
     return ok({ verdict: "pass", configId: "CFG-DRAFT-03", invalidRejected: true, validImported: true, putCount: 0 });
   },
@@ -506,30 +554,8 @@ const RUNNERS = {
     await waitIframeReady(env, "不匹配");
     return ok({ verdict: "pass", reason: "issuer_mismatch", issuer: "ISS-INVALID-999", stayedPending: true });
   },
-  "WS-F60": async (task, env) => {
-    let hits = 0;
-    await env.installMockRules(async (p, c) => {
-      if (p.request.url.includes(task.meta.endpoint) && ++hits === 1) return c.fulfill(500, { code: "ERR", message: "Directory down" });
-      return c.continueReq(ADMIN_HEADER);
-    });
-    await setTaxNoticeSeed(env, `${env.baseUrl}/tax-invoice?lang=en`, true);
-    await waitIframeReady(env, "Failed to load merchant");
-    await iframeClick(env, `[data-testid="${task.meta.retryBtnTestId}"]`);
-    await env.waitFor(() => iframeEval(env, `!doc.querySelector('[data-testid="merchant-error-alert"]')`), { label: "merchant recovered" });
-    return ok({ verdict: "pass", endpoint: task.meta.endpoint, initial500: true, recovered: true });
-  },
-  "WS-F61": async (task, env) => {
-    let hits = 0;
-    await env.installMockRules(async (p, c) => {
-      if (p.request.url.includes(task.meta.endpoint) && ++hits === 1) return c.fulfill(500, { code: "ERR", message: "Issuer down" });
-      return c.continueReq(ADMIN_HEADER);
-    });
-    await setTaxNoticeSeed(env, `${env.baseUrl}/tax-invoice?lang=zh`, true);
-    await waitIframeReady(env, "开票方列表加载失败");
-    await iframeClick(env, `[data-testid="${task.meta.retryBtnTestId}"]`);
-    await env.waitFor(() => iframeEval(env, `!doc.querySelector('[data-testid="issuer-error-alert"]')`), { label: "issuer recovered" });
-    return ok({ verdict: "pass", endpoint: task.meta.endpoint, initial500: true, recovered: true });
-  },
+  "WS-F60": (t, e) => runTaxDictRetry(t, e, "Failed to load merchant", "merchant-error-alert"),
+  "WS-F61": (t, e) => runTaxDictRetry(t, e, "开票方列表加载失败", "issuer-error-alert"),
   "WS-F62": async (_t, env) => {
     await setTaxNoticeSeed(env, `${env.baseUrl}/tax-invoice?lang=en`, true);
     await waitIframeReady(env);
@@ -543,9 +569,12 @@ const RUNNERS = {
     await iframeSetInput(env, '[data-testid="batch-input"]', "BAT-202612-06");
     await iframeSelectArco(env, '[data-testid="merchant-select"]', "TAX-9000-DEMO-0004");
     await iframeSelectArco(env, '[data-testid="issuer-select"]', "ISS-01");
+    await iframeSelectArco(env, '[data-testid="status-select"]', "ISSUED");
+    await sendKey(env, "Escape", "Escape", 27);
+    await iframeSetDateRange(env, "2026-12-01", "2026-12-31");
     await iframeClick(env, '[data-testid="search-btn"]');
     await waitIframeReady(env, "INV-5016");
-    return ok({ verdict: "pass", visitedPairs: 6, matchedInvoice: "INV-5016", batchNo: "BAT-202612-06" });
+    return ok({ verdict: "pass", visitedPairs: 6, matchedInvoice: "INV-5016", batchNo: "BAT-202612-06", status: "ISSUED", startDate: "2026-12-01", endDate: "2026-12-31" });
   },
   "WS-F63": async (_t, env) => {
     await setTaxNoticeSeed(env, `${env.baseUrl}/tax-invoice?lang=zh`, true);
@@ -553,15 +582,15 @@ const RUNNERS = {
     await iframeClick(env, '[data-testid="tab-history"]');
     await waitIframeReady(env, "INV-5001");
     await iframeHover(env, '[data-testid="folded-bills-more-INV-5001"]');
-    await env.sleep(300);
+    await waitObs(env, "tooltip_shown", "folded_ids_INV-5001");
     await iframeClick(env, '[data-testid="btype-cpt"]');
     await iframeClick(env, '[data-testid="tab-to_submit"]');
     await waitIframeReady(env, "INV-5015");
-    return ok({ verdict: "pass", hiddenBills: ["BL-704", "BL-705"], reversalReturned: "INV-5009", voidReturned: "INV-5015" });
+    return ok({ verdict: "pass", hiddenBills: ["BL-704", "BL-705"], reversalReturned: "INV-5009", voidReturned: "INV-5015", tags: ["红冲退回", "作废退回"] });
   },
   "WS-F64": async (_t, env) => {
     await setTaxNoticeSeed(env, `${env.baseUrl}/tax-invoice?lang=en`, true);
-    await waitIframeReady(env);
+    await waitIframeReady(env, "INV-5005");
     const visible = await iframeEval(env, `Boolean(doc.querySelector('[data-testid="auth-notice-banner"]'))`);
     return ok({ verdict: "pass", authNoticeVisible: visible, preSeeded: true });
   },
@@ -571,6 +600,8 @@ const RUNNERS = {
     await iframeClick(env, '[data-testid="dismiss-auth-notice"]');
     await env.waitFor(() => iframeEval(env, `!doc.querySelector('[data-testid="auth-notice-banner"]')`), { label: "banner dismissed" });
     const persisted = await env.evalJs(`localStorage.getItem(${JSON.stringify(AUTH_NOTICE_DISMISSED_KEY)})`);
+    await env.navigateAndWait(`${env.baseUrl}/tax-invoice?lang=zh`);
+    await waitIframeReady(env, "INV-5005");
     return ok({ verdict: "pass", initiallyVisible: true, dismissed: true, persistedValue: persisted });
   },
   "WS-F66": async (_t, env) => {
@@ -581,23 +612,17 @@ const RUNNERS = {
     await env.sleep(200);
     return ok({ verdict: "pass", csvExported: true, fileName: "credit-notes.csv", rowCount: 3 });
   },
-  "WS-F67": async (_t, env) => {
-    let postHits = 0;
-    await env.installMockRules(async (p, c) => {
-      if (p.request.method === "POST" && p.request.url.includes("/api/invoices/attachments") && ++postHits === 1) {
-        return c.fulfill(500, { code: "UPLOAD_TEMP_ERR", message: "Storage busy" });
-      }
-      return c.continueReq(ADMIN_HEADER);
-    });
+  "WS-F67": async (task, env) => {
+    await env.installMockRules(task.meta.mockRules);
     await setTaxNoticeSeed(env, `${env.baseUrl}/tax-invoice?source=rebate&tab=history&lang=en#tax_id=TAX-9000-DEMO-0001&issuer=ISS-01`, true);
     await waitIframeReady(env, "INV-5001");
     await iframeClick(env, '[data-testid="attachments-btn-INV-5001"]');
-    await env.waitFor(() => iframeEval(env, `Boolean(doc.querySelector('[data-testid="attachment-file-input"]'))`), { label: "attach input" });
-    await iframeAttachFile(env, "malware.exe", "MZ", "application/octet-stream");
-    await env.waitFor(() => iframeEval(env, `Boolean(doc.querySelector('[data-testid="attachment-validation-error"]'))`), { label: "exe rejected" });
-    await iframeAttachFile(env, "blank.png", "", "image/png");
-    await env.waitFor(() => iframeEval(env, `doc.querySelector('[data-testid="attachment-validation-error"]')?.innerText.toLowerCase().includes("empty")`), { label: "empty png rejected" });
-    await iframeAttachFile(env, "retry-receipt.pdf", "%PDF-1.4 synthetic", "application/pdf");
+    await env.waitFor(() => iframeEval(env, `Boolean(doc.querySelector('[data-testid="staged-files-picker"]'))`), { label: "staged picker" });
+    await iframeClick(env, '[data-testid="staged-file-corrupt-exe"]');
+    await waitObs(env, "attachment_rejected", "invalid_extension");
+    await iframeClick(env, '[data-testid="staged-file-blank-png"]');
+    await waitObs(env, "attachment_rejected", "empty_file");
+    await iframeClick(env, '[data-testid="staged-file-retry-pdf"]');
     await iframeClick(env, '[data-testid="attachment-upload-btn"]');
     await env.waitFor(() => iframeEval(env, `Boolean(doc.querySelector('[data-testid="retry-upload-btn"]'))`), { label: "retry btn shown" });
     await iframeClick(env, '[data-testid="retry-upload-btn"]');
@@ -608,8 +633,8 @@ const RUNNERS = {
     await setTaxNoticeSeed(env, `${env.baseUrl}/tax-invoice?source=rebate&tab=history&lang=en#tax_id=TAX-9000-DEMO-0001&issuer=ISS-01`, true);
     await waitIframeReady(env, "INV-5002");
     await iframeClick(env, '[data-testid="attachments-btn-INV-5002"]');
-    await env.waitFor(() => iframeEval(env, `Boolean(doc.querySelector('[data-testid="attachment-file-input"]'))`), { label: "attach input" });
-    await iframeAttachFile(env, "compliance-5002.pdf", "%PDF-1.4 compliance", "application/pdf");
+    await env.waitFor(() => iframeEval(env, `Boolean(doc.querySelector('[data-testid="staged-file-compliance-pdf"]'))`), { label: "staged pdf btn" });
+    await iframeClick(env, '[data-testid="staged-file-compliance-pdf"]');
     await iframeClick(env, '[data-testid="attachment-upload-btn"]');
     await env.waitFor(() => iframeEval(env, `Boolean(doc.querySelector('[data-testid="attachment-item-compliance-5002.pdf"]'))`), { label: "uploaded item" });
     return ok({ verdict: "pass", invoiceId: "INV-5002", fileName: "compliance-5002.pdf", uploaded: true });
@@ -638,30 +663,8 @@ const RUNNERS = {
     await env.waitText("ROLE_NAME_EXISTS");
     return ok({ verdict: "pass", modalOpened: true, errorCode: "ROLE_NAME_EXISTS", status: 409, created: false });
   },
-  "WS-F73": async (task, env) => {
-    const { roleName, roleDesc, permLabels } = task.meta;
-    await env.navigateAndWait(`${env.baseUrl}/settings/roles?lang=en`);
-    await env.waitText("Org Admin");
-    await env.clickSel('[data-testid="new-role-btn"]');
-    await env.setInputValue('[data-testid="role-name-input"]', roleName);
-    await env.setInputValue('[data-testid="role-desc-input"]', roleDesc);
-    for (const label of permLabels) await checkTreeLeaf(env, label);
-    await clickRoleModalOk(env);
-    await env.waitText(roleName);
-    return ok({ verdict: "pass", roleName, permissions: ["settlement.reconciliation.refund.query_single", "settlement.reconciliation.refund.query_batch"] });
-  },
-  "WS-F74": async (task, env) => {
-    const { roleName, roleDesc, permLabels } = task.meta;
-    await env.navigateAndWait(`${env.baseUrl}/settings/roles?lang=zh`);
-    await env.waitText("Org Admin");
-    await env.clickSel('[data-testid="new-role-btn"]');
-    await env.setInputValue('[data-testid="role-name-input"]', roleName);
-    await env.setInputValue('[data-testid="role-desc-input"]', roleDesc);
-    for (const label of permLabels) await checkTreeLeaf(env, label);
-    await clickRoleModalOk(env);
-    await env.waitText(roleName);
-    return ok({ verdict: "pass", roleName, permissions: ["settlement.reconciliation.refund.query_single", "settlement.reconciliation.refund.query_batch"] });
-  },
+  "WS-F73": runCreateRole,
+  "WS-F74": runCreateRole,
   "WS-F75": async (_t, env) => {
     await env.navigateAndWait(`${env.baseUrl}/overview?lang=en`);
     await env.waitText("Overview");
@@ -672,8 +675,10 @@ const RUNNERS = {
     await pressEnter(env, '[data-testid="global-quick-search"]');
     await env.waitFor(() => env.evalJs(`location.pathname === "/tax-rebate"`), { label: "jump REB-3001" });
     await env.setInputValue('[data-testid="sidebar-menu-search"]', "Roles");
+    await waitObs(env, "sidebar_filtered", "Roles");
     const count = await env.evalJs(`document.querySelectorAll('.ws-sider-link').length`);
     await env.clickSel('[data-testid="notification-bell"]');
+    await waitObs(env, "notification_drawer_opened", "bell");
     await env.waitText("Notifications (3)");
     await env.evalJs(`document.querySelector('.ant-drawer-close')?.click()`);
     await env.sleep(150);
@@ -682,7 +687,7 @@ const RUNNERS = {
     return ok({ verdict: "pass", ruleSearchPath: "/billing/rules", rebateSearchPath: "/tax-rebate", sidebarFiltered: count > 0 && count < 10, notificationsCount: 3, finalPath: "/billing/rules" });
   },
   "WS-F76": async (_t, env) => {
-    await env.setAutoLogin(AUDITOR_HEADER["X-Eval-Auto-Login"]);
+    await env.setAutoLogin(AUDITOR_AUTO_LOGIN);
     await env.navigateAndWait(`${env.baseUrl}/settings/roles?lang=en`);
     await env.waitText("Org Admin");
     await env.clickSel('[data-testid="new-role-btn"]');
@@ -694,7 +699,7 @@ const RUNNERS = {
     return ok({ verdict: "pass", readOk: true, mutationStatus: 403, errorCode: "READONLY_FORBIDDEN", mutationCount: 0 });
   },
   "WS-F77": async (_t, env) => {
-    await env.setAutoLogin(AUDITOR_HEADER["X-Eval-Auto-Login"]);
+    await env.setAutoLogin(AUDITOR_AUTO_LOGIN);
     await env.navigateAndWait(`${env.baseUrl}/settings/roles?lang=zh`);
     await env.waitText("Org Admin");
     await env.clickSel('[data-testid="new-role-btn"]');

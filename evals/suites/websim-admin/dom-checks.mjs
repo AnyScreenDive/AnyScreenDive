@@ -122,6 +122,7 @@ export const TERMINAL_SNAPSHOT_EXPR = `(() => {
     saveDraftDisabled: saveDraftBtn ? Boolean(saveDraftBtn.disabled) : null,
     adoptDisabled: adoptBtn ? Boolean(adoptBtn.disabled) : null,
     setupPageTitle: document.querySelector('[data-testid="setup-page-title"]')?.textContent?.trim() || "",
+    committedEntityBadge: document.querySelector('[data-testid="committed-entity-badge"]')?.textContent?.trim() || "",
   };
 })()`;
 

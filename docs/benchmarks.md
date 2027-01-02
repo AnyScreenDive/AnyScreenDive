@@ -6,7 +6,7 @@ The harness uses a symmetric **2-Suite Architecture** backed by independent open
 
 | Suite | Upstream Benchmark Repo | Target Plugin | `curated` | `full` |
 | :--- | :--- | :--- | :--- | :--- |
-| **`websim-admin`** | [AnyScreenDive/WebSim](https://github.com/AnyScreenDive/WebSim) (MIT, Node 24 `node:sqlite`) | `chrome-cdp` | 20 tasks (11 official + 9 E2E mechanics; 14 en + 6 zh; 16 RO + 4 write) | 100-task matrix specified in [websim-admin-benchmark-rfc.md](websim-admin-benchmark-rfc.md) |
+| **`websim-admin`** | [AnyScreenDive/WebSim](https://github.com/AnyScreenDive/WebSim) (MIT, Node 24 `node:sqlite`) | `chrome-cdp` | 25 tasks (15 official + 10 E2E mechanics; 17 en + 8 zh; 16 RO + 9 write) | 100 tasks (`curated 25 ⊂ full 100`, [websim-admin-benchmark-rfc.md](websim-admin-benchmark-rfc.md)) |
 | **`appsim`** | [Acrab-Agentic-Labs/AppSim](https://github.com/Acrab-Agentic-Labs/AppSim) (upstream repo with blacklist filtering) | `usb-android` | 18 tasks (12 official + 6 E2E mechanics across 4 APKs) | 100 official tasks across 9 APKs |
 
 - All suites run on the pure ESM SDK in `evals/sdk/` with **Five-Dimensional Radar v2** scoring and single-dimension red-line caps. See [evaluation-architecture.md](evaluation-architecture.md) for the complete architecture, SDK contracts, task tables, and scoring formulas.
@@ -116,7 +116,7 @@ node core/dist/cli.mjs devices list --json
 - **Fast deterministic reset & isolation**: On every task, `prepareTask` calls `POST /api/__eval/reset` (`<50ms`), clears extra tabs, navigates to `about:blank`, clears cookies, `localStorage`, network logs, and HTTP mocks, and installs `X-Eval-Auto-Login: org_admin:admin-eval-token` (except `WS-C14`, which intentionally omits the header and seeds an expired session cookie plus a conflicting `WEBSIM_USER_CONTEXT` role to test blind attribution).
 - **Shared lean HAR recording**: `evals/sdk/har-recorder.mjs` subscribes to CDP `Network.requestWillBeSent` / `Network.responseReceived` plus out-of-order `ExtraInfo` events via Core's Chrome DevTools Proxy, auto-attaches child page targets, filters HTTP/2 pseudo-headers, and writes standard HAR 1.2 without storing `response.body`.
 - **5-layer zero-LLM Oracle (`evals/suites/websim-admin/verifiers.mjs`)**: Verifies SQLite `/api/__eval/state` (tables, `mutationCount`, `telemetryEvents`, `clientObservations`), full HAR request/write audits (`isBusinessWriteRequest`), controlled CSV downloads, terminal read-only DOM/URL/same-origin iframe/viewport checks, and structured JSON / dual-value anti-hallucination evidence.
-- **Non-LLM Golden Sanity Gate**: `evals/suites/websim-admin/golden-sanity.mjs` drives real headless Chromium through all 20 curated task journeys plus 4 negative anti-gaming checks against the real `websimAdminSuite.verifyTask()`.
+- **Non-LLM Golden Sanity Gate**: `evals/suites/websim-admin/golden-sanity.mjs` drives real headless Chromium through all 25 curated task journeys (or full 100) plus 4 negative anti-gaming checks against the real `websimAdminSuite.verifyTask()`. Supports `--task <id[,id]>` for targeted verification.
 
 ### 1.4 Quick Start & Golden Sanity Gate
 
@@ -125,10 +125,10 @@ node core/dist/cli.mjs devices list --json
 node evals/run.mjs --suite websim-admin --preset curated \
   --device chrome-cdp:<CHROME_DEVICE_ID> --check-env
 
-# 2. Deterministic non-LLM Golden Sanity Gate (20 curated journeys + 4 negative checks)
+# 2. Deterministic non-LLM Golden Sanity Gate (25 curated journeys + 4 negative checks)
 node evals/suites/websim-admin/golden-sanity.mjs --base-url http://127.0.0.1:7890
 
-# 3. curated: 20 tasks (11 official + 9 E2E mechanics; 14 en + 6 zh; 16 RO + 4 write)
+# 3. curated: 25 tasks (15 official + 10 E2E mechanics; 17 en + 8 zh; 16 RO + 9 write)
 node evals/run.mjs --suite websim-admin --preset curated \
   --device chrome-cdp:<CHROME_DEVICE_ID> \
   --out-dir ./temp_data/eval-runs/websim-curated
