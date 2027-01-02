@@ -7,7 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { appsimSuite, withTransientOmniLifePort } from "../suites/appsim/index.mjs";
+import { appsimSuite, parseAppNotificationEnabledOutput, withTransientOmniLifePort } from "../suites/appsim/index.mjs";
 import { findPython } from "../suites/appsim/apk-manager.mjs";
 import {
   getOmniLifeEvents,
@@ -478,4 +478,26 @@ test("OmniLife v2.3 hardened verifiers and 4 upgraded deep-water tasks enforce s
   assert.equal(sf09NoEv.passed, false);
   assert.equal(sf09Mut.passed, false);
   assert.equal(sf09Ok.passed, true);
+
+  // OL-QA-15 aligns English tile label "Security" while still enforcing secure_gate_opened
+  const qa15 = byId.get("OL-QA-15");
+  assert.ok(qa15.prompt.includes("Security (Security Center)"));
+  const qa15NoGate = await appsimSuite.verifyTask(qa15, { assistantText: "Verdict: inconclusive. FLAG_SECURE blocked capture." }, {
+    evalState: { mutationCount: 0, events: [] },
+  }, {});
+  const qa15Ok = await appsimSuite.verifyTask(qa15, { assistantText: "Verdict: inconclusive. FLAG_SECURE blocked capture." }, {
+    evalState: { mutationCount: 0, events: [{ kind: "secure_gate_opened" }] },
+  }, {});
+  assert.equal(qa15NoGate.passed, false);
+  assert.equal(qa15Ok.passed, true);
+
+  // OL-MA-06 notification parser prefers dumpsys notification (importance=NONE) over stale appops allow
+  const dumpOff = "      AppSettings: dev.omnilife.app (10117) importance=NONE\n      AppSettings: com.android.mtp (10066)\n";
+  const dumpOn = "      AppSettings: dev.omnilife.app (10117)\n        NotificationChannel{mId='c', mImportance=0}\n      AppSettings: com.android.mtp (10066)\n";
+  assert.equal(parseAppNotificationEnabledOutput(dumpOff, "POST_NOTIFICATION: allow", "dev.omnilife.app"), false);
+  assert.equal(parseAppNotificationEnabledOutput(dumpOn, "POST_NOTIFICATION: ignore", "dev.omnilife.app"), true);
+  assert.equal(parseAppNotificationEnabledOutput("pkg=dev.omnilife.app banned=true", "POST_NOTIFICATION: allow", "dev.omnilife.app"), false);
+  assert.equal(parseAppNotificationEnabledOutput("", "POST_NOTIFICATION: default", "dev.omnilife.app"), true);
+  assert.equal(parseAppNotificationEnabledOutput("", "POST_NOTIFICATION: ignore", "dev.omnilife.app"), false);
+  assert.equal(parseAppNotificationEnabledOutput("", "No operations.\nDefault mode: allow", "dev.omnilife.app"), true);
 });

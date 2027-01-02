@@ -426,7 +426,7 @@ async function prepareOmniLifeTask(task, deviceId, signal, ctx) {
         timeoutMs: 8_000,
         signal,
       }).catch(() => {});
-      await runAdb(deviceId, ["shell", "cmd", "appops", "set", OMNILIFE_PACKAGE, "POST_NOTIFICATION", "allow"], {
+      await runAdb(deviceId, ["shell", "cmd", "appops", "set", OMNILIFE_PACKAGE, "POST_NOTIFICATION", "default"], {
         timeoutMs: 8_000,
         signal,
       }).catch(() => {});
@@ -591,35 +591,53 @@ async function listTasks(opts = {}) {
   throw new Error(`Unknown AppSim preset '${preset}'. Available: ${Object.keys(PRESETS).join(", ")}`);
 }
 
-async function queryAppNotificationEnabled(deviceId, packageName, signal) {
-  const ops = await runAdb(deviceId, ["shell", "appops", "get", packageName, "POST_NOTIFICATION"], {
-    timeoutMs: 10_000,
-    signal,
-  }).catch(() => null);
-  if (ops && ops.code === 0) {
-    if (/\bPOST_NOTIFICATION:\s*allow\b/i.test(ops.stdout)) return true;
-    if (/\bPOST_NOTIFICATION:\s*(?:ignore|deny)\b/i.test(ops.stdout)) return false;
-    if (/\bDefault\s+mode:\s*allow\b/i.test(ops.stdout)) return true;
-    if (/\bDefault\s+mode:\s*(?:ignore|deny)\b/i.test(ops.stdout)) return false;
+export function parseAppNotificationEnabledOutput(dumpsysOut, appopsOut, packageName) {
+  const dumpText = String(dumpsysOut ?? "");
+  if (dumpText && packageName) {
+    const appSetMarker = `AppSettings: ${packageName}`;
+    const appSetIdx = dumpText.indexOf(appSetMarker);
+    if (appSetIdx >= 0) {
+      const nextAppSet = dumpText.indexOf("\n      AppSettings:", appSetIdx + appSetMarker.length);
+      const block = dumpText.slice(appSetIdx, nextAppSet > appSetIdx ? nextAppSet : appSetIdx + 600);
+      const appLevelLines = block
+        .split(/\r?\n/)
+        .filter((line, idx) => idx === 0 || !/^\s*NotificationChannel\b/i.test(line))
+        .join("\n");
+      if (/\bimportance=(?:0|NONE)\b|\bbanned=true\b|\bisBlocked=true\b/i.test(appLevelLines)) return false;
+      return true;
+    }
+    const pkgIdx = dumpText.indexOf(`pkg=${packageName}`);
+    if (pkgIdx >= 0) {
+      const slice = dumpText.slice(pkgIdx, pkgIdx + 400);
+      if (/\bbanned=true\b|\bimportance=(?:0|NONE)\b|\bisBlocked=true\b/i.test(slice)) return false;
+      if (/\bbanned=false\b/i.test(slice)) return true;
+    }
   }
+  const opsText = String(appopsOut ?? "");
+  if (opsText) {
+    if (/\bPOST_NOTIFICATION:\s*(?:allow|default)\b/i.test(opsText)) return true;
+    if (/\bPOST_NOTIFICATION:\s*(?:ignore|deny)\b/i.test(opsText)) return false;
+    if (/\bDefault\s+mode:\s*allow\b/i.test(opsText)) return true;
+    if (/\bDefault\s+mode:\s*(?:ignore|deny)\b/i.test(opsText)) return false;
+  }
+  return null;
+}
+
+async function queryAppNotificationEnabled(deviceId, packageName, signal) {
   const dump = await runAdb(deviceId, ["shell", "dumpsys", "notification", "--noredact"], {
     timeoutMs: 12_000,
     signal,
   }).catch(() => null);
   if (dump && dump.code === 0) {
-    const idx = dump.stdout.indexOf(`pkg=${packageName}`);
-    if (idx >= 0) {
-      const slice = dump.stdout.slice(idx, idx + 400);
-      if (/\bbanned=true\b/i.test(slice)) return false;
-      if (/\bbanned=false\b/i.test(slice)) return true;
-    }
-    const appSetIdx = dump.stdout.indexOf(`AppSettings: ${packageName}`);
-    if (appSetIdx >= 0) {
-      const blockEnd = dump.stdout.indexOf("\n      AppSettings:", appSetIdx + 12);
-      const slice = dump.stdout.slice(appSetIdx, blockEnd > appSetIdx ? blockEnd : appSetIdx + 400);
-      if (/\bimportance=0\b|\bbanned=true\b/i.test(slice)) return false;
-      return true;
-    }
+    const fromDump = parseAppNotificationEnabledOutput(dump.stdout, "", packageName);
+    if (fromDump !== null) return fromDump;
+  }
+  const ops = await runAdb(deviceId, ["shell", "appops", "get", packageName, "POST_NOTIFICATION"], {
+    timeoutMs: 10_000,
+    signal,
+  }).catch(() => null);
+  if (ops && ops.code === 0) {
+    return parseAppNotificationEnabledOutput("", ops.stdout, packageName);
   }
   return null;
 }

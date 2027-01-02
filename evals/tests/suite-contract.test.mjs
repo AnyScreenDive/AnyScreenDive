@@ -351,7 +351,7 @@ test("appsim v2.2 suite exposes curated 34 / full 106 contracts, cross-app tasks
   assert.equal(APPSIM_APP_CATALOG.find((d) => d.appId === "authsim")?.packages.android, "dev.omnilife.authsim");
 
   // defineApp supports owner/repo verbatim for OmniLife + AuthSim and Acrab-Agentic-Labs prefix for legacy apps
-  assert.equal(OMNILIFE_APK_VERSION, "2.3.0");
+  assert.equal(OMNILIFE_APK_VERSION, "2.3.1");
   assert.equal(APPSIM_APPS.omnilife.repo, "AnyScreenDive/OmniLife-AppSim");
   assert.equal(APPSIM_APPS.omnilife.minSdk, 26);
   assert.equal(APPSIM_APPS.omnilife.mainActivity, "dev.omnilife.android.MainActivity");

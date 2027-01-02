@@ -9,7 +9,7 @@
 export const APPSIM_REPO_URL = "https://github.com/Acrab-Agentic-Labs/AppSim";
 export const APPSIM_DEFAULT_DIR = "~/.cache/anyscreendive-benchmarks/AppSim";
 export const APPSIM_DEFAULT_APK_CACHE = "~/.cache/anyscreendive-benchmarks/appsim-apks";
-export const OMNILIFE_APK_VERSION = "2.3.0";
+export const OMNILIFE_APK_VERSION = "2.3.1";
 
 /** Ordered canonical slate of the nine audited domestic AppSim applications. */
 export const APPSIM_APP_ORDER = [
@@ -71,10 +71,10 @@ export const APPSIM_APPS = {
     26,
     "AnyScreenDive/OmniLife-AppSim",
     `v${OMNILIFE_APK_VERSION}`,
-    "cd2c3c8dc085e129a320c4b2fe53c37680be40a4",
+    "4964a1f847f73187a040cc072c486a29bae5c7e1",
     "omnilife-debug.apk",
     19.3,
-    "73d11df5804e6f3eb19ec5cadc2d86faffa2c7f011c2377d84106253c43bcce7",
+    "73df1d1682dc59a9742ef6888b8472bad51f741161958864f98b7a8387e5acfa",
     "dev.omnilife.android.MainActivity",
   ),
   authsim: defineApp(
@@ -87,10 +87,10 @@ export const APPSIM_APPS = {
     26,
     "AnyScreenDive/OmniLife-AppSim",
     `v${OMNILIFE_APK_VERSION}`,
-    "cd2c3c8dc085e129a320c4b2fe53c37680be40a4",
+    "4964a1f847f73187a040cc072c486a29bae5c7e1",
     "authsim-debug.apk",
     2.2,
-    "7281e8db4860fc2dea1a3fe72140b27aab3f1fdab04aa311a29be9f15c626cb7",
+    "62f8ea6f5c847bf58bc4086d5d71315642c2158eb23e5358a1e78f93c00d7e50",
     "dev.omnilife.authsim.AuthSimActivity",
   ),
   wechat: defineApp("wechat", "WeChat", "微信", "Wechat", "WECHAT", "com.example.fakewechat", 33, "AppSim-Wechat-V2", "v1.0.2", "a5018e355d64843d8ae9fe78b4817091bd5d94bc", "wechat-v1.0.2.apk", 115.8, "0b8dfbc887003da5b9f820ee44c0f4b0364db3002e2f537a8ba32f94e51cc3fe"),

@@ -210,6 +210,23 @@ def is_deepseek_model(model: str | None, dialect: str = "", *, provider: str = "
     )
 
 
+def downgrade_payload_reasoning(payload: dict[str, Any]) -> dict[str, Any]:
+    """Lower thinking overhead for transient-timeout retries while preserving valid provider fields."""
+    out = dict(payload)
+    eff = str(out.get("reasoning_effort") or "").strip().lower()
+    if eff and eff not in ("none", "off", "minimal", "low"):
+        out["reasoning_effort"] = "low"
+    thinking = out.get("thinking")
+    if isinstance(thinking, dict) and str(thinking.get("type") or "").strip().lower() == "enabled":
+        out.pop("thinking", None)
+        if "temperature" not in out:
+            out["temperature"] = 0.0
+    ctk = out.get("chat_template_kwargs")
+    if isinstance(ctk, dict) and ctk.get("enable_thinking") is True:
+        out["chat_template_kwargs"] = {**ctk, "enable_thinking": False}
+    return out
+
+
 def build_reasoning_payload_fields(
     *, base_url: str, model: str, dialect: str, attempt: int, initial_reasoning: str,
     initial_max_tokens: int, enable_thinking_flag: bool = False, stateful_kv: bool = False,
@@ -319,6 +336,7 @@ async def post_chat_completion_with_retry(
     fallback_fn: Callable[[int, str], bool] | None = None, error_prefix: str = "LLM",
     provider: str = "", wall_timeout_s: float | None = None, model: str = "",
     deadline_monotonic: float | None = None, attempt_timeout_s: float | None = None,
+    downgrade_on_timeout_retry: bool = True,
 ) -> tuple[str, str, dict[str, Any], float]:
     is_anth = _cr.resolve_llm_provider(provider) == "anthropic"
     t0, total_attempts, attempt, resp = time.perf_counter(), max(0, max_retries) + 1, 0, None
@@ -367,6 +385,7 @@ async def post_chat_completion_with_retry(
             )
         return _err(message, code="LLM_TIMEOUT", retryable=True, cause=cause)
 
+    downgrade_reasoning = False
     while attempt < total_attempts:
         if _shared_exhausted():
             raise _timeout_err(_watchdog_msg(), "wall_timeout")
@@ -375,10 +394,14 @@ async def post_chat_completion_with_retry(
             raise _timeout_err(_watchdog_msg(), "wall_timeout")
         call_timeout = (min(per_attempt, rem) if rem is not None else per_attempt) if per_attempt is not None else rem
         try:
-            post = client.post(endpoint, headers=headers_fn(), json=payload_fn())
+            req_payload = payload_fn()
+            if downgrade_reasoning and downgrade_on_timeout_retry:
+                req_payload = downgrade_payload_reasoning(req_payload)
+            post = client.post(endpoint, headers=headers_fn(), json=req_payload)
             resp = await (asyncio.wait_for(post, timeout=call_timeout) if call_timeout is not None else post)
         except (TimeoutError, httpx.TimeoutException) as exc:
             if attempt + 1 < total_attempts and not _stop_retrying():
+                downgrade_reasoning = True
                 if (wait_s := _retry_sleep_s()) > 0.0:
                     await asyncio.sleep(wait_s)
                 attempt += 1
@@ -583,6 +606,7 @@ __all__ = [
     "StructuredAttemptEvent", "StructuredLLMError", "StructuredLLMResult",
     "attempt_reasoning_config", "build_reasoning_payload_fields",
     "build_repair_feedback", "call_structured_json_with_repair", "call_structured_model",
+    "downgrade_payload_reasoning",
     "extract_chat_completion_reply", "extract_json_object", "format_json_error", "format_pydantic_error",
     "is_deepseek_model", "is_openai_reasoning_model", "token_limit_key",
     "is_transient_http_status", "is_transient_httpx_exc", "normalize_thinking_level",
