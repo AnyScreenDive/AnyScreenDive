@@ -139,7 +139,7 @@ function endsWithParagraphBlock(src: string): boolean {
 
 function openReportOrExternal(transport: HostTransport, meta: ReportMeta): void {
   const url = transport.resolveMediaUrl(meta.url);
-  if (meta.isLocal) transport.shell.openReport({ runId: meta.runId, url, runDirectoryPath: "" });
+  if (meta.isLocal) transport.shell.openReport({ runId: meta.runId, url });
   else transport.shell.openExternal(url);
 }
 

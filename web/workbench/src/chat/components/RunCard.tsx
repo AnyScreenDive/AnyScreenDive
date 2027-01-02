@@ -461,7 +461,7 @@ export const RunCard = memo(function RunCard({
           <div className="run-card-actions border-t border-chat-border pt-[11px] flex flex-wrap gap-2">
             {showReportActions && reportUrl && (
               <>
-                <button type="button" className="pill-btn" onClick={() => transport.shell.openReport({ runId: card.runId, url: reportUrl, runDirectoryPath: card.runDirectoryPath })}>
+                <button type="button" className="pill-btn" onClick={() => transport.shell.openReport({ runId: card.runId, url: reportUrl })}>
                   <Play size={12} fill="currentColor" aria-hidden="true" />{chatPick("View Report", "查看报告")}
                 </button>
                 <button type="button" className="pill-btn" onClick={() => transport.shell.openExternal(reportUrl)}>

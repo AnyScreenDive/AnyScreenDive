@@ -70,7 +70,7 @@
 
 新增任何 npm 或 PyPI 依赖前必须满足以下四条底线，并由 `scripts/repo-lint.sh` 在 CI 中校验：
 
-1. **宽松开源许可证白名单**：仅允许 `MIT`、`Apache-2.0`、`BSD-2-Clause`、`BSD-3-Clause`、`ISC` 与 `0BSD`；严禁引入 `GPL`、`AGPL`、`LGPL`、`SSPL` 或无许可证依赖。
+1. **宽松开源许可证白名单**：运行时依赖严守 `MIT`、`Apache-2.0`、`BSD-2-Clause`、`BSD-3-Clause`、`ISC` 与 `0BSD`；文件级弱传染 `MPL-2.0` 仅限未修改的前端构建期 `devDependencies`（如 `lightningcss`），并须在 `THIRD_PARTY_LICENSES.md` 显式登记（`sharp` 动态链接的可选预编译包例外与 `certifi` / `node-forge` 双协议选型说明同见 `THIRD_PARTY_LICENSES.md`）；严禁引入 `GPL`、`AGPL`、`LGPL`、`SSPL` 或 `UNLICENSED` 依赖。
 2. **零安装期本地编译**：含原生二进制的包必须自带 `darwin-arm64`、`darwin-x64`、`linux-x64`、`linux-arm64` 与 `win32-x64` 预编译产物（如 `sharp`、`esbuild`），严禁引入在 `npm install` 阶段触发本地 `node-gyp` C++ 编译的包。
 3. **持续维护与体量克制**：必须兼容 Node 24 原生 ESM（或 Python >=3.12），不得为不足 30 行的简单运算引入微型包，也不得引入长期停更且锁死高危传递依赖的废弃库。
 4. **零僵尸依赖**：`package.json` 与 `pyproject.toml` 声明的每一项运行时依赖必须在源码中有真实导入，严禁留下“装而不用”的残留依赖。
@@ -101,7 +101,7 @@
 
 ## 7. 测试分层与反无意义单测宪法
 
-自动化测试只服务于保护调用方可观测的外部契约与协议不变量，严禁堆砌自欺欺人的 Mock 单测或为凑覆盖率污染生产代码。各子包测试代码总行数建议控制在生产代码行数的 **35%** 以内。
+自动化测试只服务于保护调用方可观测的外部契约与协议不变量，严禁堆砌自欺欺人的 Mock 单测或为凑覆盖率污染生产代码。各子包测试代码总行数硬上限控制在生产代码行数的 **35%** 以内（由 `scripts/repo-lint.sh` 强制校验）。
 
 ### 7.1 仅允许编写的三类高信噪比测试
 

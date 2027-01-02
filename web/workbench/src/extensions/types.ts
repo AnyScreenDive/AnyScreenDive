@@ -121,6 +121,7 @@ export interface StarterPromptItem {
 
 export interface RunCardActionDTO extends RunCardDTO {
   readonly runId: string;
+  /** @deprecated Prefer `runId` and `reportUrl`; avoid depending on server host filesystem paths. */
   readonly runDirectoryPath?: string;
   readonly sharedURLString?: string | null;
 }

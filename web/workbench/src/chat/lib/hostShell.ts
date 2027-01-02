@@ -4,7 +4,12 @@ import type { ChatAction, ChatCoreAction, HostShellAction, PlatformKind, SwiftCh
 export type HostKind = "web-workbench";
 export type ToastLevel = "info" | "success" | "error";
 export interface PickImageOptions { multiple?: boolean; accept?: string }
-export interface OpenReportRequest { runId: string; url: string; runDirectoryPath: string }
+export interface OpenReportRequest {
+  runId: string;
+  url: string;
+  /** @deprecated Prefer `runId` and `url`; avoid depending on server host filesystem paths. */
+  runDirectoryPath?: string;
+}
 
 export interface HostShellCapabilities {
   openExternal(url: string): void;
