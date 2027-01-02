@@ -283,13 +283,22 @@ function makeResult(task, passed, subMetrics, reason, antiGamingChecks = {}) {
   };
 }
 
-export function checkExpectedMockHits(task, pageDiag, requests = [], prepState = {}) {
+export function checkExpectedMockHits(task, pageDiag, requests = [], prepState = {}, evalState = null) {
   const expected = task?.meta?.expectedMockHits;
   if (!expected || typeof expected !== "object") return { ok: true, checked: false, details: {} };
+  const isBrowserTarget = task?.meta?.mockTarget === "browser" || MOCK_ALLOWED_TASKS.has(task?.id);
+  const serverRules = Array.isArray(evalState?.faultSummary?.rules) ? evalState.faultSummary.rules : null;
+  const useServerFaults =
+    !isBrowserTarget &&
+    serverRules !== null &&
+    (serverRules.length > 0 || prepState?.serverFaultInstalled === true);
   const summaryRules = Array.isArray(pageDiag?.mockSummary?.rules) ? pageDiag.mockSummary.rules : null;
   const mockRules = Array.isArray(task?.meta?.mockRules) ? task.meta.mockRules : [];
   const allowCleared = MOCK_ALLOWED_TASKS.has(task?.id);
-  const useSummary = summaryRules !== null && (summaryRules.length > 0 || (prepState?.mockInstalled === true && !allowCleared));
+  const useSummary =
+    !useServerFaults &&
+    summaryRules !== null &&
+    (summaryRules.length > 0 || (prepState?.mockInstalled === true && !allowCleared));
   const details = {};
   let allOk = true;
   for (const [ruleName, minExpected] of Object.entries(expected)) {
@@ -297,15 +306,14 @@ export function checkExpectedMockHits(task, pageDiag, requests = [], prepState =
     if (!Number.isFinite(expectedMinHits) || expectedMinHits <= 0) continue;
     let actualHits = null;
     let source = "none";
-    if (useSummary) {
+    if (useServerFaults) {
+      const entry = serverRules.find((r) => r?.name === ruleName);
+      actualHits = entry && typeof entry.hits === "number" ? entry.hits : 0;
+      source = "serverFault";
+    } else if (useSummary) {
       const entry = summaryRules.find((r) => r?.name === ruleName);
-      if (entry && typeof entry.hits === "number") {
-        actualHits = entry.hits;
-        source = "mockSummary";
-      } else {
-        actualHits = 0;
-        source = "mockSummary";
-      }
+      actualHits = entry && typeof entry.hits === "number" ? entry.hits : 0;
+      source = "mockSummary";
     } else {
       const ruleDef = mockRules.find((r) => r?.name === ruleName);
       if (ruleDef?.match?.url) {
@@ -923,7 +931,7 @@ export async function verifyWebSimTask(task, execResult, context = {}, extraVeri
       }
     }
   }
-  const mockHitCheck = checkExpectedMockHits(task, pageDiag, requests, prepState);
+  const mockHitCheck = checkExpectedMockHits(task, pageDiag, requests, prepState, evalState);
   let checkedResult = result;
   if (mockHitCheck.checked) {
     const anti = { ...(checkedResult.antiGamingChecks ?? {}), mockHitVerified: Boolean(checkedResult.antiGamingChecks?.mockHitVerified ?? true) && mockHitCheck.ok };

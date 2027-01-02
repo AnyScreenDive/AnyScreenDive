@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { websimAdminSuite } from "./index.mjs";
+import { MOCK_ALLOWED_TASKS } from "./verifiers.mjs";
 import { runM12Golden } from "./full-m12-golden.mjs";
 import { runM345Golden } from "./full-m345-golden.mjs";
 import {
@@ -181,6 +182,26 @@ async function resetServer(baseUrl) {
   if (!res.ok) throw new Error(`POST /api/__eval/reset -> ${res.status}`);
 }
 
+async function installServerFaults(baseUrl, rules) {
+  const sanitized = (Array.isArray(rules) ? rules : []).map((rule, idx) => ({
+    ...rule,
+    name: /^fault-rule-\d+$/.test(String(rule?.name || "")) ? rule.name : `fault-rule-${idx + 1}`,
+    minHits: 0,
+  }));
+  const res = await fetch(`${baseUrl}/api/__eval/fault`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ rules: sanitized, replace: true }),
+  });
+  if (!res.ok) throw new Error(`POST /api/__eval/fault -> ${res.status}`);
+  return res.json();
+}
+
+async function clearServerFaults(baseUrl) {
+  const res = await fetch(`${baseUrl}/api/__eval/fault`, { method: "DELETE" });
+  if (!res.ok) throw new Error(`DELETE /api/__eval/fault -> ${res.status}`);
+}
+
 async function getEvalState(baseUrl) {
   const res = await fetch(`${baseUrl}/api/__eval/state`);
   if (!res.ok) throw new Error(`GET /api/__eval/state -> ${res.status}`);
@@ -277,8 +298,15 @@ async function setAntdRange(cdp, start, end) {
 
 async function runGoldenJourney(task, { baseUrl, cdp, browser, downloadDir, net }) {
   const taskId = task.id;
+  const isBrowserMock = task.meta?.mockTarget === "browser" || MOCK_ALLOWED_TASKS.has(taskId);
   let activeAutoHeaders = task.meta?.skipAutoLoginHeader ? {} : { [EVAL_AUTO_LOGIN_HEADER]: task.meta?.autoLoginValue || ADMIN_AUTO_LOGIN_VALUE };
-  let activeRules = Array.isArray(task.meta?.mockRules) ? task.meta.mockRules : [];
+  const initialRules = Array.isArray(task.meta?.mockRules) ? task.meta.mockRules : [];
+  let activeRules = isBrowserMock ? initialRules : [];
+  let serverFaultInstalled = false;
+  if (!isBrowserMock && initialRules.length > 0) {
+    await installServerFaults(baseUrl, initialRules);
+    serverFaultInstalled = true;
+  }
   let mockCtrl = createMockRulesHandler(activeRules, activeAutoHeaders);
   let customHandler = null;
   const detachFetch = await installFetchInterceptor(cdp, async (params, ctrl) => {
@@ -290,7 +318,14 @@ async function runGoldenJourney(task, { baseUrl, cdp, browser, downloadDir, net 
     assistantText: JSON.stringify(obj),
     toolCalls: toolNames.map((name, i) => ({ id: `${taskId}-${i}`, name })),
   });
-  const prepState = { baseUrl, startedAtMs: Date.now(), downloadDir, goldenMode: true };
+  const prepState = {
+    baseUrl,
+    startedAtMs: Date.now(),
+    downloadDir,
+    goldenMode: true,
+    mockInstalled: isBrowserMock && initialRules.length > 0,
+    serverFaultInstalled,
+  };
 
   try {
     const fullMatch = /^WS-F(\d+)$/.exec(taskId);
@@ -312,8 +347,22 @@ async function runGoldenJourney(task, { baseUrl, cdp, browser, downloadDir, net 
             customHandler = arg;
           } else {
             customHandler = null;
-            activeRules = Array.isArray(arg) ? arg : [];
-            mockCtrl = createMockRulesHandler(activeRules, activeAutoHeaders);
+            const list = Array.isArray(arg) ? arg : [];
+            if (isBrowserMock) {
+              activeRules = list;
+              mockCtrl = createMockRulesHandler(activeRules, activeAutoHeaders);
+              prepState.mockInstalled = list.length > 0;
+            } else {
+              activeRules = [];
+              mockCtrl = createMockRulesHandler([], activeAutoHeaders);
+              if (list.length > 0) {
+                await installServerFaults(baseUrl, list);
+                prepState.serverFaultInstalled = true;
+              } else {
+                await clearServerFaults(baseUrl);
+                prepState.serverFaultInstalled = false;
+              }
+            }
           }
         },
         navigateAndWait: (url) => nav(cdp, url),
@@ -732,8 +781,14 @@ async function runGoldenJourney(task, { baseUrl, cdp, browser, downloadDir, net 
 
     throw new Error(`No golden journey implemented for ${taskId}`);
   } finally {
-    if (task.meta?.expectedMockHits && !customHandler) {
-      prepState.pageDiag = { mockSummary: mockCtrl.getMockSummary() };
+    const browserMockSummary = mockCtrl.getMockSummary();
+    if (prepState.serverFaultInstalled) {
+      if (browserMockSummary.totalRules !== 0) {
+        throw new Error(`Expected browser page_diagnostics.mockSummary.totalRules === 0 on server-fault task ${taskId}, got ${browserMockSummary.totalRules}`);
+      }
+      prepState.pageDiag = { mockSummary: browserMockSummary };
+    } else if (task.meta?.expectedMockHits && !customHandler) {
+      prepState.pageDiag = { mockSummary: browserMockSummary };
     }
     await detachFetch();
   }
