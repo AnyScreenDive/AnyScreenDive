@@ -24,6 +24,7 @@ import {
 } from "./scorer.mjs";
 import { calculateTaskCost, resolveModelPricing } from "./pricing.mjs";
 import { pickPageTarget, startHarRecording } from "./har-recorder.mjs";
+import { asRecord } from "./guards.mjs";
 import {
   appendTaskRecord,
   detailsPath,
@@ -62,10 +63,6 @@ export function defineSuite(suite) {
   if (typeof suite.listTasks !== "function") throw new TypeError(`Suite '${suite.id}' must define listTasks()`);
   if (typeof suite.verifyTask !== "function") throw new TypeError(`Suite '${suite.id}' must define verifyTask()`);
   return suite;
-}
-
-function asRecord(value) {
-  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
 }
 
 function pickTaskTarget(targets, task) {
